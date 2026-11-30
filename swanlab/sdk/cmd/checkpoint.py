@@ -159,7 +159,7 @@ def checkpoint(
 
     # ── 凭据：有运行时 client 就直接复用它的 key 与 host，否则走本地配置 ────────
     if client.exists():
-        resolved_api_key = api_key or client.api_key()
+        resolved_api_key = api_key or client.current_api_key()
         resolved_api_host = api_host or client.api_host()
     else:
         settings = create_settings()

@@ -15,13 +15,13 @@ __all__ = [
     "exists",
     "reset",
     "new",
+    "current_api_key",
     "get",
     "post",
     "put",
     "patch",
     "delete",
     "username",
-    "api_key",
     "api_host",
     "STARTUP_RETRIES",
 ]
@@ -33,13 +33,18 @@ __all__ = [
 _default_client: Optional[client.Client] = None
 
 
-def new(api_key: str, base_url: str, timeout: int = 10) -> client.Client:
+def new(api_key: str, base_url: str, timeout: int = 10, *, quiet_transient: bool = False) -> client.Client:
     """创建一个新的 SwanLab 运行时客户端。"""
     global _default_client
     console.debug("Creating new SwanLab client.")
     if _default_client is not None:
         raise RuntimeError("SwanLab client already exists. Call `reset` first.")
-    _default_client = client.Client(api_key=api_key, base_url=base_url, timeout=timeout)
+    _default_client = client.Client(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=timeout,
+        quiet_transient=quiet_transient,
+    )
     return _default_client
 
 
@@ -47,6 +52,14 @@ def exists() -> bool:
     """检查当前的 SwanLab 运行时客户端是否已存在。"""
     global _default_client
     return _default_client is not None
+
+
+def current_api_key() -> Optional[str]:
+    """安全读取当前存活客户端的 api_key；未初始化或仅 mocked exists 时返回 None。"""
+    if _default_client is None:
+        return None
+    key = getattr(_default_client, "api_key", None)
+    return key if isinstance(key, str) and key else None
 
 
 def reset():
@@ -87,11 +100,6 @@ def delete(url: str, retries: Optional[int] = None, log_error: bool = True):
 
 def username() -> str:
     return _get_client().username
-
-
-def api_key() -> str:
-    """获取当前客户端的 API Key。"""
-    return _get_client().api_key
 
 
 def api_host() -> str:
