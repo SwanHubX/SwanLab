@@ -163,7 +163,7 @@ def init(
     :param resume: Cloud resume behavior. Options: "must" (must resume), "allow" (resume if exists),
         "never" (always create new). Defaults to "never". Only governs cloud experiment reuse;
         to resume a local run directory after a crash, explicitly set ``run.dir`` or ``SWANLAB_RUN_DIR``
-        (requires the Go core, e.g. ``SWANLAB_REQUIRE=core``).
+        (requires a working Go core, which is the default).
     :param parallel: Parallel execution policy. Options: "none", "shared".
         ``"shared"`` lets several processes write one experiment: it forces ``resume="allow"``,
         suffixes the run directory with hostname + pid, and (unless ``core.detach`` is set
@@ -327,11 +327,12 @@ def merge_callbacks(callbacks: CallbacksType) -> None:
 def require(*requirements: str) -> List[str]:
     """Select a SwanLab runtime backend (process-global).
 
-    Must be called before ``swanlab.init()``. By default, SwanLab uses the built-in
-    Python core (``CorePython``). Supported requirements:
+    Must be called before ``swanlab.init()``. By default, SwanLab uses the Go core
+    (``CoreGo``), falling back to the built-in Python core if the binary is unavailable.
+    Supported requirements:
 
-    - ``"core"``: switch to the SwanLab Go core runtime (falling back to the Python core if the binary is unavailable).
-    - ``"core_python"``: explicitly use the built-in Python core (default).
+    - ``"core"``: use the SwanLab Go core runtime (default).
+    - ``"core_python"``: switch back to the built-in Python core.
     - ``"probe"``: switch to the SwanLab Rust probe runtime.
     - ``"probe_python"``: explicitly use the built-in Python probe.
 
@@ -339,22 +340,22 @@ def require(*requirements: str) -> List[str]:
     This is a transitional API: once all new backends become stable defaults,
     it will degrade to a no-op or be deprecated.
 
-    :param requirements: One or more requirement tokens, e.g. ``"core"``, ``"core_python"``.
+    :param requirements: One or more requirement tokens, e.g. ``"core_python"``, ``"core"``.
     :return: The list of activated requirement tokens.
     :raises ValueError: If a requirement token is unknown.
     :raises RuntimeError: If called while a run is active.
 
     Examples:
 
-        Switch to the SwanLab Go core:
+        Switch back to the built-in Python core:
 
         >>> import swanlab
-        >>> swanlab.require("core")
+        >>> swanlab.require("core_python")
         >>> swanlab.init()
 
         Configure via environment variable instead:
 
-        >>> # SWANLAB_REQUIRE=core python train.py
+        >>> # SWANLAB_REQUIRE=core_python python train.py
     """
     ...
 
