@@ -76,6 +76,11 @@ class RunContext:
         self._global_step += 1
         return self._global_step
 
+    @property
+    def global_step(self) -> int:
+        """当前全局步数，-1 表示尚未记录过任何 step。"""
+        return self._global_step
+
     @cached_property
     def run_dir(self) -> Path:
         return self.config.run_dir

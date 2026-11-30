@@ -81,7 +81,8 @@ class Client:
         self._api_key = api_key
         self._version = helper.get_swanlab_version()
         # 移除末尾的斜杠，防止 URL 拼接时出现双斜杠
-        self._base_url = nrc.fmt(base_url) + "/api"
+        self._api_host = nrc.fmt(base_url)
+        self._base_url = self._api_host + "/api"
         self._expired_at: Optional[datetime] = None
         self._username: Optional[str] = None
 
@@ -171,6 +172,16 @@ class Client:
     def username(self) -> str:
         assert self._username is not None, "Username is not set. Ensure that the client is authenticated."
         return self._username
+
+    @property
+    def api_key(self) -> str:
+        """当前客户端使用的 API Key。"""
+        return self._api_key
+
+    @property
+    def api_host(self) -> str:
+        """API 服务地址（不含 /api 路径前缀）。"""
+        return self._api_host
 
     # ---------------------------------- 实例 HTTP 方法 ----------------------------------
     def request(self, method: str, url: str, **kwargs):

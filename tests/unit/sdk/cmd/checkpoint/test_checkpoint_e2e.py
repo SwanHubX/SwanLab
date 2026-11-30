@@ -85,7 +85,7 @@ def rsps():
 
 @pytest.fixture
 def mock_online_settings():
-    merge_settings({"api_host": API_HOST, "web_host": WEB_HOST, "probe": {"monitor": False}})
+    merge_settings({"api_key": API_KEY, "api_host": API_HOST, "web_host": WEB_HOST, "probe": {"monitor": False}})
 
 
 @pytest.fixture
@@ -207,9 +207,7 @@ def mock_online_checkpoint_apis(mock_online_init_apis, mock_checkpoint_api):
 
 
 @pytest.fixture
-def mock_online_checkpoint_apis_with_log(
-    mock_online_init_apis, mock_columns_api, mock_checkpoint_api
-):
+def mock_online_checkpoint_apis_with_log(mock_online_init_apis, mock_columns_api, mock_checkpoint_api):
     """含 run.log() 的测试用：同时注册 series 端点"""
     pass
 
@@ -220,35 +218,35 @@ def mock_online_checkpoint_apis_with_log(
 
 
 class TestCheckpointNonOnlineMode:
-    def test_disabled_returns_empty_and_warns(self, monkeypatch):
-        """disabled 模式：warning + 返回空字符串"""
+    def test_disabled_returns_none_and_warns(self, monkeypatch):
+        """disabled 模式：warning + 返回 None"""
         warnings = []
         monkeypatch.setattr(console, "warning", lambda *a, **kw: warnings.append(str(a)))
         with init(mode="disabled"):
             result = checkpoint(uri=URI)
-        assert result == ""
+        assert result is None
         assert any("online mode" in w for w in warnings)
 
-    def test_local_returns_empty_and_warns(self, monkeypatch):
-        """local 模式：warning + 返回空字符串"""
+    def test_local_returns_none_and_warns(self, monkeypatch):
+        """local 模式：warning + 返回 None"""
         warnings = []
         monkeypatch.setattr(console, "warning", lambda *a, **kw: warnings.append(str(a)))
         with init(mode="local"):
             result = checkpoint(uri=URI)
-        assert result == ""
+        assert result is None
         assert any("online mode" in w for w in warnings)
 
-    def test_offline_returns_empty(self):
-        """offline 模式：返回空字符串"""
+    def test_offline_returns_none(self):
+        """offline 模式：返回 None"""
         with init(mode="offline"):
-            assert checkpoint(uri=URI) == ""
+            assert checkpoint(uri=URI) is None
 
-    def test_no_run_no_client_returns_empty(self, monkeypatch):
-        """无活跃 run 且无 client：返回空字符串"""
+    def test_no_run_no_client_returns_none(self, monkeypatch):
+        """无活跃 run 且无 client：返回 None"""
         warnings = []
         monkeypatch.setattr(console, "warning", lambda *a, **kw: warnings.append(str(a)))
         result = checkpoint(uri=URI)
-        assert result == ""
+        assert result is None
         assert any("run" in w for w in warnings)
 
     def test_does_not_raise_in_any_non_online_mode(self):
@@ -261,25 +259,77 @@ class TestCheckpointNonOnlineMode:
 
 
 # ============================================================
+# 独立使用：无活跃 run，显式传入 api_key 和 run_id
+# ============================================================
+
+
+class TestCheckpointStandalone:
+    def test_standalone_with_api_key(self, mock_online_settings, mock_checkpoint_api, rsps):
+        """无活跃 run 时，凭 api_key + run_id 直接登记"""
+        assert checkpoint(uri=URI, api_key=API_KEY, run_id=EXPERIMENT_CUID) == CHECKPOINT_CUID
+
+        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        assert len(calls) == 1
+        assert calls[0].request.headers["Authorization"] == f"ApiKey {API_KEY}"
+        body = json.loads(cast(bytes, calls[0].request.body))
+        assert body["experimentId"] == EXPERIMENT_CUID
+        assert "step" not in body
+
+    def test_standalone_without_run_id_warns(self, monkeypatch):
+        """无活跃 run 且未传 run_id：返回 None 并告警"""
+        warnings = []
+        monkeypatch.setattr(console, "warning", lambda *a, **kw: warnings.append(str(a)))
+        assert checkpoint(uri=URI, api_key=API_KEY) is None
+        assert any("run_id" in w for w in warnings)
+
+    def test_standalone_without_api_key_warns(self, monkeypatch):
+        """无活跃 run 且无可用 api_key：返回 None 并告警"""
+        import swanlab.sdk.cmd.checkpoint as checkpoint_module
+
+        warnings = []
+        monkeypatch.setattr(console, "warning", lambda *a, **kw: warnings.append(str(a)))
+        monkeypatch.setattr(
+            checkpoint_module,
+            "create_settings",
+            lambda: type("S", (), {"api_key": None, "api_host": API_HOST})(),
+        )
+        assert checkpoint(uri=URI, run_id=EXPERIMENT_CUID) is None
+        assert any("api_key" in w for w in warnings)
+
+    def test_explicit_api_host_overrides_settings(self, mock_online_settings, rsps):
+        """显式传入 api_host 时优先使用，不被 settings / client 覆盖"""
+        other_host = "https://other.api.host"
+        rsps.add(
+            responses_lib.POST,
+            f"{other_host}/api/checkpoint",
+            json={"cuid": CHECKPOINT_CUID},
+            status=201,
+        )
+        assert checkpoint(uri=URI, api_key=API_KEY, api_host=other_host, run_id=EXPERIMENT_CUID) == CHECKPOINT_CUID
+        assert any(c.request.url == f"{other_host}/api/checkpoint" for c in rsps.calls)
+
+
+# ============================================================
 # Online 模式
 # ============================================================
 
 
 class TestCheckpointOnlineMode:
     def test_returns_cuid_on_success(self, mock_online_checkpoint_apis):
-        """正常登记返回平台分配的 cuid"""
+        """同步模式下正常登记返回平台分配的 cuid"""
         init(mode="online", project=PROJECT)
-        assert checkpoint(uri=URI) == CHECKPOINT_CUID
+        assert checkpoint(uri=URI, mode="sync") == CHECKPOINT_CUID
 
-    def test_payload_contains_experiment_id_and_uri(self, mock_online_checkpoint_apis, rsps):
-        """请求 body 包含 experimentId 和 uri"""
-        init(mode="online", project=PROJECT)
-        checkpoint(uri=URI, name="best", step=1000)
+    def test_payload_contains_run_id_and_uri(self, mock_online_checkpoint_apis, rsps):
+        """请求 body 包含 experimentId（取自 run.id）和 uri"""
+        run = init(mode="online", project=PROJECT)
+        checkpoint(uri=URI, name="best", step=1000, mode="sync")
 
         calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
         assert len(calls) == 1
+        assert calls[0].request.headers["Authorization"] == f"ApiKey {API_KEY}"
         body = json.loads(cast(bytes, calls[0].request.body))
-        assert body["experimentId"] == EXPERIMENT_CUID
+        assert body["experimentId"] == run.id
         assert body["uri"] == URI
         assert body["name"] == "best"
         assert body["step"] == 1000
@@ -287,16 +337,32 @@ class TestCheckpointOnlineMode:
     def test_metadata_and_labels_forwarded(self, mock_online_checkpoint_apis, rsps):
         """metadata 和 labels 正确传递"""
         init(mode="online", project=PROJECT)
-        checkpoint(uri=URI, metadata={"optimizer": "AdamW"}, labels=["best", "ready"])
+        checkpoint(uri=URI, metadata={"optimizer": "AdamW"}, labels=["best", "ready"], mode="sync")
 
-        body = json.loads(cast(bytes, [
-            c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")
-        ][0].request.body))
+        body = json.loads(
+            cast(bytes, [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")][0].request.body)
+        )
         assert body["metadata"] == {"optimizer": "AdamW"}
         assert body["labels"] == [{"name": "best"}, {"name": "ready"}]
 
-    def test_server_error_returns_empty_string(self, mock_online_init_apis, rsps):
-        """后端 4xx 返回空字符串，不抛异常"""
+    def test_uses_client_credentials_when_client_exists(self, mock_online_checkpoint_apis, rsps, monkeypatch):
+        """存在 client 时，key 与 host 直接取自 client，而不是 settings"""
+        import swanlab.sdk.cmd.checkpoint as checkpoint_module
+
+        monkeypatch.setattr(
+            checkpoint_module,
+            "create_settings",
+            lambda: type("S", (), {"api_key": "settings-key", "api_host": "https://wrong.host"})(),
+        )
+        init(mode="online", project=PROJECT)
+        assert checkpoint(uri=URI, mode="sync") == CHECKPOINT_CUID
+
+        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        assert len(calls) == 1
+        assert calls[0].request.headers["Authorization"] == f"ApiKey {API_KEY}"
+
+    def test_server_error_returns_none(self, mock_online_init_apis, rsps):
+        """后端 4xx 返回 None，不抛异常"""
         rsps.add(
             responses_lib.POST,
             f"{API_HOST}/api/checkpoint",
@@ -304,7 +370,34 @@ class TestCheckpointOnlineMode:
             status=400,
         )
         init(mode="online", project=PROJECT)
-        assert checkpoint(uri=URI) == ""
+        assert checkpoint(uri=URI, mode="sync") is None
+
+    def test_falls_back_to_sync_when_submit_fails(self, mock_online_checkpoint_apis, rsps, monkeypatch):
+        """异步提交失败（如线程池已关闭）时退化为同步，仍能拿到 cuid"""
+        run = init(mode="online", project=PROJECT)
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("pool is shut down")
+
+        monkeypatch.setattr(run, "submit_background", boom)
+        assert checkpoint(uri=URI) == CHECKPOINT_CUID
+
+        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        assert len(calls) == 1
+
+    def test_async_default_submits_and_finish_waits(self, mock_online_checkpoint_apis_with_log, rsps):
+        """默认异步：立即返回空字符串，finish() 等待请求完成"""
+        run = init(mode="online", project=PROJECT)
+        run.log({"loss": 0.5})  # step 0
+        assert checkpoint(uri=URI, name="best") == ""
+
+        run.finish()
+
+        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        assert len(calls) == 1
+        body = json.loads(cast(bytes, calls[0].request.body))
+        assert body["name"] == "best"
+        assert body["step"] == 0
 
 
 # ============================================================
@@ -320,27 +413,28 @@ class TestCheckpointStepResolution:
     def test_auto_step_from_active_run(self, mock_online_checkpoint_apis_with_log, rsps):
         """未传 step：从 active run 的 global_step 取"""
         run = init(mode="online", project=PROJECT)
-        run.log({"loss": 0.5})   # step 0
-        run.log({"loss": 0.4})   # step 1
-        checkpoint(uri=URI)
+        run.log({"loss": 0.5})  # step 0
+        run.log({"loss": 0.4})  # step 1
+        checkpoint(uri=URI, mode="sync")
         assert self._get_checkpoint_body(rsps)["step"] == 1
 
     def test_explicit_step_overrides_auto(self, mock_online_checkpoint_apis_with_log, rsps):
         """显式传 step 时使用传入值"""
         run = init(mode="online", project=PROJECT)
         run.log({"loss": 0.5})
-        checkpoint(uri=URI, step=500)
+        checkpoint(uri=URI, step=500, mode="sync")
         assert self._get_checkpoint_body(rsps)["step"] == 500
 
-    def test_explicit_none_step_not_in_body(self, mock_online_checkpoint_apis_with_log, rsps):
-        """step=None → strip_none 移除该字段，服务端等价于 null"""
+    def test_explicit_none_step_falls_back_to_global_step(self, mock_online_checkpoint_apis_with_log, rsps):
+        """step=None 等同于未传：取 active run 的 global_step"""
         run = init(mode="online", project=PROJECT)
-        run.log({"loss": 0.5})
-        checkpoint(uri=URI, step=None)
-        assert "step" not in self._get_checkpoint_body(rsps)
+        run.log({"loss": 0.5})  # step 0
+        run.log({"loss": 0.4})  # step 1
+        checkpoint(uri=URI, step=None, mode="sync")
+        assert self._get_checkpoint_body(rsps)["step"] == 1
 
     def test_no_log_step_is_none(self, mock_online_checkpoint_apis, rsps):
         """run 从未 log（global_step=-1）时 step 为 null"""
         init(mode="online", project=PROJECT)
-        checkpoint(uri=URI)
+        checkpoint(uri=URI, mode="sync")
         assert self._get_checkpoint_body(rsps).get("step") is None

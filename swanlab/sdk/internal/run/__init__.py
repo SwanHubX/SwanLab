@@ -328,6 +328,28 @@ class Run:
         """
         return not fork.is_forked(self._init_pid) and self._state == "running"
 
+    @property
+    def step(self) -> Optional[int]:
+        """Current global step of the run, or ``None`` if no step has been logged yet."""
+        gs = self._ctx.global_step
+        return gs if gs >= 0 else None
+
+    @with_api("run.submit_background()", must_alive=False)
+    def submit_background(self, func: Callable, *args, **kwargs) -> Optional[Future]:
+        """Submit a task to this run's background thread pool.
+
+        Used by APIs that can be flushed asynchronously (e.g. ``swanlab.checkpoint``).
+        ``finish()`` waits for all submitted tasks before closing the run.
+
+        :return: The task future, or ``None`` when the run is no longer alive.
+            Callers should fall back to synchronous execution in that case.
+        :raises RuntimeError: In a forked child process, or when the pool has
+            already been shut down. Callers that must not fail should handle it.
+        """
+        if not self.alive:
+            return None
+        return self._components.asynctask.submit(func, args=args, kwargs=kwargs)
+
     # ----------------------------------
     # 上下文管理器，允许用户以 with 语句启动和结束运行
     # ----------------------------------

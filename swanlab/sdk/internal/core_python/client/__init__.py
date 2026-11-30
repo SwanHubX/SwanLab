@@ -11,7 +11,20 @@ from swanlab.sdk.internal.pkg import client, console
 from swanlab.sdk.internal.pkg.client import STARTUP_RETRIES
 from swanlab.sdk.typings.pkg.client import JSONBody, JSONDict
 
-__all__ = ["exists", "reset", "new", "get", "post", "put", "patch", "delete", "STARTUP_RETRIES"]
+__all__ = [
+    "exists",
+    "reset",
+    "new",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "username",
+    "api_key",
+    "api_host",
+    "STARTUP_RETRIES",
+]
 
 # ==============================================================================
 # 模块级全局状态与代理快捷函数
@@ -74,3 +87,13 @@ def delete(url: str, retries: Optional[int] = None, log_error: bool = True):
 
 def username() -> str:
     return _get_client().username
+
+
+def api_key() -> str:
+    """获取当前客户端的 API Key。"""
+    return _get_client().api_key
+
+
+def api_host() -> str:
+    """获取当前客户端的 API 服务地址（不含 /api 路径前缀）。"""
+    return _get_client().api_host
