@@ -17,14 +17,14 @@ from swanlab.sdk.internal.settings import create_settings
 __all__ = ["checkpoint"]
 
 
-def _post_checkpoint(api_host: str, api_key: str, body: Dict) -> Optional[str]:
+def _post_checkpoint(api_host: str, api_key: str, username: str, project: str, body: Dict) -> Optional[str]:
     """发送 checkpoint 登记请求。
 
     checkpoint 不允许抛异常：任何失败都只告警并返回 None。
     """
     with safe.block(message="swanlab.checkpoint() failed to register checkpoint"):
         resp = requests.post(
-            f"{api_host.rstrip('/')}/api/checkpoint",
+            f"{api_host.rstrip('/')}/api/checkpoint/{username}/{project}/create",
             json=body,
             headers={"Authorization": f"ApiKey {api_key}"},
             timeout=10,
@@ -37,15 +37,17 @@ def _post_checkpoint(api_host: str, api_key: str, body: Dict) -> Optional[str]:
 def checkpoint(
     uri: str,
     *,
-    name: Optional[str] = None,
-    description: Optional[str] = None,
-    run_id: Optional[str] = None,
-    step: Optional[int] = None,
-    labels: Optional[List[str]] = None,
-    metadata: Optional[Dict] = None,
+    mode: Literal["async", "sync"] = "async",
     api_key: Optional[str] = None,
     api_host: Optional[str] = None,
-    mode: Literal["async", "sync"] = "async",
+    username: Optional[str] = None,
+    project: Optional[str] = None,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    metadata: Optional[Dict] = None,
+    tags: Optional[List[str]] = None,
+    run_id: Optional[str] = None,
+    step: Optional[int] = None,
 ) -> Optional[str]:
     """Register a checkpoint with the SwanLab platform.
 
@@ -53,26 +55,15 @@ def checkpoint(
     along with metadata about the training state at that point.
 
     Works both inside a training run and standalone: with an active online run the
-    run's ID, step and API key are filled in automatically; without one, pass
-    ``run_id`` and ``api_key`` explicitly.
+    run's ID, step, workspace/project and API key are filled in automatically;
+    without one, pass ``run_id``, ``username``, ``project`` and ``api_key``
+    explicitly.
 
     This function never raises: failures are reported with a warning and ``None``.
 
     :param uri: Path or URI pointing to the checkpoint. Any scheme is accepted
         (local path, ``s3://``, ``hf://``, etc.). The platform stores this value
         as-is without accessing or validating the target.
-    :param name: Human-readable name for the checkpoint. If omitted, the platform
-        derives one from the last segment of ``uri``.
-    :param description: Optional free-text note.
-    :param run_id: Run ID of the source run. Either a run ID or an experiment ID
-        is accepted. Defaults to the active online run's ID. Required if no run
-        is active.
-    :param step: Training step at which the checkpoint was saved. Defaults to the
-        active run's current global step, and is left unset when no run is active
-        or the run has not logged a step.
-    :param labels: Optional list of label names, e.g. ``["best", "ready-for-eval"]``.
-    :param metadata: Optional dict of arbitrary key/value pairs (e.g. optimizer
-        settings, learning rate) stored alongside the checkpoint record.
     :param mode: How to send the request when a run is active:
 
         - ``"async"`` (default) — submit to the run's background pool and return
@@ -85,6 +76,22 @@ def checkpoint(
         ``swanlab.login``). Required if neither is available.
     :param api_host: API host to send the request to. Defaults to the active
         client's host, then the configured API host.
+    :param username: Workspace (owner) name of the project. Defaults to the active
+        run's workspace. Required if no run is active.
+    :param project: Project name. Defaults to the active run's project. Required
+        if no run is active.
+    :param name: Human-readable name for the checkpoint. If omitted, the platform
+        derives one from the last segment of ``uri``.
+    :param description: Optional free-text note.
+    :param metadata: Optional dict of arbitrary key/value pairs (e.g. optimizer
+        settings, learning rate) stored alongside the checkpoint record.
+    :param tags: Optional list of tag names, e.g. ``["best", "ready-for-eval"]``.
+    :param run_id: Run ID of the source run. Either a run ID or an experiment ID
+        is accepted. Defaults to the active online run's ID. Required if no run
+        is active.
+    :param step: Training step at which the checkpoint was saved. Defaults to the
+        active run's current global step, and is left unset when no run is active
+        or the run has not logged a step.
     :return: The platform-assigned checkpoint ``cuid`` in synchronous mode, an
         empty string when the request was submitted asynchronously, or ``None``
         when registration is skipped or fails.
@@ -106,15 +113,19 @@ def checkpoint(
         >>> cuid = swanlab.checkpoint(
         ...     uri="s3://my-bucket/run-a/checkpoint-500",
         ...     api_key="your-api-key",
+        ...     username="my-workspace",
+        ...     project="my-project",
         ...     run_id="clxi2v9abc0001...",
         ...     step=500,
         ...     name="val-best",
-        ...     labels=["best"],
+        ...     tags=["best"],
         ... )
     """
     active_run = get_run() if has_run() else None
 
-    # ── 有活跃 run：自动补全实验与步数；没有：完全依赖显式参数 ────────────────────
+    # ── 有活跃 run：自动补全实验/项目/步数；没有：完全依赖显式参数 ──────────────
+    resolved_username = username
+    resolved_project = project
     if active_run is not None:
         if active_run.mode != "online":
             console.warning(
@@ -124,12 +135,25 @@ def checkpoint(
             return None
         resolved_run_id = run_id or active_run.id
         step = step if step is not None else active_run.step
+        if resolved_username is None or resolved_project is None:
+            # run.path 格式：/:username/:project_name/:run_id
+            parts = active_run.path.strip("/").split("/", 2)
+            if len(parts) >= 2:
+                resolved_username = resolved_username or parts[0]
+                resolved_project = resolved_project or parts[1]
     else:
         resolved_run_id = run_id
 
     if resolved_run_id is None:
         console.warning(
             "swanlab.checkpoint() requires run_id= when no run is active. This checkpoint will not be registered."
+        )
+        return None
+
+    if not resolved_username or not resolved_project:
+        console.warning(
+            "swanlab.checkpoint() requires username= and project= when no run is active. "
+            "This checkpoint will not be registered."
         )
         return None
 
@@ -149,7 +173,6 @@ def checkpoint(
         return None
 
     # ── 上报：checkpoint 是独立接口，直接携带 API Key 请求，不经过 core ──────────
-    labels_body = [{"name": n} for n in labels] if labels else None
     body = helper.strip_none(
         {
             "experimentId": resolved_run_id,
@@ -158,7 +181,7 @@ def checkpoint(
             "name": name,
             "description": description,
             "metadata": metadata,
-            "labels": labels_body,
+            "tags": tags,
         }
     )
 
@@ -167,8 +190,10 @@ def checkpoint(
     if active_run is not None and mode == "async":
         future = None
         with safe.block(message="swanlab.checkpoint() failed to submit background task", level="debug"):
-            future = active_run.submit_background(_post_checkpoint, resolved_api_host, resolved_api_key, body)
+            future = active_run.submit_background(
+                _post_checkpoint, resolved_api_host, resolved_api_key, resolved_username, resolved_project, body
+            )
         if future is not None:
             return ""
 
-    return _post_checkpoint(resolved_api_host, resolved_api_key, body)
+    return _post_checkpoint(resolved_api_host, resolved_api_key, resolved_username, resolved_project, body)

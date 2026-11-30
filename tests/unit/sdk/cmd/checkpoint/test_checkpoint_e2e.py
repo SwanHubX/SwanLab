@@ -32,6 +32,7 @@ EXPERIMENT_CUID = "test-experiment-cuid"
 API_KEY = "test-api-key"
 CHECKPOINT_CUID = "test-checkpoint-cuid"
 URI = "s3://my-bucket/run-a/checkpoint-1000"
+CHECKPOINT_PATH = f"/api/checkpoint/{USERNAME}/{PROJECT}/create"
 
 
 # ============================================================
@@ -175,7 +176,7 @@ def mock_heartbeat_api(rsps):
 def mock_checkpoint_api(rsps):
     rsps.add(
         responses_lib.POST,
-        f"{API_HOST}/api/checkpoint",
+        f"{API_HOST}{CHECKPOINT_PATH}",
         json={"cuid": CHECKPOINT_CUID},
         status=201,
     )
@@ -253,7 +254,7 @@ class TestCheckpointNonOnlineMode:
         """任何非 online 场景下不抛出异常"""
         with init(mode="disabled"):
             try:
-                checkpoint(uri=URI, step=None, labels=["best"], metadata={"lr": 0.01})
+                checkpoint(uri=URI, step=None, tags=["best"], metadata={"lr": 0.01})
             except Exception as e:
                 pytest.fail(f"checkpoint() raised: {e}")
 
@@ -265,15 +266,31 @@ class TestCheckpointNonOnlineMode:
 
 class TestCheckpointStandalone:
     def test_standalone_with_api_key(self, mock_online_settings, mock_checkpoint_api, rsps):
-        """无活跃 run 时，凭 api_key + run_id 直接登记"""
-        assert checkpoint(uri=URI, api_key=API_KEY, run_id=EXPERIMENT_CUID) == CHECKPOINT_CUID
+        """无活跃 run 时，凭 api_key + run_id + username + project 直接登记"""
+        assert (
+            checkpoint(
+                uri=URI,
+                api_key=API_KEY,
+                run_id=EXPERIMENT_CUID,
+                username=USERNAME,
+                project=PROJECT,
+            )
+            == CHECKPOINT_CUID
+        )
 
-        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        calls = [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)]
         assert len(calls) == 1
         assert calls[0].request.headers["Authorization"] == f"ApiKey {API_KEY}"
         body = json.loads(cast(bytes, calls[0].request.body))
         assert body["experimentId"] == EXPERIMENT_CUID
         assert "step" not in body
+
+    def test_standalone_without_project_warns(self, monkeypatch):
+        """无活跃 run 且缺 username/project：返回 None 并告警"""
+        warnings = []
+        monkeypatch.setattr(console, "warning", lambda *a, **kw: warnings.append(str(a)))
+        assert checkpoint(uri=URI, api_key=API_KEY, run_id=EXPERIMENT_CUID) is None
+        assert any("username" in w and "project" in w for w in warnings)
 
     def test_standalone_without_run_id_warns(self, monkeypatch):
         """无活跃 run 且未传 run_id：返回 None 并告警"""
@@ -293,7 +310,7 @@ class TestCheckpointStandalone:
             "create_settings",
             lambda: type("S", (), {"api_key": None, "api_host": API_HOST})(),
         )
-        assert checkpoint(uri=URI, run_id=EXPERIMENT_CUID) is None
+        assert checkpoint(uri=URI, run_id=EXPERIMENT_CUID, username=USERNAME, project=PROJECT) is None
         assert any("api_key" in w for w in warnings)
 
     def test_explicit_api_host_overrides_settings(self, mock_online_settings, rsps):
@@ -301,12 +318,22 @@ class TestCheckpointStandalone:
         other_host = "https://other.api.host"
         rsps.add(
             responses_lib.POST,
-            f"{other_host}/api/checkpoint",
+            f"{other_host}{CHECKPOINT_PATH}",
             json={"cuid": CHECKPOINT_CUID},
             status=201,
         )
-        assert checkpoint(uri=URI, api_key=API_KEY, api_host=other_host, run_id=EXPERIMENT_CUID) == CHECKPOINT_CUID
-        assert any(c.request.url == f"{other_host}/api/checkpoint" for c in rsps.calls)
+        assert (
+            checkpoint(
+                uri=URI,
+                api_key=API_KEY,
+                api_host=other_host,
+                run_id=EXPERIMENT_CUID,
+                username=USERNAME,
+                project=PROJECT,
+            )
+            == CHECKPOINT_CUID
+        )
+        assert any(c.request.url == f"{other_host}{CHECKPOINT_PATH}" for c in rsps.calls)
 
 
 # ============================================================
@@ -325,7 +352,7 @@ class TestCheckpointOnlineMode:
         run = init(mode="online", project=PROJECT)
         checkpoint(uri=URI, name="best", step=1000, mode="sync")
 
-        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        calls = [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)]
         assert len(calls) == 1
         assert calls[0].request.headers["Authorization"] == f"ApiKey {API_KEY}"
         body = json.loads(cast(bytes, calls[0].request.body))
@@ -334,16 +361,16 @@ class TestCheckpointOnlineMode:
         assert body["name"] == "best"
         assert body["step"] == 1000
 
-    def test_metadata_and_labels_forwarded(self, mock_online_checkpoint_apis, rsps):
-        """metadata 和 labels 正确传递"""
+    def test_metadata_and_tags_forwarded(self, mock_online_checkpoint_apis, rsps):
+        """metadata 和 tags 正确传递"""
         init(mode="online", project=PROJECT)
-        checkpoint(uri=URI, metadata={"optimizer": "AdamW"}, labels=["best", "ready"], mode="sync")
+        checkpoint(uri=URI, metadata={"optimizer": "AdamW"}, tags=["best", "ready"], mode="sync")
 
         body = json.loads(
-            cast(bytes, [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")][0].request.body)
+            cast(bytes, [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)][0].request.body)
         )
         assert body["metadata"] == {"optimizer": "AdamW"}
-        assert body["labels"] == [{"name": "best"}, {"name": "ready"}]
+        assert body["tags"] == ["best", "ready"]
 
     def test_uses_client_credentials_when_client_exists(self, mock_online_checkpoint_apis, rsps, monkeypatch):
         """存在 client 时，key 与 host 直接取自 client，而不是 settings"""
@@ -357,7 +384,7 @@ class TestCheckpointOnlineMode:
         init(mode="online", project=PROJECT)
         assert checkpoint(uri=URI, mode="sync") == CHECKPOINT_CUID
 
-        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        calls = [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)]
         assert len(calls) == 1
         assert calls[0].request.headers["Authorization"] == f"ApiKey {API_KEY}"
 
@@ -365,7 +392,7 @@ class TestCheckpointOnlineMode:
         """后端 4xx 返回 None，不抛异常"""
         rsps.add(
             responses_lib.POST,
-            f"{API_HOST}/api/checkpoint",
+            f"{API_HOST}{CHECKPOINT_PATH}",
             json={"message": "bad request"},
             status=400,
         )
@@ -382,7 +409,7 @@ class TestCheckpointOnlineMode:
         monkeypatch.setattr(run, "submit_background", boom)
         assert checkpoint(uri=URI) == CHECKPOINT_CUID
 
-        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        calls = [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)]
         assert len(calls) == 1
 
     def test_async_default_submits_and_finish_waits(self, mock_online_checkpoint_apis_with_log, rsps):
@@ -393,7 +420,7 @@ class TestCheckpointOnlineMode:
 
         run.finish()
 
-        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        calls = [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)]
         assert len(calls) == 1
         body = json.loads(cast(bytes, calls[0].request.body))
         assert body["name"] == "best"
@@ -407,7 +434,7 @@ class TestCheckpointOnlineMode:
 
 class TestCheckpointStepResolution:
     def _get_checkpoint_body(self, rsps) -> dict:
-        calls = [c for c in rsps.calls if c.request.url.endswith("/api/checkpoint")]
+        calls = [c for c in rsps.calls if c.request.url.endswith(CHECKPOINT_PATH)]
         return json.loads(cast(bytes, calls[0].request.body))
 
     def test_auto_step_from_active_run(self, mock_online_checkpoint_apis_with_log, rsps):

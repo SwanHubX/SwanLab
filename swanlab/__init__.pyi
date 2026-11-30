@@ -827,15 +827,17 @@ def save(
 def checkpoint(
     uri: str,
     *,
-    name: Optional[str] = None,
-    description: Optional[str] = None,
-    run_id: Optional[str] = None,
-    step: Optional[int] = None,
-    labels: Optional[List[str]] = None,
-    metadata: Optional[dict] = None,
     mode: Literal["async", "sync"] = "async",
     api_key: Optional[str] = None,
     api_host: Optional[str] = None,
+    username: Optional[str] = None,
+    project: Optional[str] = None,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+    metadata: Optional[dict] = None,
+    tags: Optional[List[str]] = None,
+    run_id: Optional[str] = None,
+    step: Optional[int] = None,
 ) -> Optional[str]:
     """Register a checkpoint with the SwanLab platform.
 
@@ -843,26 +845,15 @@ def checkpoint(
     along with metadata about the training state at that point.
 
     Works both inside a training run and standalone: with an active online run the
-    run's ID, step and API key are filled in automatically; without one, pass
-    ``run_id`` and ``api_key`` explicitly.
+    run's ID, step, workspace/project and API key are filled in automatically;
+    without one, pass ``run_id``, ``username``, ``project`` and ``api_key``
+    explicitly.
 
     This function never raises: failures are reported with a warning and ``None``.
 
     :param uri: Path or URI pointing to the checkpoint. Any scheme is accepted
         (local path, ``s3://``, ``hf://``, etc.). The platform stores this value
         as-is without accessing or validating the target.
-    :param name: Human-readable name for the checkpoint. If omitted, the platform
-        derives one from the last segment of ``uri``.
-    :param description: Optional free-text note.
-    :param run_id: Run ID of the source run. Either a run ID or an experiment ID
-        is accepted. Defaults to the active online run's ID. Required if no run
-        is active.
-    :param step: Training step at which the checkpoint was saved. Defaults to the
-        active run's current global step, and is left unset when no run is active
-        or the run has not logged a step.
-    :param labels: Optional list of label names, e.g. ``["best", "ready-for-eval"]``.
-    :param metadata: Optional dict of arbitrary key/value pairs (e.g. optimizer
-        settings, learning rate) stored alongside the checkpoint record.
     :param mode: How to send the request when a run is active:
 
         - ``"async"`` (default) — submit to the run's background pool and return
@@ -875,6 +866,22 @@ def checkpoint(
         ``swanlab.login``). Required if neither is available.
     :param api_host: API host to send the request to. Defaults to the active
         client's host, then the configured API host.
+    :param username: Workspace (owner) name of the project. Defaults to the active
+        run's workspace. Required if no run is active.
+    :param project: Project name. Defaults to the active run's project. Required
+        if no run is active.
+    :param name: Human-readable name for the checkpoint. If omitted, the platform
+        derives one from the last segment of ``uri``.
+    :param description: Optional free-text note.
+    :param metadata: Optional dict of arbitrary key/value pairs (e.g. optimizer
+        settings, learning rate) stored alongside the checkpoint record.
+    :param tags: Optional list of tag names, e.g. ``["best", "ready-for-eval"]``.
+    :param run_id: Run ID of the source run. Either a run ID or an experiment ID
+        is accepted. Defaults to the active online run's ID. Required if no run
+        is active.
+    :param step: Training step at which the checkpoint was saved. Defaults to the
+        active run's current global step, and is left unset when no run is active
+        or the run has not logged a step.
     :return: The platform-assigned checkpoint ``cuid`` in synchronous mode, an
         empty string when the request was submitted asynchronously, or ``None``
         when registration is skipped or fails.
