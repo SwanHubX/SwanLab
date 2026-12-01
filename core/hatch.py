@@ -52,6 +52,7 @@ def build_core(
             str(go_binary),
             "build",
             "-trimpath",
+            "-tags=grpcnotrace",
             f"-ldflags={ldflags}",
             "-o",
             str(output),
