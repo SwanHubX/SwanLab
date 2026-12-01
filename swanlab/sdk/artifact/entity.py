@@ -5,10 +5,35 @@
 @description: Artifact 公共对象：工件、引用与版本
 """
 
+import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional
 
 __all__ = ["Artifact", "ArtifactReference", "ArtifactVersion"]
+
+# 与服务端契约保持一致：名称项目内唯一，类型首次登记后不可更改。
+ARTIFACT_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
+ARTIFACT_TYPE_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$")
+
+
+def validate_artifact_name(name: str) -> str:
+    """校验并返回去除两端空白后的工件名。"""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Artifact name must be a non-empty string.")
+    value = name.strip()
+    if not ARTIFACT_NAME_PATTERN.fullmatch(value):
+        raise ValueError(f"Artifact name {value!r} is invalid; it must match {ARTIFACT_NAME_PATTERN.pattern}.")
+    return value
+
+
+def validate_artifact_type(type: str) -> str:
+    """校验并返回去除两端空白后的工件类型。"""
+    if not isinstance(type, str) or not type.strip():
+        raise ValueError("Artifact type must be a non-empty string.")
+    value = type.strip()
+    if not ARTIFACT_TYPE_PATTERN.fullmatch(value):
+        raise ValueError(f"Artifact type {value!r} is invalid; it must match {ARTIFACT_TYPE_PATTERN.pattern}.")
+    return value
 
 
 @dataclass
@@ -80,12 +105,8 @@ class Artifact:
     """
 
     def __init__(self, name: str, type: str, metadata: Optional[Mapping[str, Any]] = None) -> None:
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("Artifact name must be a non-empty string.")
-        if not isinstance(type, str) or not type.strip():
-            raise ValueError("Artifact type must be a non-empty string.")
-        self.name = name.strip()
-        self.type = type.strip()
+        self.name = validate_artifact_name(name)
+        self.type = validate_artifact_type(type)
         self.metadata: Optional[Dict[str, Any]] = dict(metadata) if metadata is not None else None
         self._references: List[ArtifactReference] = []
 

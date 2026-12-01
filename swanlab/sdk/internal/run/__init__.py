@@ -39,6 +39,7 @@ from swanlab.sdk.artifact import Artifact, ArtifactVersion
 from swanlab.sdk.artifact import log_artifact as _log_artifact
 from swanlab.sdk.artifact import use_artifact as _use_artifact
 from swanlab.sdk.artifact.api import resolve_run_expid as _resolve_run_expid
+from swanlab.sdk.artifact.entity import validate_artifact_name as _validate_artifact_name
 from swanlab.sdk.internal.bus import FileSaveEvent, MetricDefineEvent, MetricLogEvent
 from swanlab.sdk.internal.context import RunContext
 from swanlab.sdk.internal.core_python import client
@@ -691,9 +692,12 @@ class Run:
                 f"the current mode is '{self.mode}' and no request was sent."
             )
             return None
-        name, separator, version = ref.partition(":")
+        if not isinstance(ref, str):
+            raise TypeError(f"ref must be a string like 'name:alias' or 'name:vN', but got {ref.__class__.__name__}.")
+        name, separator, version = ref.strip().partition(":")
         if not separator or not name or not version:
             raise ValueError(f"Artifact reference must be 'name:alias' or 'name:vN', but got {ref!r}.")
+        name = _validate_artifact_name(name)
         username, project, expid = self._artifact_target()
         return _use_artifact(
             username,

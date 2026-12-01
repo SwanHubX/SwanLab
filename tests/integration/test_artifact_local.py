@@ -51,10 +51,17 @@ def test_artifact_log_use_and_cuid(monkeypatch, tmp_path):
         artifact.add_reference("s3://bucket/it/train", path="train", size=1024, digest="sha256:abc")
 
         first = run.log_artifact(artifact, aliases=["raw"])
-        second = run.log_artifact(artifact, aliases=["raw"])
+        second = run.log_artifact(artifact, aliases=["best"])
         assert first is not None and first.version == 0
         assert second is not None and second.version == 1
         assert first.client_key != second.client_key
+        assert {"latest", "raw"}.issubset(set(first.aliases))
+        assert {"latest", "best"}.issubset(set(second.aliases))
+        assert "raw" not in second.aliases
+
+        # 未提交的旧别名仍指向 v0
+        raw_version = http.get(f"/project/{workspace}/{project}/artifacts/{artifact_name}/versions/raw").data
+        assert raw_version["version"]["version"] == 0
 
         used = run.use_artifact(f"{artifact_name}:latest", type="dataset")
         assert used is not None and used.version == 1
