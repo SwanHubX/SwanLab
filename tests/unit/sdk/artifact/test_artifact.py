@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional, cast
 
 import pytest
 
+from swanlab.exceptions import ApiError
 from swanlab.sdk.artifact import Artifact, ArtifactVersion
 from swanlab.sdk.artifact.api import resolve_run_expid
 from swanlab.sdk.internal.pkg import fork
@@ -86,6 +87,16 @@ class TestArtifactEntity:
         artifact = Artifact("imagenet", "dataset")
         with pytest.raises(ValueError):
             artifact.add_reference("")
+
+    @pytest.mark.parametrize("name", ["imagenet/train", ".imagenet", "imagenet train", "a" * 129])
+    def test_invalid_name_rejected(self, name):
+        with pytest.raises(ValueError, match="Artifact name"):
+            Artifact(name, "dataset")
+
+    @pytest.mark.parametrize("type", ["dataset/train", ".dataset", "dataset train", "a" * 65])
+    def test_invalid_type_rejected(self, type):
+        with pytest.raises(ValueError, match="Artifact type"):
+            Artifact("imagenet", type)
 
     def test_version_references_from_response(self):
         version = ArtifactVersion(
@@ -215,6 +226,17 @@ class TestRunLogArtifact:
         with pytest.raises(TypeError):
             run.log_artifact(cast(Any, "imagenet"))
 
+    def test_api_error_is_propagated(self, monkeypatch):
+        def fake_post(*_args: Any, **_kwargs: Any):
+            raise ApiError(None, method="POST", code="Artifact_Type_Conflict", message="artifact type conflict")
+
+        monkeypatch.setattr("swanlab.sdk.artifact.api.http.post", fake_post)
+
+        run = _make_run()
+        with pytest.raises(ApiError) as exc_info:
+            run.log_artifact(Artifact("imagenet", "dataset"))
+        assert exc_info.value.code == "Artifact_Type_Conflict"
+
 
 class TestRunUseArtifact:
     def test_use_alias(self, monkeypatch):
@@ -265,5 +287,23 @@ class TestRunUseArtifact:
 
         run = _make_run()
         with pytest.raises(ValueError, match="name:alias"):
+            run.use_artifact(ref)
+        assert used == []
+
+    def test_rejects_non_string_reference(self):
+        run = _make_run()
+        with pytest.raises(TypeError, match="ref must be a string"):
+            run.use_artifact(cast(Any, 123))
+
+    @pytest.mark.parametrize("ref", ["imagenet/train:latest", ".imagenet:latest", "imagenet train:latest"])
+    def test_rejects_invalid_name_in_reference(self, monkeypatch, ref):
+        used = []
+        monkeypatch.setattr(
+            "swanlab.sdk.artifact.api.http.post",
+            lambda *args, **kwargs: used.append((args, kwargs)),
+        )
+
+        run = _make_run()
+        with pytest.raises(ValueError, match="Artifact name"):
             run.use_artifact(ref)
         assert used == []

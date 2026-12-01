@@ -8,11 +8,14 @@ to swanlab/__init__.py.
 
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Union
 
 from . import utils
 from .api import Api
 from .sdk import (
+    Artifact,
+    ArtifactReference,
+    ArtifactVersion,
     Audio,
     Callback,
     ECharts,
@@ -54,60 +57,8 @@ from .sdk.typings.run.transforms.video import VideoDatasType, VideoFormat
 
 __version__: str
 
-# ── artifact ───────────────────────────────────────────────────────────────────
-
-class ArtifactReference:
-    """A single external reference registered in an artifact version."""
-
-    uri: str
-    path: Optional[str]
-    size: Optional[int]
-    digest: Optional[str]
-    etag: Optional[str]
-    is_prefix: bool
-
-    @property
-    def resolved_path(self) -> str: ...
-    def to_payload(self) -> Dict[str, Any]: ...
-
-class Artifact:
-    """A local artifact definition submitted by ``run.log_artifact``."""
-
-    name: str
-    type: str
-    metadata: Optional[Dict[str, Any]]
-
-    def __init__(self, name: str, type: str, metadata: Optional[Mapping[str, Any]] = None) -> None: ...
-    def add_reference(
-        self,
-        uri: str,
-        path: Optional[str] = None,
-        size: Optional[int] = None,
-        digest: Optional[str] = None,
-        etag: Optional[str] = None,
-        is_prefix: bool = False,
-    ) -> ArtifactReference: ...
-    def references(self) -> List[ArtifactReference]: ...
-    def to_files_payload(self) -> List[Dict[str, Any]]: ...
-
-class ArtifactVersion:
-    """An artifact version returned by ``run.log_artifact`` or ``run.use_artifact``."""
-
-    replayed: bool
-
-    @property
-    def name(self) -> str: ...
-    @property
-    def type(self) -> str: ...
-    @property
-    def version(self) -> int: ...
-    @property
-    def metadata(self) -> Optional[Dict[str, Any]]: ...
-    @property
-    def client_key(self) -> Optional[str]: ...
-    @property
-    def aliases(self) -> List[str]: ...
-    def references(self) -> List[ArtifactReference]: ...
+# Artifact 类型统一从 swanlab.sdk.artifact 导出，避免顶层 stub 与运行时产生名义类型差异。
+# `Artifact` / `ArtifactReference` / `ArtifactVersion` 已在上方 `.sdk` 导入中声明。
 
 __all__ = [
     # cmd
