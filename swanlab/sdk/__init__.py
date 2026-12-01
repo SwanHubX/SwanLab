@@ -5,6 +5,7 @@
 @description: SwanLab SDK，负责SwanLab库的核心指标上传功能
 """
 
+from swanlab.sdk.artifact import Artifact, ArtifactReference, ArtifactVersion
 from swanlab.sdk.internal.run.components.config import config
 
 from .cmd import utils as cmd_utils
@@ -94,6 +95,10 @@ __all__ = [
     "Video",
     "echarts",
     "plot",
+    # artifact
+    "Artifact",
+    "ArtifactReference",
+    "ArtifactVersion",
     # protocol
     "Callback",
     "Settings",

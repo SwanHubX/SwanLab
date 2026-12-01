@@ -35,6 +35,10 @@ from swanlab.proto.swanlab.operation.v1.operation_pb2 import (
     OperationStats,
 )
 from swanlab.proto.swanlab.run.v1.run_pb2 import FinishRecord
+from swanlab.sdk.artifact import Artifact, ArtifactVersion
+from swanlab.sdk.artifact import log_artifact as _log_artifact
+from swanlab.sdk.artifact import use_artifact as _use_artifact
+from swanlab.sdk.artifact.api import resolve_run_expid as _resolve_run_expid
 from swanlab.sdk.internal.bus import FileSaveEvent, MetricDefineEvent, MetricLogEvent
 from swanlab.sdk.internal.context import RunContext
 from swanlab.sdk.internal.core_python import client
@@ -613,6 +617,92 @@ class Run:
         # 展平字典并在内部进行合规性验证和截断
         flatten_data = fmt.flatten_dict(this_data)
         self._components.emitter.emit(MetricLogEvent(data=flatten_data, step=next_step, timestamp=ts))
+
+    # ----------------------------------
+    # 公开 API：Artifact
+    # ----------------------------------
+    def _artifact_target(self) -> Tuple[str, str, str]:
+        """读取工件所在项目与当前 run 的 ``expid``。"""
+        settings = self._ctx.config.settings
+        username = settings.project.workspace
+        project = settings.project.name
+        if not username or not project:
+            raise RuntimeError("Artifact operations require an initialized online project.")
+        expid = _resolve_run_expid(self.path)
+        return username, project, expid
+
+    @with_api("run.log_artifact()")
+    def log_artifact(self, artifact: Artifact, aliases: Optional[List[str]] = None) -> Optional[ArtifactVersion]:
+        """Log an artifact and create a new version in the current online run.
+
+        This registers external references only; SwanLab does not upload or store
+        the referenced files. Artifacts are supported in online mode only.
+
+        :param artifact: Artifact created with ``swanlab.Artifact``.
+        :param aliases: Aliases to point at the new version.
+        :return: The created artifact version, or None outside online mode.
+
+        Examples:
+
+            >>> import swanlab
+            >>> run = swanlab.init(mode="online", project="my_project")
+            >>> dataset = swanlab.Artifact("imagenet", type="dataset", metadata={"source": "s3"})
+            >>> dataset.add_reference("s3://bucket/imagenet/train", path="train")
+            >>> version = run.log_artifact(dataset, aliases=["raw"])
+        """
+        if self.mode != "online":
+            console.warning(
+                "Artifact logging is only supported in online mode; "
+                f"the current mode is '{self.mode}' and no request was sent."
+            )
+            return None
+        if not isinstance(artifact, Artifact):
+            raise TypeError(f"artifact must be a swanlab.Artifact, but got {type(artifact).__name__}.")
+        username, project, expid = self._artifact_target()
+        return _log_artifact(
+            username,
+            project,
+            artifact,
+            expid=expid,
+            aliases=list(aliases or []),
+        )
+
+    @with_api("run.use_artifact()")
+    def use_artifact(self, ref: str, type: Optional[str] = None) -> Optional[ArtifactVersion]:
+        """Use an artifact version as an input of the current online run.
+
+        The reference must be ``"name:alias"`` or ``"name:vN"``. Using an artifact
+        writes input lineage only and does not create a new version.
+
+        :param ref: Artifact reference in ``name:alias`` or ``name:vN`` form.
+        :param type: Optional artifact type; rejected by the server when it mismatches.
+        :return: The used artifact version, or None outside online mode.
+
+        Examples:
+
+            >>> import swanlab
+            >>> run = swanlab.init(mode="online", project="my_project")
+            >>> dataset = run.use_artifact("imagenet:latest", type="dataset")
+            >>> dataset.references()
+        """
+        if self.mode != "online":
+            console.warning(
+                "Artifact usage is only supported in online mode; "
+                f"the current mode is '{self.mode}' and no request was sent."
+            )
+            return None
+        name, separator, version = ref.partition(":")
+        if not separator or not name or not version:
+            raise ValueError(f"Artifact reference must be 'name:alias' or 'name:vN', but got {ref!r}.")
+        username, project, expid = self._artifact_target()
+        return _use_artifact(
+            username,
+            project,
+            name,
+            version,
+            expid=expid,
+            type=type,
+        )
 
     @with_api("run.async_log()")
     def async_log(

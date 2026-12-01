@@ -2,6 +2,9 @@ from swanlab.converter.mlf.sync import sync_mlflow
 from swanlab.converter.tfb.sync import sync_tensorboard_torch, sync_tensorboardX
 from swanlab.converter.wb.sync import sync_wandb
 from swanlab.sdk import (
+    Artifact,
+    ArtifactReference,
+    ArtifactVersion,
     Audio,
     Callback,
     ECharts,
@@ -96,6 +99,10 @@ __all__ = [
     "Callback",
     # Api
     "Api",
+    # artifact
+    "Artifact",
+    "ArtifactReference",
+    "ArtifactVersion",
     # deprecated
     "roc_curve",
     "pr_curve",
