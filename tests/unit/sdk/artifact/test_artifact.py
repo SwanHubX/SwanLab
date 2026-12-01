@@ -226,6 +226,45 @@ class TestRunLogArtifact:
         with pytest.raises(TypeError):
             run.log_artifact(cast(Any, "imagenet"))
 
+    def test_rejects_string_aliases(self, monkeypatch):
+        used = []
+        monkeypatch.setattr(
+            "swanlab.sdk.artifact.api.http.post",
+            lambda *args, **kwargs: used.append((args, kwargs)),
+        )
+
+        run = _make_run()
+        with pytest.raises(TypeError, match="aliases must be a list of strings, not a single string"):
+            run.log_artifact(Artifact("imagenet", "dataset"), aliases=cast(Any, "raw"))
+        assert used == []
+
+    def test_rejects_non_string_alias_items(self, monkeypatch):
+        used = []
+        monkeypatch.setattr(
+            "swanlab.sdk.artifact.api.http.post",
+            lambda *args, **kwargs: used.append((args, kwargs)),
+        )
+
+        run = _make_run()
+        with pytest.raises(TypeError, match="aliases must be a list of strings"):
+            run.log_artifact(Artifact("imagenet", "dataset"), aliases=cast(Any, ["raw", 1]))
+        assert used == []
+
+    def test_normal_alias_list_still_passes(self, monkeypatch):
+        calls: List[Dict[str, Any]] = []
+
+        def fake_post(_url: str, data: Optional[Dict[str, Any]] = None, **_kwargs: Any):
+            calls.append(cast(Dict[str, Any], data))
+            return SimpleNamespace(data=_version_payload(version=0))
+
+        monkeypatch.setattr("swanlab.sdk.artifact.api.http.post", fake_post)
+
+        run = _make_run()
+        version = run.log_artifact(Artifact("imagenet", "dataset"), aliases=["raw", "best"])
+
+        assert version is not None
+        assert calls[0]["aliases"] == ["raw", "best"]
+
     def test_api_error_is_propagated(self, monkeypatch):
         def fake_post(*_args: Any, **_kwargs: Any):
             raise ApiError(None, method="POST", code="Artifact_Type_Conflict", message="artifact type conflict")

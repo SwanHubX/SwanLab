@@ -659,6 +659,12 @@ class Run:
             return None
         if not isinstance(artifact, Artifact):
             raise TypeError(f"artifact must be a swanlab.Artifact, but got {type(artifact).__name__}.")
+        if isinstance(aliases, str):
+            raise TypeError("aliases must be a list of strings, not a single string")
+        if aliases is not None and not isinstance(aliases, list):
+            raise TypeError("aliases must be a list of strings")
+        if any(not isinstance(alias, str) for alias in aliases or []):
+            raise TypeError("aliases must be a list of strings")
         username, project, expid = self._artifact_target()
         return _log_artifact(
             username,
