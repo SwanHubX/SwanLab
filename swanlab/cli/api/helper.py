@@ -100,10 +100,12 @@ def api_command(func: Callable) -> Callable:
         *args, host: Optional[str] = None, api_key: Optional[str] = None, save_name: Optional[str] = None, **kwargs
     ):
         try:
+            project = kwargs.get("project")
+            workspace = kwargs.get("workspace")
             if host is None and api_key is None:
-                api = Api()
+                api = Api(project=project, workspace=workspace)
             else:
-                api = Api(host=host, api_key=api_key)
+                api = Api(host=host, api_key=api_key, project=project, workspace=workspace)
         except (ApiError, AuthenticationError) as e:
             raise click.ClickException(str(e)) from None
         try:

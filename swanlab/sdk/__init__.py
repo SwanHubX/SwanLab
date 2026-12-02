@@ -29,6 +29,7 @@ from .cmd.run import (
     log_video,
     save,
 )
+from .cmd.source import log_source, use_source
 from .cmd.sync import build_sync_range, sync
 from .internal import impl, pkg
 from .internal.run import Run, clear_run, get_run, has_run, set_run
@@ -47,7 +48,7 @@ from .internal.run.transforms import (
 )
 from .internal.settings import Settings
 from .protocol import Callback
-from .source import Source, SourceVersion, log_source
+from .source import Source, SourceVersion
 
 __all__ = [
     # cmd
@@ -99,6 +100,7 @@ __all__ = [
     "Source",
     "SourceVersion",
     "log_source",
+    "use_source",
     # protocol
     "Callback",
     "Settings",

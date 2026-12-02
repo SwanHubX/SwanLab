@@ -43,6 +43,7 @@ from swanlab.sdk import (
     require,
     save,
     sync,
+    use_source,
 )
 
 from . import utils
@@ -97,6 +98,7 @@ __all__ = [
     "Source",
     "SourceVersion",
     "log_source",
+    "use_source",
     # utils
     "utils",
     "Settings",

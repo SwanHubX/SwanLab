@@ -7,7 +7,6 @@
 只走运行时已认证的 REST 客户端，不经过 core，也不写入 ``run.swanlab``。
 """
 
-from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import quote
 
@@ -18,7 +17,7 @@ from swanlab.sdk.internal.pkg.client import Client
 from swanlab.sdk.internal.settings import create_settings
 from swanlab.sdk.typings.pkg.client import JSONDict
 
-from .entity import Source, SourceVersion, validate_aliases, validate_source_name, validate_source_type
+from .entity import Source, SourceVersion, validate_source_name, validate_source_type
 
 __all__ = [
     "LOG_PATH",
@@ -26,13 +25,15 @@ __all__ = [
     "VERSION_PATH",
     "build_log_payload",
     "build_use_payload",
+    "build_use_source_payload",
     "fetch_source_version",
     "get_online_client",
-    "log_source",
+    "list_sources",
     "parse_source_ref",
     "post_source",
     "resolve_run_scope",
-    "use_source",
+    "use_source_object",
+    "use_source_ref",
 ]
 
 LOG_PATH = "/project/{username}/{project}/sources"
@@ -90,10 +91,29 @@ def build_use_payload(
     version: str,
     type: Optional[str] = None,
 ) -> JSONDict:
-    """构造 ``POST /sources/:name/use`` 请求体。"""
+    """构造字符串引用消费来源的请求体。"""
     payload: dict = {"expid": expid, "version": version}
     if type is not None:
         payload["type"] = validate_source_type(type)
+    return payload
+
+
+def build_use_source_payload(
+    source: Source,
+    *,
+    expid: str,
+    aliases: Optional[List[str]] = None,
+) -> JSONDict:
+    """构造 Source 对象消费来源的请求体，由服务端 upsert 后写 INPUT。"""
+    payload: dict = {
+        "expid": expid,
+        "name": source.name,
+        "type": source.type,
+        "uris": list(source.uris),
+        "aliases": list(aliases or []),
+    }
+    if source.metadata is not None:
+        payload["metadata"] = source.metadata
     return payload
 
 
@@ -112,7 +132,7 @@ def post_source(
     return SourceVersion(data)
 
 
-def use_source(
+def use_source_ref(
     client: Any,
     username: str,
     project: str,
@@ -121,10 +141,26 @@ def use_source(
     expid: str,
     type: Optional[str] = None,
 ) -> SourceVersion:
-    """消费来源并写入 INPUT 血缘。"""
+    """消费已有来源版本并写入 INPUT 血缘。"""
     name, version = parse_source_ref(ref)
     payload = build_use_payload(expid=expid, version=version, type=type)
     path = USE_PATH.format(username=username, project=project, name=quote(name, safe=""))
+    data = client.post(path, data=payload).data
+    return SourceVersion(data)
+
+
+def use_source_object(
+    client: Any,
+    username: str,
+    project: str,
+    source: Source,
+    *,
+    expid: str,
+    aliases: Optional[List[str]] = None,
+) -> SourceVersion:
+    """把 Source 对象交给服务端 upsert，并写入 INPUT 血缘。"""
+    payload = build_use_source_payload(source, expid=expid, aliases=aliases)
+    path = USE_PATH.format(username=username, project=project, name=quote(source.name, safe=""))
     data = client.post(path, data=payload).data
     return SourceVersion(data)
 
@@ -147,13 +183,23 @@ def fetch_source_version(
     return SourceVersion(data)
 
 
-def _current_mode() -> str:
-    """优先使用运行中的 Run 模式，否则使用当前 Settings。"""
-    from swanlab.sdk.internal.run import get_run, has_run
-
-    if has_run():
-        return get_run().mode
-    return create_settings().mode
+def list_sources(
+    client: Any,
+    username: str,
+    project: str,
+    *,
+    type: Optional[str] = None,
+    search: Optional[str] = None,
+    page: int = 1,
+    size: int = 20,
+) -> JSONDict:
+    """读取项目来源列表。"""
+    params: dict = {"page": page, "size": size}
+    if type is not None:
+        params["type"] = validate_source_type(type)
+    if search:
+        params["search"] = search
+    return client.get(LOG_PATH.format(username=username, project=project), params=params).data
 
 
 def get_online_client() -> Optional[Client]:
@@ -171,50 +217,3 @@ def get_online_client() -> Optional[Client]:
     except AuthenticationError as exc:
         console.warning(f"Failed to authenticate with SwanLab online service: {exc}")
         return None
-
-
-def _standalone_scope(client: Client) -> Tuple[str, str]:
-    """解析独立登记来源时使用的 workspace 与项目名。"""
-    from swanlab.sdk.internal.run import get_run, has_run
-
-    settings = create_settings()
-    if has_run():
-        try:
-            username, project, _ = resolve_run_scope(get_run().path)
-            return username, project
-        except (ValueError, RuntimeError):
-            pass
-
-    raw_username = settings.project.workspace or getattr(client, "username", None)
-    # 防御模块级 client 代理：username 在其上是一个函数，直接 str() 会得到函数 repr。
-    if callable(raw_username):
-        raw_username = raw_username()
-    username = str(raw_username) if raw_username else ""
-    if not username:
-        raise RuntimeError("Cannot resolve workspace for Source operations.")
-    project = settings.project.name or Path.cwd().name
-    return username, str(project)
-
-
-def log_source(source: Source, aliases: Optional[List[str]] = None) -> Optional[SourceVersion]:
-    """登记来源，不要求存在运行中的 run。
-
-    :param source: 通过 :class:`swanlab.Source` 构造的来源。
-    :param aliases: 需要指向该版本的别名。
-    :return: 服务端返回的来源版本；非 online 模式或未登录时返回 ``None``。
-    """
-    if not isinstance(source, Source):
-        raise TypeError(f"source must be a swanlab.Source, but got {type(source).__name__}.")
-    this_aliases = validate_aliases(aliases)
-    mode = _current_mode()
-    if mode != "online":
-        console.warning(
-            f"Source logging is only supported in online mode; the current mode is '{mode}' and no request was sent."
-        )
-        return None
-
-    client = get_online_client()
-    if client is None:
-        return None
-    username, project = _standalone_scope(client)
-    return post_source(client, username, project, source, aliases=this_aliases)

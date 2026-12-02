@@ -101,6 +101,7 @@ __all__ = [
     "Source",
     "SourceVersion",
     "log_source",
+    "use_source",
     # utils
     "utils",
     "Settings",
@@ -846,14 +847,32 @@ def log_source(
     source: Source,
     aliases: Optional[List[str]] = None,
 ) -> Optional[SourceVersion]:
-    """Register a source without requiring an active run.
+    """Register a source as an output of the current run.
 
-    Online mode only. The request is skipped with a warning in local/offline/disabled
-    mode; SwanLab never uploads or stores the referenced URI contents.
+    Requires ``swanlab.init()`` and online mode; otherwise a warning is printed and
+    no request is sent. SwanLab never uploads or stores the referenced URI contents.
 
     :param source: Source created with ``swanlab.Source``.
     :param aliases: Aliases that should point at the returned version.
-    :return: The source version, or None outside online mode.
+    :return: The source version, or None outside an online run.
+    """
+    ...
+
+def use_source(
+    source: Union[Source, str],
+    aliases: Optional[List[str]] = None,
+    type: Optional[str] = None,
+) -> Optional[SourceVersion]:
+    """Use a source as an input of the current run.
+
+    Requires ``swanlab.init()`` and online mode. A ``Source`` object is upserted by
+    the server before writing INPUT lineage; a ``"name:alias"`` / ``"name:vN"``
+    string only references an existing version and returns None when missing.
+
+    :param source: Source object or ``"name:alias"`` / ``"name:vN"`` string.
+    :param aliases: Aliases for a Source object; not allowed for string refs.
+    :param type: Optional source type for a string ref.
+    :return: The source version, or None outside an online run / when missing.
     """
     ...
 

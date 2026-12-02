@@ -59,7 +59,7 @@ from swanlab.sdk.internal.run.transforms import (
 )
 from swanlab.sdk.source import Source, SourceVersion
 from swanlab.sdk.source import api as source_api
-from swanlab.sdk.source.entity import validate_aliases
+from swanlab.sdk.source.entity import validate_aliases, validate_source_type
 from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType
 from swanlab.sdk.typings.run.transforms import CaptionsType
 from swanlab.sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
@@ -1151,17 +1151,56 @@ class Run:
         return source_api.post_source(client, username, project, source, aliases=this_aliases, expid=expid)
 
     @with_api("run.use_source()")
-    def use_source(self, ref: str, type: Optional[str] = None) -> Optional[SourceVersion]:
-        """把来源版本作为当前 run 的输入（INPUT 血缘）。
+    def use_source(
+        self,
+        source: Union[Source, str],
+        aliases: Optional[List[str]] = None,
+        type: Optional[str] = None,
+    ) -> Optional[SourceVersion]:
+        """把来源作为当前 run 的输入，并写入 INPUT 血缘。
 
-        引用必须是 ``name:alias``、``name:vN`` 或 ``name:数字``。来源或版本不存在时
-        只打印 warning 并返回 ``None``，不会创建来源。只在 online 模式下可用。
+        - 传入 ``Source`` 对象时，SDK 不判断来源是否存在，把 name/type/uri/metadata/aliases
+          交给服务端 upsert，由服务端创建或去重后写 INPUT。
+        - 传入 ``"name:alias"`` / ``"name:vN"`` / ``"name:数字"`` 时只引用已有版本；
+          来源或版本不存在时打印 warning 并返回 ``None``，不会创建来源。
 
-        :param ref: 来源引用，例如 ``"imagenet:latest"``。
-        :param type: 可选的来源类型，由服务端校验是否匹配。
+        只在 online 模式下可用。
+
+        :param source: Source 对象或来源引用字符串。
+        :param aliases: Source 对象的别名；字符串引用不支持别名。
+        :param type: 字符串引用可选的来源类型，由服务端校验是否匹配。
         :return: 使用的来源版本；非 online 或来源不存在时返回 ``None``。
         """
-        name, version = source_api.parse_source_ref(ref)
+        if isinstance(source, Source):
+            this_aliases = validate_aliases(aliases)
+            if type is not None and validate_source_type(type) != source.type:
+                raise ValueError(f"Source {source.name!r} has type {source.type!r}, but type={type!r} was requested.")
+            if self.mode != "online":
+                console.warning(
+                    f"Source usage is only supported in online mode; "
+                    f"the current mode is '{self.mode}' and no request was sent."
+                )
+                return None
+            client = source_api.get_online_client()
+            if client is None:
+                return None
+            username, project, expid = self._source_target()
+            return source_api.use_source_object(
+                client,
+                username,
+                project,
+                source,
+                expid=expid,
+                aliases=this_aliases,
+            )
+
+        if not isinstance(source, str):
+            raise TypeError(
+                f"source must be a swanlab.Source or a 'name:alias' string, but got {type(source).__name__}."
+            )
+        if aliases is not None:
+            raise TypeError("aliases are only supported when using a swanlab.Source object.")
+        name, version = source_api.parse_source_ref(source)
         if self.mode != "online":
             console.warning(
                 f"Source usage is only supported in online mode; "
@@ -1173,7 +1212,7 @@ class Run:
             return None
         username, project, expid = self._source_target()
         try:
-            return source_api.use_source(
+            return source_api.use_source_ref(
                 client,
                 username,
                 project,
@@ -1183,7 +1222,7 @@ class Run:
             )
         except ApiError as exc:
             if getattr(exc.response, "status_code", None) == 404:
-                console.warning(f"Source {ref!r} was not found; skipped without creating it.")
+                console.warning(f"Source {source!r} was not found; skipped without creating it.")
                 return None
             raise
 

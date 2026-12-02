@@ -213,5 +213,21 @@ class SourceVersion:
             value = self._source.get("uris")
         return _string_list(value)
 
+    def json(self) -> Dict[str, Any]:
+        """返回可序列化的版本信息。"""
+        payload: Dict[str, Any] = {
+            "name": self.name,
+            "type": self.type,
+            "version": self.version,
+            "uris": self.uris(),
+            "metadata": self.metadata,
+            "aliases": self.aliases,
+        }
+        if self.content_hash is not None:
+            payload["contentHash"] = self.content_hash
+        if self.created_at is not None:
+            payload["createdAt"] = self.created_at
+        return payload
+
     def __repr__(self) -> str:
         return f"SourceVersion(name={self.name!r}, version={self.version}, aliases={self.aliases!r})"
