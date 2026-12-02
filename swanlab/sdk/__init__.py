@@ -47,6 +47,7 @@ from .internal.run.transforms import (
 )
 from .internal.settings import Settings
 from .protocol import Callback
+from .source import Source, SourceVersion, log_source
 
 __all__ = [
     # cmd
@@ -94,6 +95,10 @@ __all__ = [
     "Video",
     "echarts",
     "plot",
+    # source
+    "Source",
+    "SourceVersion",
+    "log_source",
     # protocol
     "Callback",
     "Settings",

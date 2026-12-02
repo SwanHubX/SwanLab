@@ -12,6 +12,8 @@ from swanlab.sdk import (
     Object3D,
     Run,
     Settings,
+    Source,
+    SourceVersion,
     Text,
     Video,
     async_log,
@@ -30,6 +32,7 @@ from swanlab.sdk import (
     log_image,
     log_molecule,
     log_object3d,
+    log_source,
     log_text,
     log_video,
     login,
@@ -90,6 +93,10 @@ __all__ = [
     "Video",
     "plot",
     "echarts",
+    # source
+    "Source",
+    "SourceVersion",
+    "log_source",
     # utils
     "utils",
     "Settings",

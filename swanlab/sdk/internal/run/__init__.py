@@ -23,6 +23,7 @@ from typing import Any, Callable, List, Literal, Mapping, Optional, Tuple, Type,
 
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     DeliverRunFinishRequest,
 )
@@ -56,6 +57,9 @@ from swanlab.sdk.internal.run.transforms import (
     Video,
     normalize_media_input,
 )
+from swanlab.sdk.source import Source, SourceVersion
+from swanlab.sdk.source import api as source_api
+from swanlab.sdk.source.entity import validate_aliases
 from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType
 from swanlab.sdk.typings.run.transforms import CaptionsType
 from swanlab.sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
@@ -110,7 +114,7 @@ class Run:
     """A SwanLab run for tracking experiments.
 
     This class represents a single experiment run and provides methods for logging
-    metrics, artifacts, and metadata. Typically created via `swanlab.init()` and
+    metrics, sources, and metadata. Typically created via `swanlab.init()` and
     accessed via `swanlab.get_run()`.
 
     Attributes:
@@ -1115,6 +1119,73 @@ class Run:
             self._components.emitter.emit(event)
             results.append(str(rel_path))
         return results
+
+    def _source_target(self) -> Tuple[str, str, str]:
+        """返回当前 run 所属的 workspace、项目与 expid。"""
+        return source_api.resolve_run_scope(self.path)
+
+    @with_api("run.log_source()")
+    def log_source(self, source: Source, aliases: Optional[List[str]] = None) -> Optional[SourceVersion]:
+        """登记来源并建立当前 run 到该版本的 OUTPUT 血缘。
+
+        仅登记外部 URI 引用；SwanLab 不上传、不存储 URI 指向的内容。
+        来源只在 online 模式下可用。
+
+        :param source: 通过 ``swanlab.Source`` 构造的来源。
+        :param aliases: 需要指向该版本的别名。
+        :return: 服务端返回的来源版本；非 online 模式返回 ``None``。
+        """
+        if not isinstance(source, Source):
+            raise TypeError(f"source must be a swanlab.Source, but got {type(source).__name__}.")
+        this_aliases = validate_aliases(aliases)
+        if self.mode != "online":
+            console.warning(
+                f"Source logging is only supported in online mode; "
+                f"the current mode is '{self.mode}' and no request was sent."
+            )
+            return None
+        client = source_api.get_online_client()
+        if client is None:
+            return None
+        username, project, expid = self._source_target()
+        return source_api.post_source(client, username, project, source, aliases=this_aliases, expid=expid)
+
+    @with_api("run.use_source()")
+    def use_source(self, ref: str, type: Optional[str] = None) -> Optional[SourceVersion]:
+        """把来源版本作为当前 run 的输入（INPUT 血缘）。
+
+        引用必须是 ``name:alias``、``name:vN`` 或 ``name:数字``。来源或版本不存在时
+        只打印 warning 并返回 ``None``，不会创建来源。只在 online 模式下可用。
+
+        :param ref: 来源引用，例如 ``"imagenet:latest"``。
+        :param type: 可选的来源类型，由服务端校验是否匹配。
+        :return: 使用的来源版本；非 online 或来源不存在时返回 ``None``。
+        """
+        name, version = source_api.parse_source_ref(ref)
+        if self.mode != "online":
+            console.warning(
+                f"Source usage is only supported in online mode; "
+                f"the current mode is '{self.mode}' and no request was sent."
+            )
+            return None
+        client = source_api.get_online_client()
+        if client is None:
+            return None
+        username, project, expid = self._source_target()
+        try:
+            return source_api.use_source(
+                client,
+                username,
+                project,
+                f"{name}:{version}",
+                expid=expid,
+                type=type,
+            )
+        except ApiError as exc:
+            if getattr(exc.response, "status_code", None) == 404:
+                console.warning(f"Source {ref!r} was not found; skipped without creating it.")
+                return None
+            raise
 
     @with_api("run.finish()", must_alive=False)
     def finish(

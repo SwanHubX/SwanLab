@@ -6,6 +6,7 @@
 """
 
 import warnings
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from typing_extensions import deprecated
@@ -14,6 +15,8 @@ from swanlab.exceptions import AuthenticationError
 from swanlab.sdk.internal.pkg import scope
 from swanlab.sdk.internal.pkg.client import Client
 from swanlab.sdk.internal.settings import create_settings, resolve_hosts
+from swanlab.sdk.source.api import fetch_source_version, parse_source_ref
+from swanlab.sdk.source.entity import SourceVersion, validate_source_type
 
 from .base import ApiClientContext, BaseEntity
 from .column import Column, Columns
@@ -334,6 +337,28 @@ class Api(BaseEntity):
         validate_api_path(path, segments=3, label="run")
         exp = Experiment(self._ctx, path=path)
         return exp.series(metric_type=metric_type, metric_class=metric_class, search=search)
+
+    def get_source(self, ref: str, type: Optional[str] = None) -> SourceVersion:
+        """Get a source version by ``name:alias`` / ``name:vN`` / ``name:number``.
+
+        The project is resolved from the current Settings (``project.name``, falling back
+        to the current directory name) and the authenticated workspace. No active run is
+        required.
+
+        :param ref: Source reference, e.g. ``"imagenet:latest"``.
+        :param type: Optional expected source type; a mismatch raises ``ValueError``.
+        :raises ApiError: If the source or version cannot be fetched.
+        """
+        name, version = parse_source_ref(ref)
+        settings = create_settings()
+        project = settings.project.name or Path.cwd().name
+        workspace = settings.project.workspace or self._ctx.username
+        source = fetch_source_version(self._ctx.client, str(workspace), str(project), name, version)
+        if type is not None:
+            expected = validate_source_type(type)
+            if source.type and source.type != expected:
+                raise ValueError(f"Source {name!r} has type {source.type!r}, but type={expected!r} was requested.")
+        return source
 
     # -------
     # 私有化相关接口

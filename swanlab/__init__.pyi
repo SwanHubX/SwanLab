@@ -23,6 +23,8 @@ from .sdk import (
     Object3D,
     Run,
     Settings,
+    Source,
+    SourceVersion,
     Text,
     Video,
     config,
@@ -95,6 +97,10 @@ __all__ = [
     "Molecule",
     "plot",
     "echarts",
+    # source
+    "Source",
+    "SourceVersion",
+    "log_source",
     # utils
     "utils",
     "Settings",
@@ -135,7 +141,7 @@ def init(
 ) -> Run:
     """Initialize a new SwanLab run to track experiments.
 
-    This function starts a new run for logging metrics, artifacts, and metadata.
+    This function starts a new run for logging metrics, sources, and metadata.
     After calling this, use `swanlab.log()` to log data and `swanlab.finish()` to
     close the run. SwanLab automatically finishes runs at program exit.
 
@@ -831,6 +837,23 @@ def save(
           with a warning, so later file changes are not uploaded.
 
     :return: List of matched file paths (relative to base_path).
+    """
+    ...
+
+# ── source ──────────────────────────────────────────────────────────────────────
+
+def log_source(
+    source: Source,
+    aliases: Optional[List[str]] = None,
+) -> Optional[SourceVersion]:
+    """Register a source without requiring an active run.
+
+    Online mode only. The request is skipped with a warning in local/offline/disabled
+    mode; SwanLab never uploads or stores the referenced URI contents.
+
+    :param source: Source created with ``swanlab.Source``.
+    :param aliases: Aliases that should point at the returned version.
+    :return: The source version, or None outside online mode.
     """
     ...
 
