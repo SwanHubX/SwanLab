@@ -48,8 +48,14 @@ def _make_run(*, mode: str = "online", path: Optional[str] = "/alice/proj/exp-sl
 
 
 class _FakeClient:
-    def __init__(self, data: Optional[Dict[str, Any]] = None, error: Optional[BaseException] = None):
+    def __init__(
+        self,
+        data: Optional[Dict[str, Any]] = None,
+        error: Optional[BaseException] = None,
+        username: str = "alice",
+    ):
         self.calls: List[Dict[str, Any]] = []
+        self.username = username
         self._data = data or _version_payload()
         self._error = error
 
@@ -172,6 +178,57 @@ class TestStandaloneLogSource:
                 },
             }
         ]
+
+    def test_uses_username_after_login_before_init(self, monkeypatch):
+        client = _FakeClient(username="alice")
+        monkeypatch.setattr(source_api, "_current_mode", lambda: "online")
+        monkeypatch.setattr(source_api.http, "exists", lambda: True)
+        monkeypatch.setattr(source_api.http, "_get_client", lambda: client)
+        monkeypatch.setattr(
+            source_api,
+            "create_settings",
+            lambda: SimpleNamespace(
+                project=SimpleNamespace(name="proj", workspace=None),
+                api_key="key",
+                api_host="http://test",
+            ),
+        )
+
+        log_source(Source("imagenet", type="dataset", uri="s3://a"))
+
+        assert client.calls[0]["url"] == "/project/alice/proj/sources"
+
+    def test_uses_username_from_new_client_instance(self, monkeypatch):
+        client = _FakeClient(username="bob")
+        monkeypatch.setattr(source_api, "_current_mode", lambda: "online")
+        monkeypatch.setattr(source_api.http, "exists", lambda: False)
+        monkeypatch.setattr(source_api, "Client", lambda **_kwargs: client)
+        monkeypatch.setattr(
+            source_api,
+            "create_settings",
+            lambda: SimpleNamespace(
+                project=SimpleNamespace(name="proj", workspace=None),
+                api_key="key",
+                api_host="http://test",
+            ),
+        )
+
+        log_source(Source("imagenet", type="dataset", uri="s3://a"))
+
+        assert client.calls[0]["url"] == "/project/bob/proj/sources"
+
+    def test_scope_handles_module_client_username_callable(self, monkeypatch):
+        monkeypatch.setattr(source_api.http, "username", lambda: "carol")
+        monkeypatch.setattr(
+            source_api,
+            "create_settings",
+            lambda: SimpleNamespace(project=SimpleNamespace(name="proj", workspace=None)),
+        )
+
+        username, project = source_api._standalone_scope(cast(Any, source_api.http))
+
+        assert username == "carol"
+        assert project == "proj"
 
     @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
     def test_non_online_warns_without_request(self, monkeypatch, mode):
@@ -316,7 +373,7 @@ class TestRunUseSource:
             run.use_source("imagenet:latest", type="dataset")
         assert exc_info.value.code == "Conflict"
 
-    @pytest.mark.parametrize("ref", ["imagenet", "imagenet:", ":latest"])
+    @pytest.mark.parametrize("ref", ["imagenet", "imagenet:", "imagenet: ", ":latest"])
     def test_rejects_invalid_reference(self, monkeypatch, ref):
         called = []
         monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
@@ -325,6 +382,9 @@ class TestRunUseSource:
         with pytest.raises(ValueError, match="name:alias"):
             run.use_source(ref)
         assert called == []
+
+    def test_vn_is_passed_through_unchanged(self):
+        assert source_api.parse_source_ref("imagenet:v3") == ("imagenet", "v3")
 
     @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
     def test_non_online_warns_without_request(self, monkeypatch, mode):
@@ -405,7 +465,7 @@ class TestApiGetSource:
         with pytest.raises(ValueError, match="type"):
             api.get_source("imagenet:latest", type="model")
 
-    @pytest.mark.parametrize("ref", ["imagenet", "imagenet:", ":latest"])
+    @pytest.mark.parametrize("ref", ["imagenet", "imagenet:", "imagenet: ", ":latest"])
     def test_rejects_invalid_reference(self, ref):
         api = Api.__new__(Api)
         with pytest.raises(ValueError, match="name:alias"):
