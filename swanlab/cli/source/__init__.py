@@ -5,16 +5,16 @@
 @description: Source CLI：log / list / get
 """
 
-from typing import Optional
+from typing import Any, Optional
 
 import click
 import orjson
 
 from swanlab.api import Api
 from swanlab.api.typings.common import ApiResponseType
-from swanlab.cli.api.helper import api_command
+from swanlab.cli.api.helper import api_command, human_output
 from swanlab.exceptions import ApiError
-from swanlab.sdk.source import Source
+from swanlab.sdk.source import Source, SourceVersion
 
 
 @click.group("source")
@@ -35,6 +35,47 @@ def _parse_metadata(raw: Optional[str]) -> Optional[dict]:
     return value
 
 
+def _format_log(version: SourceVersion) -> str:
+    return f"registered {version.name}:v{version.version}"
+
+
+def _format_list(data: Any) -> str:
+    sources = data.get("sources", []) if isinstance(data, dict) else []
+    if not sources:
+        return "No sources found."
+    lines = ["NAME\tTYPE\tLATEST\tVERSIONS\tALIASES"]
+    for item in sources:
+        aliases = item.get("aliases") or []
+        alias_names = [alias.get("name", "") if isinstance(alias, dict) else str(alias) for alias in aliases]
+        latest = item.get("latestVersion")
+        lines.append(
+            "\t".join(
+                [
+                    str(item.get("name", "")),
+                    str(item.get("type", "")),
+                    f"v{latest}" if latest is not None else "-",
+                    str(item.get("versionCount", "-")),
+                    ",".join(alias_names) if alias_names else "-",
+                ]
+            )
+        )
+    return "\n".join(lines)
+
+
+def _format_get(version: SourceVersion) -> str:
+    lines = [
+        f"{version.name}:v{version.version}",
+        f"type: {version.type}",
+        "uris:",
+        *[f"  {uri}" for uri in version.uris()],
+    ]
+    if version.aliases:
+        lines.append(f"aliases: {', '.join(version.aliases)}")
+    if version.metadata is not None:
+        lines.append(f"metadata: {orjson.dumps(version.metadata).decode()}")
+    return "\n".join(lines)
+
+
 @source_cli.command("log")
 @click.argument("name", required=True)
 @click.option("--type", "source_type", required=True, type=str, help="Source type, e.g. dataset or model.")
@@ -45,6 +86,7 @@ def _parse_metadata(raw: Optional[str]) -> Optional[dict]:
 @click.option("--workspace", default=None, type=str, help="Workspace name. Defaults to the authenticated user.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print machine-readable JSON.")
 @api_command
+@human_output(_format_log)
 def log_source(
     name: str,
     source_type: str,
@@ -60,8 +102,11 @@ def log_source(
 
     Example: swanlab source log imagenet --type dataset --uri s3://bucket/a --alias raw
     """
-    source = Source(name, type=source_type, uri=list(uris), metadata=_parse_metadata(metadata))
-    version = api.log_source(source, aliases=list(aliases))
+    try:
+        source = Source(name, type=source_type, uri=list(uris), metadata=_parse_metadata(metadata))
+        version = api.log_source(source, aliases=list(aliases))
+    except (ValueError, TypeError, ApiError) as exc:
+        raise click.ClickException(str(exc)) from None
     return ApiResponseType(ok=True, data=version)
 
 
@@ -74,6 +119,7 @@ def log_source(
 @click.option("--workspace", default=None, type=str, help="Workspace name. Defaults to the authenticated user.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print machine-readable JSON.")
 @api_command
+@human_output(_format_list)
 def list_source(
     source_type: Optional[str],
     search: Optional[str],
@@ -87,7 +133,7 @@ def list_source(
     """List sources in a project."""
     try:
         data = api.list_sources(type=source_type, search=search, page=page, size=size)
-    except ApiError as exc:
+    except (ValueError, ApiError) as exc:
         raise click.ClickException(str(exc)) from None
     return ApiResponseType(ok=True, data=data)
 
@@ -99,6 +145,7 @@ def list_source(
 @click.option("--workspace", default=None, type=str, help="Workspace name. Defaults to the authenticated user.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Print machine-readable JSON.")
 @api_command
+@human_output(_format_get)
 def get_source(
     ref: str,
     source_type: Optional[str],
@@ -110,7 +157,7 @@ def get_source(
     """Get a source version by name:alias / name:vN."""
     try:
         version = api.get_source(ref, type=source_type)
-    except ApiError as exc:
+    except (ValueError, ApiError) as exc:
         raise click.ClickException(str(exc)) from None
     return ApiResponseType(ok=True, data=version)
 
