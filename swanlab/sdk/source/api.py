@@ -58,9 +58,10 @@ def parse_source_ref(ref: str) -> Tuple[str, str]:
     if not isinstance(ref, str):
         raise TypeError(f"ref must be a string like 'name:alias' or 'name:vN', but got {type(ref).__name__}.")
     name, separator, version = ref.strip().partition(":")
+    version = version.strip()
     if not separator or not name or not version:
         raise ValueError(f"Source reference must be 'name:alias' or 'name:vN', but got {ref!r}.")
-    return validate_source_name(name), version.strip()
+    return validate_source_name(name), version
 
 
 def build_log_payload(
@@ -155,10 +156,10 @@ def _current_mode() -> str:
     return create_settings().mode
 
 
-def get_online_client() -> Any:
+def get_online_client() -> Optional[Client]:
     """返回当前已认证的 REST 客户端；没有凭据时告警并返回 ``None``。"""
     if http.exists():
-        return http
+        return http._get_client()
 
     settings = create_settings()
     if not settings.api_key:
@@ -172,7 +173,7 @@ def get_online_client() -> Any:
         return None
 
 
-def _standalone_scope(client: Any) -> Tuple[str, str]:
+def _standalone_scope(client: Client) -> Tuple[str, str]:
     """解析独立登记来源时使用的 workspace 与项目名。"""
     from swanlab.sdk.internal.run import get_run, has_run
 
@@ -184,11 +185,15 @@ def _standalone_scope(client: Any) -> Tuple[str, str]:
         except (ValueError, RuntimeError):
             pass
 
-    username = settings.project.workspace or getattr(client, "username", None)
+    raw_username = settings.project.workspace or getattr(client, "username", None)
+    # 防御模块级 client 代理：username 在其上是一个函数，直接 str() 会得到函数 repr。
+    if callable(raw_username):
+        raw_username = raw_username()
+    username = str(raw_username) if raw_username else ""
     if not username:
         raise RuntimeError("Cannot resolve workspace for Source operations.")
     project = settings.project.name or Path.cwd().name
-    return str(username), str(project)
+    return username, str(project)
 
 
 def log_source(source: Source, aliases: Optional[List[str]] = None) -> Optional[SourceVersion]:
