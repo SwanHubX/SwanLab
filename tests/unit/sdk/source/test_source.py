@@ -342,7 +342,6 @@ class TestRunUseSource:
                 "url": "/project/alice/proj/sources/imagenet/use",
                 "data": {
                     "expid": "exp-slug",
-                    "name": "imagenet",
                     "type": "dataset",
                     "uris": ["s3://a", "s3://b"],
                     "aliases": ["best"],
@@ -351,6 +350,7 @@ class TestRunUseSource:
             }
         ]
         assert "version" not in client.calls[0]["data"]
+        assert "name" not in client.calls[0]["data"]
 
     @pytest.mark.parametrize(
         ("ref", "expected_version"), [("imagenet:latest", "latest"), ("imagenet:v3", "v3"), ("imagenet:3", "3")]
