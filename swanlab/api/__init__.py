@@ -15,8 +15,15 @@ from swanlab.exceptions import AuthenticationError
 from swanlab.sdk.internal.pkg import scope
 from swanlab.sdk.internal.pkg.client import Client
 from swanlab.sdk.internal.settings import create_settings, resolve_hosts
-from swanlab.sdk.source.api import fetch_source_version, parse_source_ref
-from swanlab.sdk.source.entity import SourceVersion, validate_source_type
+from swanlab.sdk.source.api import (
+    fetch_source_version,
+    parse_source_ref,
+    post_source,
+)
+from swanlab.sdk.source.api import (
+    list_sources as fetch_sources,
+)
+from swanlab.sdk.source.entity import Source, SourceVersion, validate_aliases, validate_source_type
 
 from .base import ApiClientContext, BaseEntity
 from .column import Column, Columns
@@ -54,10 +61,15 @@ class Api(BaseEntity):
             print(project.name)
     """
 
+    _project: Optional[str] = None
+    _workspace: Optional[str] = None
+
     def __init__(
         self,
         api_key: Optional[str] = None,
         host: Optional[str] = None,
+        project: Optional[str] = None,
+        workspace: Optional[str] = None,
     ) -> None:
         """
         Initialize an Api instance.
@@ -69,6 +81,10 @@ class Api(BaseEntity):
 
         :param api_key: API key; if None, resolved per the order above
         :param host: API host address; if None, uses default configuration
+        :param project: Default project for project-scoped reads such as ``get_source``;
+            if None, uses Settings / the current directory name
+        :param workspace: Default workspace for project-scoped reads; if None, uses
+            Settings / the authenticated user
         :raises AuthenticationError: If no API key is available, or if the login request fails
             due to invalid credentials, a network error, or an invalid login response. The
             original exception is available via ``__cause__`` when one exists.
@@ -84,6 +100,8 @@ class Api(BaseEntity):
         name = user_info.get("name", "") or ""
         ctx = ApiClientContext(client=_client, web_host=web_host, api_host=api_host, username=username, name=name)
         super().__init__(ctx)
+        self._project = project
+        self._workspace = workspace
 
     def json(self) -> dict:
         """Return an empty dict."""
@@ -338,22 +356,55 @@ class Api(BaseEntity):
         exp = Experiment(self._ctx, path=path)
         return exp.series(metric_type=metric_type, metric_class=metric_class, search=search)
 
+    def _resolve_source_scope(self) -> tuple[str, str]:
+        """解析 Source 读写使用的 workspace 与项目名。"""
+        settings = create_settings()
+        project = self._project or settings.project.name or Path.cwd().name
+        workspace = self._workspace or settings.project.workspace or self._ctx.username
+        return str(workspace), str(project)
+
+    def log_source(self, source: Source, aliases: Optional[List[str]] = None) -> SourceVersion:
+        """Register a source under the configured project without requiring a run.
+
+        This is the explicit-project counterpart used by ``swanlab source log``.
+        Regular training code should use ``swanlab.log_source`` / ``run.log_source``.
+
+        :param source: Source created with ``swanlab.Source``.
+        :param aliases: Aliases that should point at the returned version.
+        """
+        if not isinstance(source, Source):
+            raise TypeError(f"source must be a swanlab.Source, but got {type(source).__name__}.")
+        this_aliases = validate_aliases(aliases)
+        workspace, project = self._resolve_source_scope()
+        return post_source(self._ctx.client, workspace, project, source, aliases=this_aliases)
+
+    def list_sources(
+        self,
+        *,
+        type: Optional[str] = None,
+        search: Optional[str] = None,
+        page: int = 1,
+        size: int = 20,
+    ) -> Dict[str, Any]:
+        """List sources under the configured project."""
+        workspace, project = self._resolve_source_scope()
+        return dict(fetch_sources(self._ctx.client, workspace, project, type=type, search=search, page=page, size=size))
+
     def get_source(self, ref: str, type: Optional[str] = None) -> SourceVersion:
         """Get a source version by ``name:alias`` / ``name:vN`` / ``name:number``.
 
-        The project is resolved from the current Settings (``project.name``, falling back
-        to the current directory name) and the authenticated workspace. No active run is
-        required.
+        The project/workspace are taken from the ``project`` / ``workspace`` passed to
+        the constructor when provided, otherwise from Settings (``project.name``,
+        falling back to the current directory name) and the authenticated workspace.
+        No active run is required.
 
         :param ref: Source reference, e.g. ``"imagenet:latest"``.
         :param type: Optional expected source type; a mismatch raises ``ValueError``.
         :raises ApiError: If the source or version cannot be fetched.
         """
         name, version = parse_source_ref(ref)
-        settings = create_settings()
-        project = settings.project.name or Path.cwd().name
-        workspace = settings.project.workspace or self._ctx.username
-        source = fetch_source_version(self._ctx.client, str(workspace), str(project), name, version)
+        workspace, project = self._resolve_source_scope()
+        source = fetch_source_version(self._ctx.client, workspace, project, name, version)
         if type is not None:
             expected = validate_source_type(type)
             if source.type and source.type != expected:

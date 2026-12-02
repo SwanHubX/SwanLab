@@ -1,17 +1,20 @@
-"""Source 公共对象、standalone log_source、run 接入与 Api.get_source 测试。"""
+"""Source 公共对象、四个入口、Api.get_source 与 CLI 底层接口测试。"""
 
 import threading
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, cast
+from unittest.mock import MagicMock
 
 import pytest
 
+import swanlab
 from swanlab.api import Api
 from swanlab.api.base import ApiClientContext, BaseEntity
 from swanlab.exceptions import ApiError
 from swanlab.sdk.internal.pkg import fork
-from swanlab.sdk.internal.run import Run
-from swanlab.sdk.source import Source, SourceVersion, log_source
+from swanlab.sdk.internal.pkg import scope as scope_mod
+from swanlab.sdk.internal.run import Run, clear_run, set_run
+from swanlab.sdk.source import Source, SourceVersion
 from swanlab.sdk.source import api as source_api
 
 
@@ -65,11 +68,24 @@ class _FakeClient:
             raise self._error
         return SimpleNamespace(data=self._data)
 
-    def get(self, url: str, **_kwargs: Any):
-        self.calls.append({"url": url, "data": None})
+    def get(self, url: str, params: Optional[Dict[str, Any]] = None, **_kwargs: Any):
+        self.calls.append({"url": url, "params": params})
         if self._error is not None:
             raise self._error
         return SimpleNamespace(data=self._data)
+
+
+def _api_with_client(client: Any) -> Api:
+    ctx = ApiClientContext(
+        client=cast(Any, client),
+        web_host="https://swanlab.cn",
+        api_host="https://api.swanlab.cn",
+        username="alice",
+        name="Alice",
+    )
+    api = Api.__new__(Api)
+    BaseEntity.__init__(api, ctx)
+    return api
 
 
 class TestSourceEntity:
@@ -153,88 +169,74 @@ class TestSourceEntity:
         assert version.metadata == {"split": "train"}
         assert version.aliases == ["raw"]
 
+    def test_version_json_is_machine_readable(self):
+        payload = SourceVersion(_version_payload(version=2, aliases=["raw"])).json()
 
-class TestStandaloneLogSource:
-    def test_logs_without_run(self, monkeypatch):
+        assert payload["name"] == "imagenet"
+        assert payload["type"] == "dataset"
+        assert payload["version"] == 2
+        assert payload["uris"] == ["s3://bucket/imagenet/train"]
+        assert payload["metadata"] == {"split": "train"}
+        assert payload["aliases"] == ["raw"]
+
+
+class TestFourEntryPoints:
+    def test_module_log_source_equals_run_method(self, monkeypatch):
         client = _FakeClient()
-        monkeypatch.setattr(source_api, "_current_mode", lambda: "online")
         monkeypatch.setattr(source_api, "get_online_client", lambda: client)
-        monkeypatch.setattr(source_api, "_standalone_scope", lambda _client: ("alice", "proj"))
+        run = _make_run()
+        source = Source("imagenet", type="dataset", uri="s3://a")
 
-        source = Source("imagenet", type="dataset", uri=["s3://a", "s3://b"], metadata={"split": "train"})
-        version = log_source(source, aliases=["raw"])
+        set_run(run)
+        try:
+            module_version = swanlab.log_source(source, aliases=["raw"])
+            run_version = run.log_source(source, aliases=["raw"])
+        finally:
+            clear_run()
 
-        assert isinstance(version, SourceVersion)
-        assert version.version == 0
-        assert client.calls == [
-            {
-                "url": "/project/alice/proj/sources",
-                "data": {
-                    "name": "imagenet",
-                    "type": "dataset",
-                    "uris": ["s3://a", "s3://b"],
-                    "aliases": ["raw"],
-                    "metadata": {"split": "train"},
-                },
-            }
-        ]
+        assert module_version is not None and run_version is not None
+        assert len(client.calls) == 2
+        assert client.calls[0] == client.calls[1]
 
-    def test_uses_username_after_login_before_init(self, monkeypatch):
-        client = _FakeClient(username="alice")
-        monkeypatch.setattr(source_api, "_current_mode", lambda: "online")
-        monkeypatch.setattr(source_api.http, "exists", lambda: True)
-        monkeypatch.setattr(source_api.http, "_get_client", lambda: client)
-        monkeypatch.setattr(
-            source_api,
-            "create_settings",
-            lambda: SimpleNamespace(
-                project=SimpleNamespace(name="proj", workspace=None),
-                api_key="key",
-                api_host="http://test",
-            ),
-        )
+    def test_module_use_source_object_equals_run_method(self, monkeypatch):
+        client = _FakeClient()
+        monkeypatch.setattr(source_api, "get_online_client", lambda: client)
+        run = _make_run()
+        source = Source("imagenet", type="dataset", uri="s3://a", metadata={"split": "train"})
 
-        log_source(Source("imagenet", type="dataset", uri="s3://a"))
+        set_run(run)
+        try:
+            module_version = swanlab.use_source(source, aliases=["best"])
+            run_version = run.use_source(source, aliases=["best"])
+        finally:
+            clear_run()
 
-        assert client.calls[0]["url"] == "/project/alice/proj/sources"
+        assert module_version is not None and run_version is not None
+        assert len(client.calls) == 2
+        assert client.calls[0] == client.calls[1]
 
-    def test_uses_username_from_new_client_instance(self, monkeypatch):
-        client = _FakeClient(username="bob")
-        monkeypatch.setattr(source_api, "_current_mode", lambda: "online")
-        monkeypatch.setattr(source_api.http, "exists", lambda: False)
-        monkeypatch.setattr(source_api, "Client", lambda **_kwargs: client)
-        monkeypatch.setattr(
-            source_api,
-            "create_settings",
-            lambda: SimpleNamespace(
-                project=SimpleNamespace(name="proj", workspace=None),
-                api_key="key",
-                api_host="http://test",
-            ),
-        )
+    def test_module_use_source_ref_equals_run_method(self, monkeypatch):
+        client = _FakeClient()
+        monkeypatch.setattr(source_api, "get_online_client", lambda: client)
+        run = _make_run()
 
-        log_source(Source("imagenet", type="dataset", uri="s3://a"))
+        set_run(run)
+        try:
+            module_version = swanlab.use_source("imagenet:latest", type="dataset")
+            run_version = run.use_source("imagenet:latest", type="dataset")
+        finally:
+            clear_run()
 
-        assert client.calls[0]["url"] == "/project/bob/proj/sources"
+        assert module_version is not None and run_version is not None
+        assert len(client.calls) == 2
+        assert client.calls[0] == client.calls[1]
 
-    def test_scope_handles_module_client_username_callable(self, monkeypatch):
-        monkeypatch.setattr(source_api.http, "username", lambda: "carol")
-        monkeypatch.setattr(
-            source_api,
-            "create_settings",
-            lambda: SimpleNamespace(project=SimpleNamespace(name="proj", workspace=None)),
-        )
 
-        username, project = source_api._standalone_scope(cast(Any, source_api.http))
-
-        assert username == "carol"
-        assert project == "proj"
-
-    @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
-    def test_non_online_warns_without_request(self, monkeypatch, mode):
-        called = []
+class TestNoRunOrNonOnline:
+    def test_no_run_warns_without_request(self, monkeypatch):
+        called: List[str] = []
         warnings: List[str] = []
-        monkeypatch.setattr(source_api, "_current_mode", lambda: mode)
+        clear_run()
         monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
         monkeypatch.setattr(
             source_api.console,
@@ -242,27 +244,31 @@ class TestStandaloneLogSource:
             lambda *args, **kwargs: warnings.append(" ".join(map(str, args))),
         )
 
-        result = log_source(Source("imagenet", type="dataset", uri="s3://a"))
+        source = Source("imagenet", type="dataset", uri="s3://a")
+        assert swanlab.log_source(source) is None
+        assert swanlab.use_source(source) is None
+        assert swanlab.use_source("imagenet:latest") is None
+        assert called == []
+        assert any("requires an active Run" in warning for warning in warnings)
 
-        assert result is None
+    @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
+    def test_run_non_online_warns_without_request(self, monkeypatch, mode):
+        called: List[str] = []
+        warnings: List[str] = []
+        monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
+        monkeypatch.setattr(
+            source_api.console,
+            "warning",
+            lambda *args, **kwargs: warnings.append(" ".join(map(str, args))),
+        )
+
+        run = _make_run(mode=mode)
+        source = Source("imagenet", type="dataset", uri="s3://a")
+        assert run.log_source(source) is None
+        assert run.use_source(source) is None
+        assert run.use_source("imagenet:latest") is None
         assert called == []
         assert any("online mode" in warning for warning in warnings)
-
-    def test_rejects_non_source_object(self, monkeypatch):
-        called = []
-        monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
-
-        with pytest.raises(TypeError, match="swanlab.Source"):
-            log_source(cast(Any, "imagenet"))
-        assert called == []
-
-    def test_rejects_string_aliases(self, monkeypatch):
-        called = []
-        monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
-
-        with pytest.raises(TypeError, match="not a single string"):
-            log_source(Source("imagenet", type="dataset", uri="s3://a"), aliases=cast(Any, "raw"))
-        assert called == []
 
 
 class TestRunLogSource:
@@ -311,24 +317,41 @@ class TestRunLogSource:
         assert client.calls[0]["data"] == client.calls[1]["data"]
         assert "clientKey" not in client.calls[0]["data"]
 
-    @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
-    def test_non_online_warns_without_request(self, monkeypatch, mode):
-        called = []
-        warnings: List[str] = []
+    def test_rejects_non_source_object(self, monkeypatch):
+        called: List[str] = []
         monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
-        monkeypatch.setattr(
-            source_api.console,
-            "warning",
-            lambda *args, **kwargs: warnings.append(" ".join(map(str, args))),
-        )
 
-        run = _make_run(mode=mode)
-        assert run.log_source(Source("imagenet", type="dataset", uri="s3://a")) is None
+        run = _make_run()
+        with pytest.raises(TypeError, match="swanlab.Source"):
+            run.log_source(cast(Any, "imagenet"))
         assert called == []
-        assert any("online mode" in warning for warning in warnings)
 
 
 class TestRunUseSource:
+    def test_source_object_upserts_and_writes_input(self, monkeypatch):
+        client = _FakeClient(_version_payload(version=3, aliases=["best"]))
+        monkeypatch.setattr(source_api, "get_online_client", lambda: client)
+
+        run = _make_run()
+        source = Source("imagenet", type="dataset", uri=["s3://a", "s3://b"], metadata={"split": "train"})
+        version = run.use_source(source, aliases=["best"])
+
+        assert version is not None and version.version == 3
+        assert client.calls == [
+            {
+                "url": "/project/alice/proj/sources/imagenet/use",
+                "data": {
+                    "expid": "exp-slug",
+                    "name": "imagenet",
+                    "type": "dataset",
+                    "uris": ["s3://a", "s3://b"],
+                    "aliases": ["best"],
+                    "metadata": {"split": "train"},
+                },
+            }
+        ]
+        assert "version" not in client.calls[0]["data"]
+
     @pytest.mark.parametrize(
         ("ref", "expected_version"), [("imagenet:latest", "latest"), ("imagenet:v3", "v3"), ("imagenet:3", "3")]
     )
@@ -375,7 +398,7 @@ class TestRunUseSource:
 
     @pytest.mark.parametrize("ref", ["imagenet", "imagenet:", "imagenet: ", ":latest"])
     def test_rejects_invalid_reference(self, monkeypatch, ref):
-        called = []
+        called: List[str] = []
         monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
 
         run = _make_run()
@@ -383,38 +406,32 @@ class TestRunUseSource:
             run.use_source(ref)
         assert called == []
 
+    def test_string_ref_rejects_aliases(self, monkeypatch):
+        called: List[str] = []
+        monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
+
+        run = _make_run()
+        with pytest.raises(TypeError, match="aliases are only supported"):
+            run.use_source("imagenet:latest", aliases=["best"])
+        assert called == []
+
+    def test_source_type_mismatch_raises(self, monkeypatch):
+        called: List[str] = []
+        monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
+
+        run = _make_run()
+        with pytest.raises(ValueError, match="type"):
+            run.use_source(Source("imagenet", type="dataset", uri="s3://a"), type="model")
+        assert called == []
+
     def test_vn_is_passed_through_unchanged(self):
         assert source_api.parse_source_ref("imagenet:v3") == ("imagenet", "v3")
 
-    @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
-    def test_non_online_warns_without_request(self, monkeypatch, mode):
-        called = []
-        warnings: List[str] = []
-        monkeypatch.setattr(source_api, "get_online_client", lambda: called.append("client"))
-        monkeypatch.setattr(
-            source_api.console,
-            "warning",
-            lambda *args, **kwargs: warnings.append(" ".join(map(str, args))),
-        )
 
-        run = _make_run(mode=mode)
-        assert run.use_source("imagenet:latest") is None
-        assert called == []
-        assert any("online mode" in warning for warning in warnings)
-
-
-class TestApiGetSource:
+class TestApiSource:
     def test_fetches_version_from_default_project(self, monkeypatch):
         client = _FakeClient(_version_payload(version=4, aliases=["latest"]))
-        ctx = ApiClientContext(
-            client=cast(Any, client),
-            web_host="https://swanlab.cn",
-            api_host="https://api.swanlab.cn",
-            username="alice",
-            name="Alice",
-        )
-        api = Api.__new__(Api)
-        BaseEntity.__init__(api, ctx)
+        api = _api_with_client(client)
         monkeypatch.setattr(
             "swanlab.api.create_settings",
             lambda: SimpleNamespace(project=SimpleNamespace(name="proj", workspace=None)),
@@ -424,19 +441,13 @@ class TestApiGetSource:
 
         assert version.version == 4
         assert version.uris() == ["s3://bucket/imagenet/train"]
-        assert client.calls == [{"url": "/project/alice/proj/sources/imagenet/versions/latest", "data": None}]
+        assert client.calls == [{"url": "/project/alice/proj/sources/imagenet/versions/latest", "params": None}]
 
-    def test_workspace_setting_overrides_username(self, monkeypatch):
+    def test_explicit_project_and_workspace_override_settings(self, monkeypatch):
         client = _FakeClient()
-        ctx = ApiClientContext(
-            client=cast(Any, client),
-            web_host="https://swanlab.cn",
-            api_host="https://api.swanlab.cn",
-            username="alice",
-            name="Alice",
-        )
-        api = Api.__new__(Api)
-        BaseEntity.__init__(api, ctx)
+        api = _api_with_client(client)
+        api._project = "explicit-project"
+        api._workspace = "explicit-workspace"
         monkeypatch.setattr(
             "swanlab.api.create_settings",
             lambda: SimpleNamespace(project=SimpleNamespace(name="proj", workspace="team")),
@@ -444,19 +455,30 @@ class TestApiGetSource:
 
         api.get_source("imagenet:v1")
 
-        assert client.calls == [{"url": "/project/team/proj/sources/imagenet/versions/v1", "data": None}]
+        assert client.calls == [
+            {"url": "/project/explicit-workspace/explicit-project/sources/imagenet/versions/v1", "params": None}
+        ]
+
+    def test_constructor_stores_project_and_workspace(self, monkeypatch):
+        def fake_client(api_key, base_url):
+            scope_mod.set_context("login_resp", {"userInfo": {"username": "alice"}})
+            return MagicMock()
+
+        monkeypatch.setattr("swanlab.api.Client", fake_client)
+        monkeypatch.setattr(
+            Api,
+            "_resolve_credentials",
+            staticmethod(lambda api_key, host: ("key", "https://api.test", "https://web.test")),
+        )
+
+        api = Api(project="p", workspace="w")
+
+        assert api._project == "p"
+        assert api._workspace == "w"
 
     def test_type_mismatch_raises(self, monkeypatch):
         client = _FakeClient(_version_payload())
-        ctx = ApiClientContext(
-            client=cast(Any, client),
-            web_host="https://swanlab.cn",
-            api_host="https://api.swanlab.cn",
-            username="alice",
-            name="Alice",
-        )
-        api = Api.__new__(Api)
-        BaseEntity.__init__(api, ctx)
+        api = _api_with_client(client)
         monkeypatch.setattr(
             "swanlab.api.create_settings",
             lambda: SimpleNamespace(project=SimpleNamespace(name="proj", workspace=None)),
@@ -464,6 +486,42 @@ class TestApiGetSource:
 
         with pytest.raises(ValueError, match="type"):
             api.get_source("imagenet:latest", type="model")
+
+    def test_api_log_source_uses_explicit_project(self, monkeypatch):
+        client = _FakeClient()
+        api = _api_with_client(client)
+        api._project = "p"
+        api._workspace = "w"
+
+        api.log_source(Source("imagenet", type="dataset", uri="s3://a"), aliases=["raw"])
+
+        assert client.calls == [
+            {
+                "url": "/project/w/p/sources",
+                "data": {
+                    "name": "imagenet",
+                    "type": "dataset",
+                    "uris": ["s3://a"],
+                    "aliases": ["raw"],
+                },
+            }
+        ]
+
+    def test_api_list_sources_uses_explicit_project(self):
+        client = _FakeClient({"total": 1, "sources": [{"name": "imagenet", "type": "dataset"}]})
+        api = _api_with_client(client)
+        api._project = "p"
+        api._workspace = "w"
+
+        data = api.list_sources(type="dataset", search="imag", page=2, size=50)
+
+        assert data["total"] == 1
+        assert client.calls == [
+            {
+                "url": "/project/w/p/sources",
+                "params": {"page": 2, "size": 50, "type": "dataset", "search": "imag"},
+            }
+        ]
 
     @pytest.mark.parametrize("ref", ["imagenet", "imagenet:", "imagenet: ", ":latest"])
     def test_rejects_invalid_reference(self, ref):
@@ -473,8 +531,6 @@ class TestApiGetSource:
 
 
 def test_top_level_source_symbols_are_runtime_types():
-    import swanlab
-
     source: swanlab.Source = swanlab.Source("imagenet", type="dataset", uri="s3://a")
     entity_source: Source = source
     assert entity_source is source
@@ -483,3 +539,4 @@ def test_top_level_source_symbols_are_runtime_types():
     entity_version: SourceVersion = version
     assert entity_version is version
     assert callable(swanlab.log_source)
+    assert callable(swanlab.use_source)

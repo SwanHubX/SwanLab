@@ -15,6 +15,7 @@ from .auth import login, logout, verify
 from .converter import convert
 from .mode import disabled, local, offline, online
 from .ping import ping
+from .source import source_cli
 from .sync import sync
 
 
@@ -50,6 +51,10 @@ cli.add_command(sync)
 # Ping
 # noinspection PyTypeChecker
 cli.add_command(ping)
+
+# Source
+# noinspection PyTypeChecker
+cli.add_command(source_cli)
 
 # Mode
 # noinspection PyTypeChecker
