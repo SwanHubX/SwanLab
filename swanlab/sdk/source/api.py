@@ -107,7 +107,6 @@ def build_use_source_payload(
     """构造 Source 对象消费来源的请求体，由服务端 upsert 后写 INPUT。"""
     payload: dict = {
         "expid": expid,
-        "name": source.name,
         "type": source.type,
         "uris": list(source.uris),
         "aliases": list(aliases or []),
