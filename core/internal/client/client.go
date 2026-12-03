@@ -105,20 +105,26 @@ const (
 	// AuthModeAPIKey 表示目标形态：常驻 Authorization: ApiKey 请求头。
 	AuthModeAPIKey AuthMode = "apikey"
 	// AuthModeSessionCookie 表示过渡期兜底：sid Cookie。
+	//
+	// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
+	// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
 	AuthModeSessionCookie AuthMode = "session-cookie"
 )
 
 // Client 是一个已认证的云端客户端，绑定单一 (api_host, api_key) 身份。
 //
-// 并发安全：Client 自身无可变状态（身份在构造时确定），可被同账号的多个会话共享；
-// 过渡期 Cookie 模式下的 sid 由其 authenticator 内部加锁维护。
+// 并发安全：Client 自身无可变状态，可被同账号的多个会话共享；
+// 过渡期鉴权切换与 sid 刷新由 authenticator 内部并发控制。
 type Client struct {
 	apiHost string
 	apiBase string
 	version string
-	http    *http.Client
-	auth    authenticator
-	now     func() time.Time
+	apiHTTP *http.Client
+	// objectHTTP 不挂载 CookieJar，避免预签名对象上传时自动附带会话 Cookie。
+	// TODO(auth-legacy-cookie): merge apiHTTP/objectHTTP back into one client without CookieJar.
+	objectHTTP *http.Client
+	auth       authenticator
+	now        func() time.Time
 }
 
 // New 构造并完成一次鉴权探活，返回可直接使用的 Client。
@@ -135,18 +141,35 @@ func New(ctx context.Context, apiHost, apiKey string, opts Options) (*Client, er
 		return nil, ErrMissingAPIKey
 	}
 	transport := newRetryTransport(opts.BaseTransport, opts.retryPolicy())
-	httpClient := &http.Client{Transport: transport, Timeout: opts.Timeout}
-	auth, err := authenticate(ctx, httpClient, normalized+apiPrefix, apiKey, opts.Version, opts.Now)
+	return newAuthenticatedClient(ctx, transport, normalized, apiKey, opts)
+}
+
+func newAuthenticatedClient(
+	ctx context.Context,
+	transport http.RoundTripper,
+	apiHost, apiKey string,
+	opts Options,
+) (*Client, error) {
+	// TODO(auth-legacy-cookie): remove gatedCookieJar and separate objectHTTP after identify >= v2.1 rollout.
+	jar, err := newGatedCookieJar()
+	if err != nil {
+		return nil, err
+	}
+	apiHTTP := &http.Client{Transport: transport, Timeout: opts.Timeout, Jar: jar}
+	objectHTTP := &http.Client{Transport: transport, Timeout: opts.Timeout}
+	apiBase := apiHost + apiPrefix
+	auth, err := authenticate(ctx, apiHTTP, apiBase, apiKey, opts.Version, opts.Now)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		apiHost: normalized,
-		apiBase: normalized + apiPrefix,
-		version: opts.Version,
-		http:    httpClient,
-		auth:    auth,
-		now:     opts.Now,
+		apiHost:    apiHost,
+		apiBase:    apiBase,
+		version:    opts.Version,
+		apiHTTP:    apiHTTP,
+		objectHTTP: objectHTTP,
+		auth:       auth,
+		now:        opts.Now,
 	}, nil
 }
 
@@ -161,13 +184,8 @@ func (c *Client) Username() string {
 	return ""
 }
 
-// AuthMode 返回实际协商到的鉴权形态，供会话层记录（旧部署需提示升级）。
-func (c *Client) AuthMode() AuthMode {
-	if _, ok := c.auth.(*apiKeyAuth); ok {
-		return AuthModeAPIKey
-	}
-	return AuthModeSessionCookie
-}
+// AuthMode 返回当前实际生效的鉴权形态，供会话层记录。
+func (c *Client) AuthMode() AuthMode { return c.auth.mode() }
 
 // Now 返回客户端的时钟。
 //
@@ -233,45 +251,70 @@ func (c *Client) Do(ctx context.Context, spec Request) (*Response, error) {
 		goCtx = WithRetries(ctx, *spec.Retries)
 	}
 
-	res, err := c.send(goCtx, spec.Method, endpoint, payload)
+	res, sentGen, err := c.send(goCtx, spec.Method, endpoint, payload)
 	if err != nil {
 		return nil, err
 	}
+	// TODO(auth-legacy-cookie): remove 401 renegotiation hook after identify >= v2.1 rollout.
+	if res.Status == http.StatusUnauthorized {
+		if reneg, ok := c.auth.(renegotiator); ok {
+			retry, renegErr := reneg.renegotiate(ctx, sentGen)
+			if renegErr != nil {
+				return nil, decorateLegacyAuthError(c.auth, renegErr)
+			}
+			if retry {
+				res, _, err = c.send(goCtx, spec.Method, endpoint, payload)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
 	if res.Status < http.StatusOK || res.Status >= http.StatusMultipleChoices {
-		return nil, newAPIError(res.Method, res.Endpoint, res.Status, res.Header, res.Body)
+		apiErr := newAPIError(res.Method, res.Endpoint, res.Status, res.Header, res.Body)
+		// TODO(auth-legacy-cookie): remove legacy auth error decoration after identify >= v2.1 rollout.
+		return nil, decorateLegacyAuthError(c.auth, apiErr)
 	}
 	return res, nil
 }
 
 // send 发出单次请求并读完全部响应体。
-func (c *Client) send(ctx context.Context, method, endpoint string, payload []byte) (*Response, error) {
+func (c *Client) send(ctx context.Context, method, endpoint string, payload []byte) (*Response, uint64, error) {
 	var body io.Reader
 	if payload != nil {
 		body = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return nil, newTransportError(method, endpoint, err)
+		return nil, 0, newTransportError(method, endpoint, err)
 	}
 	req.Header.Set(sdkVersionHeader, c.version)
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if authErr := c.auth.authorize(ctx, req); authErr != nil {
-		return nil, authErr
+	var sentGen uint64
+	// TODO(auth-legacy-cookie): simplify to c.auth.authorize(ctx, req) after identify >= v2.1 rollout.
+	if reneg, ok := c.auth.(renegotiator); ok {
+		sentGen, err = reneg.authorizeWithGen(ctx, req)
+	} else {
+		err = c.auth.authorize(ctx, req)
+	}
+	if err != nil {
+		return nil, sentGen, err
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.apiHTTP.Do(req)
 	if err != nil {
 		// 调用方主动取消/超时优先返回 ctx 错误，保持与 Go 生态一致的中断语义。
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, sentGen, ctxErr
 		}
-		return nil, newTransportError(method, endpoint, err)
+		return nil, sentGen, newTransportError(method, endpoint, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	return readResponse(ctx, method, endpoint, resp)
+	res, err := readResponse(ctx, method, endpoint, resp)
+	return res, sentGen, err
 }
 
 // readResponse 读取响应快照；读失败按 ctx 取消或传输错误分类。
@@ -316,7 +359,7 @@ func (c *Client) PutObject(ctx context.Context, rawURL string, body io.Reader, s
 		req.Header.Set("Content-Type", contentType)
 	}
 
-	resp, err := c.http.Do(req)
+	resp, err := c.objectHTTP.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
@@ -416,18 +459,9 @@ func (f *Factory) Client(ctx context.Context, apiHost, apiKey string) (*Client, 
 		return existing, nil
 	}
 
-	httpClient := &http.Client{Transport: f.transport, Timeout: f.opts.Timeout}
-	auth, err := authenticate(ctx, httpClient, normalized+apiPrefix, apiKey, f.opts.Version, f.opts.Now)
+	created, err := newAuthenticatedClient(ctx, f.transport, normalized, apiKey, f.opts)
 	if err != nil {
 		return nil, err
-	}
-	created := &Client{
-		apiHost: normalized,
-		apiBase: normalized + apiPrefix,
-		version: f.opts.Version,
-		http:    httpClient,
-		auth:    auth,
-		now:     f.opts.Now,
 	}
 
 	f.mu.Lock()
