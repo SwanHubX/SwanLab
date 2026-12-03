@@ -80,8 +80,9 @@ func (a *apiKeyAuth) authorize(_ context.Context, req *http.Request) error {
 
 func (a *apiKeyAuth) profile() *Profile { return a.user }
 
-// cookieAuth 是过渡期兜底：后端尚未支持 ApiKey 请求头直连时，退化为
-// POST /api/login/api_key 换取 sid Cookie，并在距过期 7 天内提前换发。
+// cookieAuth 是过渡期的备用方案：后端不支持 ApiKey 请求头，或网关不按 ApiKey
+// 识别身份（identify v2.1 之前只认 sid Cookie）时，改用 POST /api/login/api_key
+// 换取 sid Cookie，并在距过期不足 7 天时提前换发。
 //
 // 与 Python 一致，401 不触发重登；过渡完成后本实现可直接删除，上层零改动。
 type cookieAuth struct {
@@ -211,10 +212,11 @@ func parseExpiredAt(value string) (time.Time, error) {
 // authenticate 探测后端鉴权能力并构造身份注入器。
 //
 // 判定顺序：
-//  1. GET /api/auth/verify（单次请求，不重试）：200 且身份字段合法 → ApiKey 模式；
-//  2. 404 说明后端太旧（缺该端点）→ 记录明确的升级提示后退化为 Cookie 模式；
-//  3. 401/403 → 返回 ErrNotAuthenticated，由调用方决定是否阻断启动；
-//  4. 其它错误原样返回，保留可重试语义。
+//  1. GET /api/auth/verify（只发一次，不重试）：返回 200 且身份字段合法，使用 ApiKey；
+//  2. 返回 404 / 401 / 403，再试一次 Cookie 登录：成功则改用 Cookie，失败则按下面的规则返回错误。
+//     只看状态码分不清「后端不支持 ApiKey」（没有该接口，或网关不认 ApiKey）和「ApiKey 无效」，
+//     所以不在这里直接判定凭证错误；
+//  3. 其它错误原样返回，保留重试语义。
 func authenticate(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -236,11 +238,23 @@ func authenticate(
 	defer func() { _ = resp.Body.Close() }()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 
-	if resp.StatusCode == http.StatusNotFound {
-		console.Warning(
-			"backend does not expose /api/auth/verify, falling back to legacy session-cookie authentication;",
-			"please upgrade your SwanLab deployment to enable ApiKey authentication.",
-		)
+	// 返回 404 说明后端没有 /api/auth/verify；返回 401/403 说明网关（identify v2.1 之前）
+	// 不把 ApiKey 当作身份，或旧版 Auth 不支持 ApiKey。两种情况都先试一次 Cookie 登录，
+	// 避免把「部署不支持 ApiKey」当成「ApiKey 无效」而中断启动。
+	switch resp.StatusCode {
+	case http.StatusNotFound, http.StatusUnauthorized, http.StatusForbidden:
+		if resp.StatusCode == http.StatusNotFound {
+			console.Warning(
+				"backend does not expose /api/auth/verify, falling back to legacy session-cookie authentication;",
+				"please upgrade your SwanLab deployment to enable ApiKey authentication.",
+			)
+		} else {
+			console.Warning(
+				fmt.Sprintf("backend rejected ApiKey authentication (status=%d),", resp.StatusCode),
+				"falling back to legacy session-cookie authentication;",
+				"please upgrade your SwanLab deployment to enable ApiKey authentication.",
+			)
+		}
 		cookie := &cookieAuth{
 			apiBase: apiBase,
 			apiKey:  apiKey,
@@ -248,8 +262,14 @@ func authenticate(
 			http:    httpClient,
 			now:     now,
 		}
-		if _, err := cookie.login(WithRetries(ctx, DefaultMaxRetries)); err != nil {
-			return nil, err
+		if _, loginErr := cookie.login(WithRetries(ctx, DefaultMaxRetries)); loginErr != nil {
+			// 404 说明后端没有这个接口，以 Cookie 登录的错误为准；
+			// 401/403 时若 Cookie 登录也是鉴权错误，说明 ApiKey 确实无效，同样返回该错误；
+			// 否则（例如旧部署没有 /login/api_key）返回探测请求的原始错误，避免误导排查。
+			if resp.StatusCode == http.StatusNotFound || IsAuthenticationError(loginErr) {
+				return nil, loginErr
+			}
+			return nil, newAPIError(http.MethodGet, endpoint, resp.StatusCode, resp.Header, body)
 		}
 		return cookie, nil
 	}

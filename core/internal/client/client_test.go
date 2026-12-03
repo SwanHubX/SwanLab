@@ -195,6 +195,79 @@ func TestLegacyCookieDoesNotReloginOnUnauthorized(t *testing.T) {
 	}
 }
 
+// TestLegacyCookieFallbackOnRejectedProbe 覆盖「网关或旧版 Auth 拒绝 ApiKey」：
+// identify v2.1 之前只按 sid Cookie 识别身份，探测请求会拿到 401/403。
+// 这和「ApiKey 确实无效」只看状态码分不开，所以要再试一次 Cookie 登录；
+// 成功则按 Cookie 模式建立客户端，而不是中断启动。
+func TestLegacyCookieFallbackOnRejectedProbe(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.ServeJSON(http.MethodGet, verifyRoute, status, map[string]string{
+				"code": "unauthorized", "message": "ApiKey authentication is not enabled",
+			})
+			cloud.ServeJSON(http.MethodPost, loginRoute, http.StatusOK, map[string]any{
+				"sid":       "sid-legacy",
+				"expiredAt": "2999-01-01T00:00:00.000000Z",
+				"userInfo":  map[string]string{"username": "legacy"},
+			})
+			cloud.ServeJSON(http.MethodPost, "/api/house/metrics", http.StatusOK, map[string]any{"ok": true})
+
+			clock := clienttest.NewClock()
+			authed, err := New(context.Background(), cloud.URL(), "smoke-key", Options{Now: clock.Now, Sleep: clock.Sleep})
+			if err != nil {
+				t.Fatalf("create legacy client: %v", err)
+			}
+			if got := authed.AuthMode(); got != AuthModeSessionCookie {
+				t.Fatalf("auth mode = %q, want %q", got, AuthModeSessionCookie)
+			}
+			if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+				t.Fatalf("login requests = %d, want 1", got)
+			}
+
+			if _, err := authed.Do(context.Background(), metricsRequest()); err != nil {
+				t.Fatalf("do request: %v", err)
+			}
+			reqs := cloud.RequestsFor(http.MethodPost, "/api/house/metrics")
+			if len(reqs) != 1 {
+				t.Fatalf("metrics requests = %d, want 1", len(reqs))
+			}
+			if got := reqs[0].Header.Get("Authorization"); got != "" {
+				t.Fatalf("legacy mode must not send ApiKey header, got %q", got)
+			}
+			if cookie := reqs[0].Header.Get("Cookie"); !strings.Contains(cookie, "sid=sid-legacy") {
+				t.Fatalf("legacy Cookie = %q, want sid cookie", cookie)
+			}
+		})
+	}
+}
+
+// TestRejectedProbeAndRejectedLogin 覆盖「ApiKey 确实无效」：探测和 Cookie 登录都返回 401 时，
+// 必须返回鉴权错误，不能被备用登录链掩盖。
+func TestRejectedProbeAndRejectedLogin(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeJSON(http.MethodGet, verifyRoute, http.StatusUnauthorized, map[string]string{
+		"code": "unauthorized", "message": "invalid api key",
+	})
+	cloud.ServeJSON(http.MethodPost, loginRoute, http.StatusUnauthorized, map[string]string{
+		"code": "unauthorized", "message": "invalid api key",
+	})
+
+	authed, err := New(context.Background(), cloud.URL(), "bad-key", Options{Now: clienttest.NewClock().Now})
+	if authed != nil {
+		t.Fatal("client must be nil when authentication fails")
+	}
+	if !IsAuthenticationError(err) {
+		t.Fatalf("error = %v, want authentication error", err)
+	}
+	if IsRetryable(err) {
+		t.Fatal("authentication failure must not be retryable")
+	}
+	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+		t.Fatalf("login requests = %d, want 1", got)
+	}
+}
+
 // TestMissingCredentials 覆盖入参校验。
 func TestMissingCredentials(t *testing.T) {
 	if _, err := New(context.Background(), "https://api.example.com", "", Options{}); !errors.Is(err, ErrMissingAPIKey) {
