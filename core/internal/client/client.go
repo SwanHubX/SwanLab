@@ -258,7 +258,7 @@ func (c *Client) Do(ctx context.Context, spec Request) (*Response, error) {
 	// TODO(auth-legacy-cookie): remove 401 renegotiation hook after identify >= v2.1 rollout.
 	if res.Status == http.StatusUnauthorized {
 		if reneg, ok := c.auth.(renegotiator); ok {
-			retry, renegErr := reneg.renegotiate(ctx, sentGen)
+			retry, renegErr := reneg.renegotiate(goCtx, sentGen)
 			if renegErr != nil {
 				return nil, decorateLegacyAuthError(c.auth, renegErr)
 			}

@@ -14,11 +14,17 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/clienttest"
 )
 
-func serveLegacyLogin(cloud *clienttest.Cloud, sid, username string) {
-	cloud.ServeJSON(http.MethodPost, loginRoute, http.StatusOK, map[string]any{
+func writeLegacyLogin(w http.ResponseWriter, sid, username string) {
+	clienttest.WriteJSON(w, http.StatusOK, map[string]any{
 		"sid":       sid,
 		"expiredAt": "2999-01-01T00:00:00.000000Z",
 		"userInfo":  map[string]string{"username": username},
+	})
+}
+
+func serveLegacyLogin(cloud *clienttest.Cloud, sid, username string) {
+	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
+		writeLegacyLogin(w, sid, username)
 	})
 }
 
@@ -261,11 +267,7 @@ func TestConcurrentUnauthorizedMergesDowngrade(t *testing.T) {
 	var logins atomic.Int32
 	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
 		logins.Add(1)
-		clienttest.WriteJSON(w, http.StatusOK, map[string]any{
-			"sid":       "sid-concurrent",
-			"expiredAt": "2999-01-01T00:00:00.000000Z",
-			"userInfo":  map[string]string{"username": "alice"},
-		})
+		writeLegacyLogin(w, "sid-concurrent", "alice")
 	})
 
 	const workers = 12
@@ -319,11 +321,7 @@ func TestTransientDowngradeFailureAllowsRetry(t *testing.T) {
 			clienttest.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "unavailable"})
 			return
 		}
-		clienttest.WriteJSON(w, http.StatusOK, map[string]any{
-			"sid":       "sid-recovered",
-			"expiredAt": "2999-01-01T00:00:00.000000Z",
-			"userInfo":  map[string]string{"username": "alice"},
-		})
+		writeLegacyLogin(w, "sid-recovered", "alice")
 	})
 	cloud.Handle(http.MethodPost, "/api/house/metrics", func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.Header.Get("Cookie"), "sid=sid-recovered") {
@@ -407,11 +405,7 @@ func TestCookieReloginAfterDowngrade(t *testing.T) {
 	var logins atomic.Int32
 	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
 		n := logins.Add(1)
-		clienttest.WriteJSON(w, http.StatusOK, map[string]any{
-			"sid":       fmt.Sprintf("sid-%d", n),
-			"expiredAt": "2999-01-01T00:00:00.000000Z",
-			"userInfo":  map[string]string{"username": "alice"},
-		})
+		writeLegacyLogin(w, fmt.Sprintf("sid-%d", n), "alice")
 	})
 
 	var activeSID atomic.Value
@@ -449,11 +443,7 @@ func TestCookieReloginReplaysAtMostOnce(t *testing.T) {
 	var logins atomic.Int32
 	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
 		n := logins.Add(1)
-		clienttest.WriteJSON(w, http.StatusOK, map[string]any{
-			"sid":       fmt.Sprintf("sid-%d", n),
-			"expiredAt": "2999-01-01T00:00:00.000000Z",
-			"userInfo":  map[string]string{"username": "legacy"},
-		})
+		writeLegacyLogin(w, fmt.Sprintf("sid-%d", n), "legacy")
 	})
 	cloud.Handle(http.MethodPost, "/api/house/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("traceid", "trace-cookie-401")
@@ -610,11 +600,7 @@ func TestCookieLoginNormalizesRestrictedSetCookie(t *testing.T) {
 			cloud := clienttest.NewCloud(t)
 			cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
 				http.SetCookie(w, tc.cookie)
-				clienttest.WriteJSON(w, http.StatusOK, map[string]any{
-					"sid":       tc.sid,
-					"expiredAt": "2999-01-01T00:00:00.000000Z",
-					"userInfo":  map[string]string{"username": "legacy"},
-				})
+				writeLegacyLogin(w, tc.sid, "legacy")
 			})
 			cloud.ServeJSON(http.MethodPost, "/api/house/metrics", http.StatusOK, map[string]any{"ok": true})
 
@@ -692,5 +678,110 @@ func TestAPIKeyModeIgnoresServerSetCookie(t *testing.T) {
 		if got := req.Header.Get("Cookie"); got != "" {
 			t.Fatalf("request %d Cookie = %q, want empty in ApiKey mode", i, got)
 		}
+	}
+}
+
+// TestRuntimeDowngradeRespectsNoRetries 覆盖 ApiKey 运行期降级时遵循请求级 NoRetries()：
+// 登录遇 503 只尝试一次（不叠加传输层重试），并保留可重试语义以便上层管线恢复。
+func TestRuntimeDowngradeRespectsNoRetries(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	var loginDown atomic.Bool
+	loginDown.Store(true)
+	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
+		if loginDown.Load() {
+			clienttest.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "unavailable"})
+			return
+		}
+		writeLegacyLogin(w, "sid-no-retry", "alice")
+	})
+	cloud.Handle(http.MethodPost, "/api/house/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "sid=sid-no-retry") {
+			clienttest.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+			return
+		}
+		clienttest.WriteJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
+	})
+
+	authed, clock := newAuthedClient(t, cloud, Options{})
+	spec := metricsRequest()
+	spec.Retries = NoRetries()
+
+	_, err := authed.Do(context.Background(), spec)
+	if !IsRetryable(err) {
+		t.Fatalf("error = %v, want retryable 503", err)
+	}
+	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+		t.Fatalf("login requests = %d, want 1 under NoRetries()", got)
+	}
+	if got := len(clock.Sleeps()); got != 0 {
+		t.Fatalf("sleeps = %v, want none under NoRetries()", clock.Sleeps())
+	}
+	if got := authed.AuthMode(); got != AuthModeAPIKey {
+		t.Fatalf("auth mode = %q, want %q", got, AuthModeAPIKey)
+	}
+
+	loginDown.Store(false)
+	if _, err := authed.Do(context.Background(), spec); err != nil {
+		t.Fatalf("recovery request failed: %v", err)
+	}
+	if got := authed.AuthMode(); got != AuthModeSessionCookie {
+		t.Fatalf("auth mode after recovery = %q, want %q", got, AuthModeSessionCookie)
+	}
+}
+
+// TestCookieReloginRespectsNoRetries 覆盖 Cookie 模式运行期重登同样遵循请求级 NoRetries()：
+// 重登遇 503 只尝试一次（不叠加传输层重试），恢复后下一次请求可重登成功。
+func TestCookieReloginRespectsNoRetries(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	var logins atomic.Int32
+	var loginDown atomic.Bool
+	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
+		if loginDown.Load() {
+			clienttest.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"code": "unavailable"})
+			return
+		}
+		n := logins.Add(1)
+		writeLegacyLogin(w, fmt.Sprintf("sid-%d", n), "legacy")
+	})
+	var activeSID atomic.Value
+	activeSID.Store("sid-1")
+	cloud.Handle(http.MethodPost, "/api/house/metrics", func(w http.ResponseWriter, r *http.Request) {
+		want := "sid=" + activeSID.Load().(string)
+		if !strings.Contains(r.Header.Get("Cookie"), want) {
+			clienttest.WriteJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized"})
+			return
+		}
+		clienttest.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	clock := clienttest.NewClock()
+	authed, err := New(context.Background(), cloud.URL(), "legacy-key", Options{Now: clock.Now, Sleep: clock.Sleep})
+	if err != nil {
+		t.Fatalf("create legacy client: %v", err)
+	}
+
+	activeSID.Store("sid-2")
+	loginDown.Store(true)
+	spec := metricsRequest()
+	spec.Retries = NoRetries()
+
+	_, err = authed.Do(context.Background(), spec)
+	if !IsRetryable(err) {
+		t.Fatalf("error = %v, want retryable 503", err)
+	}
+	// 初始登录 1 次 + 401 重登 1 次（NoRetries 下不得重试 5 次）。
+	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 2 {
+		t.Fatalf("login requests = %d, want 2 (1 initial + 1 relogin under NoRetries)", got)
+	}
+	if got := len(clock.Sleeps()); got != 0 {
+		t.Fatalf("sleeps = %v, want none under NoRetries()", clock.Sleeps())
+	}
+
+	loginDown.Store(false)
+	if _, err := authed.Do(context.Background(), spec); err != nil {
+		t.Fatalf("recovery request failed: %v", err)
+	}
+	if got := logins.Load(); got != 2 {
+		t.Fatalf("successful logins = %d, want 2", got)
 	}
 }

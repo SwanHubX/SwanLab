@@ -239,7 +239,6 @@ func parseExpiredAt(value string) (time.Time, error) {
 		return time.Time{}, errors.New("login response missing expiredAt")
 	}
 	layouts := []string{
-		"2006-01-02T15:04:05.999999999Z07:00",
 		time.RFC3339Nano,
 		"2006-01-02T15:04:05.999999999",
 		"2006-01-02T15:04:05",
