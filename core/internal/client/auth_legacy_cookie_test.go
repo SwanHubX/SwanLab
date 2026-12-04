@@ -1,4 +1,4 @@
-// TODO(auth-legacy-cookie): remove this test file together with auth_legacy_cookie.go after identify >= v2.1 rollout.
+// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后，和 auth_legacy_cookie.go 一起删除本文件。
 package client
 
 import (
@@ -28,7 +28,7 @@ func serveLegacyLogin(cloud *clienttest.Cloud, sid, username string) {
 	})
 }
 
-// TestLegacyCookieFallback 覆盖探测返回 404 时回退为 Cookie 登录，后续只带 sid Cookie。
+// TestLegacyCookieFallback 启动检查返回 404 时改用 Cookie 登录，后续只带 sid Cookie。
 func TestLegacyCookieFallback(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	serveLegacyLogin(cloud, "sid-xyz", "legacy")
@@ -69,7 +69,7 @@ func TestLegacyCookieFallback(t *testing.T) {
 	}
 }
 
-// TestLegacyCookieFallbackOnRejectedProbe 覆盖探测返回 401/403 时回退到 Cookie 登录。
+// TestLegacyCookieFallbackOnRejectedProbe 启动检查返回 401/403 时改用 Cookie 登录。
 func TestLegacyCookieFallbackOnRejectedProbe(t *testing.T) {
 	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -106,7 +106,7 @@ func TestLegacyCookieFallbackOnRejectedProbe(t *testing.T) {
 	}
 }
 
-// TestLegacyCookieFallbackOnInvalidVerifyPayload 覆盖探测返回 200 但响应体不可用（HTML 或缺字段）时回退 Cookie。
+// TestLegacyCookieFallbackOnInvalidVerifyPayload 启动检查返回 200 但响应体不可用（HTML 或缺字段）时改用 Cookie 登录。
 func TestLegacyCookieFallbackOnInvalidVerifyPayload(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -160,7 +160,7 @@ func TestLegacyCookieFallbackOnInvalidVerifyPayload(t *testing.T) {
 	}
 }
 
-// TestRejectedProbeAndRejectedLogin 覆盖探测和 Cookie 登录都返回 401 时必须返回鉴权错误。
+// TestRejectedProbeAndRejectedLogin 启动检查和 Cookie 登录都返回 401 时，必须返回鉴权错误。
 func TestRejectedProbeAndRejectedLogin(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	cloud.ServeJSON(http.MethodGet, verifyRoute, http.StatusUnauthorized, map[string]string{
@@ -185,7 +185,8 @@ func TestRejectedProbeAndRejectedLogin(t *testing.T) {
 	}
 }
 
-// TestRuntimeDowngradeFromAPIKeyToCookie 覆盖探测 200 假阳性：首个业务请求 401 时切到 Cookie 并重放成功。
+// TestRuntimeDowngradeFromAPIKeyToCookie 探测返回 200 但业务请求不接受 ApiKey：
+// 首个业务请求 401 时改用 Cookie 登录，并重试成功。
 func TestRuntimeDowngradeFromAPIKeyToCookie(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	cloud.ServeJSON(http.MethodGet, verifyRoute, http.StatusOK, apiKeyProfile("alice"))
@@ -237,31 +238,180 @@ func TestRuntimeDowngradeFromAPIKeyToCookie(t *testing.T) {
 	}
 }
 
-// TestRuntimeForbiddenDoesNotDowngrade 覆盖业务 403：不触发 Cookie 降级、不调用登录、不重放。
-func TestRuntimeForbiddenDoesNotDowngrade(t *testing.T) {
+// TestRuntimeForbiddenDowngradesWhenLegacyLoginWorks 旧网关用 403 表示未登录：
+// ApiKey 模式收到 403 后改用 Cookie 登录，并重试成功。
+func TestRuntimeForbiddenDowngradesWhenLegacyLoginWorks(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
-	serveLegacyLogin(cloud, "sid-unused", "alice")
-	cloud.ServeJSON(http.MethodPost, "/api/projects/team", http.StatusForbidden, map[string]string{
-		"code": "forbidden", "message": "no permission to create project",
+	serveLegacyLogin(cloud, "sid-forbidden", "alice")
+	cloud.Handle(http.MethodGet, "/api/project/alice/demo", func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.Header.Get("Cookie"), "sid-forbidden") {
+			clienttest.WriteJSON(w, http.StatusForbidden, map[string]string{
+				"code": "Forbidden", "message": "该角色无READ权限，有NONE权限",
+			})
+			return
+		}
+		clienttest.WriteJSON(w, http.StatusOK, map[string]any{"cuid": "proj-1"})
 	})
 
 	authed, _ := newAuthedClient(t, cloud, Options{})
-	_, err := authed.Do(context.Background(), Request{Method: http.MethodPost, Path: "/projects/team"})
-	if StatusCode(err) != http.StatusForbidden {
-		t.Fatalf("status = %d, want 403 (err=%v)", StatusCode(err), err)
+	res, err := authed.Do(context.Background(), Request{Method: http.MethodGet, Path: "/project/alice/demo"})
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
 	}
-	if got := authed.AuthMode(); got != AuthModeAPIKey {
-		t.Fatalf("auth mode = %q, want %q", got, AuthModeAPIKey)
+	if res.Status != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.Status)
 	}
-	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 0 {
-		t.Fatalf("login attempts = %d, want 0", got)
+	if got := authed.AuthMode(); got != AuthModeSessionCookie {
+		t.Fatalf("auth mode = %q, want %q", got, AuthModeSessionCookie)
 	}
-	if got := cloud.CountFor(http.MethodPost, "/api/projects/team"); got != 1 {
-		t.Fatalf("business attempts = %d, want 1 (no replay on 403)", got)
+	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+		t.Fatalf("login requests = %d, want 1", got)
+	}
+
+	reqs := cloud.RequestsFor(http.MethodGet, "/api/project/alice/demo")
+	if len(reqs) != 2 {
+		t.Fatalf("project requests = %d, want 2 (initial 403 + 1 replay)", len(reqs))
+	}
+	if got := reqs[0].Header.Get("Authorization"); got != "ApiKey smoke-key" {
+		t.Fatalf("initial Authorization = %q, want ApiKey smoke-key", got)
+	}
+	if got := reqs[1].Header.Get("Authorization"); got != "" {
+		t.Fatalf("replay Authorization = %q, want empty", got)
+	}
+	if cookie := reqs[1].Header.Get("Cookie"); !strings.Contains(cookie, "sid-forbidden") {
+		t.Fatalf("replay Cookie = %q, want sid-forbidden", cookie)
 	}
 }
 
-// TestConcurrentUnauthorizedMergesDowngrade 覆盖并发 401：多个请求同时收到 401 只登录一次并全部重放成功。
+// TestConcurrentForbiddenMergesDowngrade 多个请求同时收到 403 时只登录一次，然后全部重试成功。
+func TestConcurrentForbiddenMergesDowngrade(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	var logins atomic.Int32
+	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
+		logins.Add(1)
+		writeLegacyLogin(w, "sid-concurrent-403", "alice")
+	})
+
+	const workers = 12
+	var sawInitial403 sync.WaitGroup
+	sawInitial403.Add(workers)
+	cloud.Handle(http.MethodGet, "/api/project/alice/demo", func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.Header.Get("Cookie"), "sid-concurrent-403") {
+			clienttest.WriteJSON(w, http.StatusOK, map[string]any{"cuid": "proj-1"})
+			return
+		}
+		// 让所有请求先拿到 403，确认并发时只登录一次。
+		sawInitial403.Done()
+		sawInitial403.Wait()
+		clienttest.WriteJSON(w, http.StatusForbidden, map[string]string{"code": "Forbidden", "message": "no read"})
+	})
+
+	authed, _ := newAuthedClient(t, cloud, Options{})
+	start := make(chan struct{})
+	errs := make([]error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			_, errs[idx] = authed.Do(context.Background(), Request{Method: http.MethodGet, Path: "/project/alice/demo"})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d failed: %v", i, err)
+		}
+	}
+	if got := logins.Load(); got != 1 {
+		t.Fatalf("login requests = %d, want 1", got)
+	}
+	if got := authed.AuthMode(); got != AuthModeSessionCookie {
+		t.Fatalf("auth mode = %q, want %q", got, AuthModeSessionCookie)
+	}
+}
+
+// TestRuntimeForbiddenKeepsOriginalError 403 触发切换但登录失败时：
+// 返回原始 403，并停止后续登录尝试。
+func TestRuntimeForbiddenKeepsOriginalError(t *testing.T) {
+	cases := []struct {
+		name        string
+		loginStatus int
+	}{
+		{name: "login_401", loginStatus: http.StatusUnauthorized},
+		{name: "login_404", loginStatus: http.StatusNotFound},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.ServeJSON(http.MethodPost, loginRoute, tc.loginStatus, map[string]string{
+				"code": "login_rejected", "message": "bad credentials",
+			})
+			cloud.ServeJSON(http.MethodGet, "/api/project/alice/demo", http.StatusForbidden, map[string]string{
+				"code": "Forbidden", "message": "该角色无READ权限，有NONE权限",
+			})
+
+			authed, _ := newAuthedClient(t, cloud, Options{})
+			_, err := authed.Do(context.Background(), Request{Method: http.MethodGet, Path: "/project/alice/demo"})
+			if StatusCode(err) != http.StatusForbidden {
+				t.Fatalf("status = %d, want 403 (err=%v)", StatusCode(err), err)
+			}
+			if !strings.Contains(err.Error(), "该角色无READ权限") {
+				t.Fatalf("error = %q, want original 403 message", err.Error())
+			}
+			if got := authed.AuthMode(); got != AuthModeAPIKey {
+				t.Fatalf("auth mode = %q, want %q", got, AuthModeAPIKey)
+			}
+			if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+				t.Fatalf("login requests = %d, want 1", got)
+			}
+
+			// 登录明确失败后，后续 403 不再请求登录接口。
+			_, err = authed.Do(context.Background(), Request{Method: http.MethodGet, Path: "/project/alice/demo"})
+			if StatusCode(err) != http.StatusForbidden {
+				t.Fatalf("second status = %d, want 403 (err=%v)", StatusCode(err), err)
+			}
+			if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+				t.Fatalf("login requests after retry = %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestCookieForbiddenDoesNotRelogin Cookie 模式收到 403 时不重新登录，避免权限不足时反复请求登录接口。
+func TestCookieForbiddenDoesNotRelogin(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeJSON(http.MethodGet, verifyRoute, http.StatusForbidden, map[string]string{
+		"code": "unauthorized", "message": "ApiKey authentication is not enabled",
+	})
+	serveLegacyLogin(cloud, "sid-cookie", "alice")
+	cloud.ServeJSON(http.MethodGet, "/api/project/alice/demo", http.StatusForbidden, map[string]string{
+		"code": "Forbidden", "message": "no permission",
+	})
+
+	clock := clienttest.NewClock()
+	authed, err := New(context.Background(), cloud.URL(), "smoke-key", Options{Now: clock.Now, Sleep: clock.Sleep})
+	if err != nil {
+		t.Fatalf("create legacy client: %v", err)
+	}
+	if got := authed.AuthMode(); got != AuthModeSessionCookie {
+		t.Fatalf("auth mode = %q, want %q", got, AuthModeSessionCookie)
+	}
+
+	_, err = authed.Do(context.Background(), Request{Method: http.MethodGet, Path: "/project/alice/demo"})
+	if StatusCode(err) != http.StatusForbidden {
+		t.Fatalf("status = %d, want 403 (err=%v)", StatusCode(err), err)
+	}
+	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
+		t.Fatalf("login requests = %d, want 1 (initial probe fallback only)", got)
+	}
+}
+
+// TestConcurrentUnauthorizedMergesDowngrade 多个请求同时收到 401 时只登录一次，然后全部重试成功。
 func TestConcurrentUnauthorizedMergesDowngrade(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var logins atomic.Int32
@@ -278,7 +428,7 @@ func TestConcurrentUnauthorizedMergesDowngrade(t *testing.T) {
 			clienttest.WriteJSON(w, http.StatusOK, map[string]any{"ok": true})
 			return
 		}
-		// 让所有并发请求都先拿到最初的 401，验证锁内 gen 检查能合并成单次登录。
+		// 让所有请求先拿到 401，确认并发时只登录一次。
 		sawInitial401.Done()
 		sawInitial401.Wait()
 		clienttest.WriteJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized", "message": "need sid"})
@@ -312,7 +462,7 @@ func TestConcurrentUnauthorizedMergesDowngrade(t *testing.T) {
 	}
 }
 
-// TestTransientDowngradeFailureAllowsRetry 覆盖降级登录遇到 5xx 瞬时失败时不锁死降级，恢复后可成功切到 Cookie。
+// TestTransientDowngradeFailureAllowsRetry 登录遇到 5xx 临时错误时不停止切换，恢复后仍可改用 Cookie。
 func TestTransientDowngradeFailureAllowsRetry(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var loginCalls atomic.Int32
@@ -340,7 +490,7 @@ func TestTransientDowngradeFailureAllowsRetry(t *testing.T) {
 		t.Fatalf("auth mode after transient login failure = %q, want %q", got, AuthModeAPIKey)
 	}
 
-	// 登录服务恢复后，下一次业务请求 401 仍可完成降级。
+	// 登录服务恢复后，下一次 401 仍可完成切换。
 	if _, err := authed.Do(context.Background(), metricsRequest()); err != nil {
 		t.Fatalf("second request failed after login recovery: %v", err)
 	}
@@ -349,7 +499,7 @@ func TestTransientDowngradeFailureAllowsRetry(t *testing.T) {
 	}
 }
 
-// TestDeterministicDowngradeFailureDisablesRetry 覆盖降级登录遇 401/404 时置位禁用标志，不再重复请求登录接口。
+// TestDeterministicDowngradeFailureDisablesRetry 登录返回 401/404 时停止重试，不再请求登录接口。
 func TestDeterministicDowngradeFailureDisablesRetry(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -387,7 +537,7 @@ func TestDeterministicDowngradeFailureDisablesRetry(t *testing.T) {
 				t.Fatalf("auth mode = %q, want %q", got, tc.wantMode)
 			}
 
-			// 第二次遇到 401，不能再冲击 /api/login/api_key。
+			// 第二次遇到 401 时，不再请求 /api/login/api_key。
 			_, err = authed.Do(context.Background(), metricsRequest())
 			if !IsAuthenticationError(err) {
 				t.Fatalf("second error = %v, want auth error", err)
@@ -399,7 +549,7 @@ func TestDeterministicDowngradeFailureDisablesRetry(t *testing.T) {
 	}
 }
 
-// TestCookieReloginAfterDowngrade 覆盖先降级到 Cookie 后会话再次失效（401），仍可重新登录获取新 sid 并重放成功。
+// TestCookieReloginAfterDowngrade 切换到 Cookie 后会话再次失效（401）时，仍可重新登录并重试成功。
 func TestCookieReloginAfterDowngrade(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var logins atomic.Int32
@@ -437,7 +587,7 @@ func TestCookieReloginAfterDowngrade(t *testing.T) {
 	}
 }
 
-// TestCookieReloginReplaysAtMostOnce 覆盖 Cookie 模式 401 重登后重放仍 401：单次 Do() 只重放一次并带诊断信息。
+// TestCookieReloginReplaysAtMostOnce Cookie 模式重新登录后仍然 401：单次 Do() 只重试一次，并带诊断信息。
 func TestCookieReloginReplaysAtMostOnce(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var logins atomic.Int32
@@ -473,7 +623,7 @@ func TestCookieReloginReplaysAtMostOnce(t *testing.T) {
 	}
 }
 
-// TestCookieJarRotationAndJSONFallback 覆盖仅 JSON 返回 sid 与服务端 Set-Cookie 轮换 sid 两种情况。
+// TestCookieJarRotationAndJSONFallback 仅 JSON 返回 sid，以及服务端通过 Set-Cookie 更新 sid，两种情况都能正常处理。
 func TestCookieJarRotationAndJSONFallback(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	serveLegacyLogin(cloud, "sid-initial", "legacy")
@@ -511,7 +661,8 @@ func TestCookieJarRotationAndJSONFallback(t *testing.T) {
 	}
 }
 
-// TestPutObjectIsolatesFromCookieJar 覆盖 Cookie 模式下 PutObject 上传到同 host 预签名 URL 时不带 Cookie 或 Authorization。
+// TestPutObjectIsolatesFromCookieJar Cookie 模式下 PutObject 上传到同 host 预签名 URL 时，
+// 不携带 Cookie 或 Authorization。
 func TestPutObjectIsolatesFromCookieJar(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	serveLegacyLogin(cloud, "sid-secret", "legacy")
@@ -541,7 +692,7 @@ func TestPutObjectIsolatesFromCookieJar(t *testing.T) {
 	}
 }
 
-// TestLoginReadErrorIsRetryable 覆盖旧后端登录响应读取中断：保留重试语义。
+// TestLoginReadErrorIsRetryable 登录响应读取中断时，保留可重试语义。
 func TestLoginReadErrorIsRetryable(t *testing.T) {
 	_, err := New(context.Background(), "https://api.example.com", "smoke-key",
 		Options{BaseTransport: truncatedBodyTransport{verifyStatus: http.StatusNotFound}})
@@ -550,7 +701,7 @@ func TestLoginReadErrorIsRetryable(t *testing.T) {
 	}
 }
 
-// TestParseExpiredAt 覆盖登录响应过期时间的多种排版。
+// TestParseExpiredAt 解析登录响应的多种过期时间格式。
 func TestParseExpiredAt(t *testing.T) {
 	want := time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)
 	cases := []string{
@@ -575,8 +726,8 @@ func TestParseExpiredAt(t *testing.T) {
 	}
 }
 
-// TestCookieLoginNormalizesRestrictedSetCookie 覆盖登录响应带 Secure（HTTP 自部署）或省略 Path（默认 /api/login）时，
-// 业务路由仍能正确携带 sid Cookie。
+// TestCookieLoginNormalizesRestrictedSetCookie 登录响应带 Secure（HTTP 部署）或省略 Path 时，
+// 业务请求仍能正确携带 sid Cookie。
 func TestCookieLoginNormalizesRestrictedSetCookie(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -623,8 +774,8 @@ func TestCookieLoginNormalizesRestrictedSetCookie(t *testing.T) {
 	}
 }
 
-// TestRejectedProbeWithTransientLoginErrorIsRetryable 覆盖旧网关探测 401 且登录遇 503 时，
-// 保留可重试错误而非误报为不可重试的鉴权失败。
+// TestRejectedProbeWithTransientLoginErrorIsRetryable 启动检查返回 401 且登录遇到 503 时，
+// 返回可重试错误，而不是鉴权失败。
 func TestRejectedProbeWithTransientLoginErrorIsRetryable(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	cloud.ServeJSON(http.MethodGet, verifyRoute, http.StatusUnauthorized, map[string]string{
@@ -648,8 +799,8 @@ func TestRejectedProbeWithTransientLoginErrorIsRetryable(t *testing.T) {
 	}
 }
 
-// TestAPIKeyModeIgnoresServerSetCookie 覆盖 ApiKey 模式下服务端下发 Set-Cookie 时，
-// gatedCookieJar 保持静默，不存不发 Cookie，避免同时发送双凭证。
+// TestAPIKeyModeIgnoresServerSetCookie ApiKey 模式下服务端下发 Set-Cookie 时，
+// 不保存也不发送 Cookie，避免同时携带 API Key 和 Cookie。
 func TestAPIKeyModeIgnoresServerSetCookie(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	cloud.Handle(http.MethodGet, verifyRoute, func(w http.ResponseWriter, _ *http.Request) {
@@ -681,8 +832,8 @@ func TestAPIKeyModeIgnoresServerSetCookie(t *testing.T) {
 	}
 }
 
-// TestRuntimeDowngradeRespectsNoRetries 覆盖 ApiKey 运行期降级时遵循请求级 NoRetries()：
-// 登录遇 503 只尝试一次（不叠加传输层重试），并保留可重试语义以便上层管线恢复。
+// TestRuntimeDowngradeRespectsNoRetries ApiKey 模式切换时遵循请求级 NoRetries()：
+// 登录遇到 503 只尝试一次，并返回可重试错误。
 func TestRuntimeDowngradeRespectsNoRetries(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var loginDown atomic.Bool
@@ -729,8 +880,8 @@ func TestRuntimeDowngradeRespectsNoRetries(t *testing.T) {
 	}
 }
 
-// TestCookieReloginRespectsNoRetries 覆盖 Cookie 模式运行期重登同样遵循请求级 NoRetries()：
-// 重登遇 503 只尝试一次（不叠加传输层重试），恢复后下一次请求可重登成功。
+// TestCookieReloginRespectsNoRetries Cookie 模式重新登录同样遵循请求级 NoRetries()：
+// 登录遇到 503 只尝试一次，恢复后下一次请求可以重新登录。
 func TestCookieReloginRespectsNoRetries(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var logins atomic.Int32
@@ -769,7 +920,7 @@ func TestCookieReloginRespectsNoRetries(t *testing.T) {
 	if !IsRetryable(err) {
 		t.Fatalf("error = %v, want retryable 503", err)
 	}
-	// 初始登录 1 次 + 401 重登 1 次（NoRetries 下不得重试 5 次）。
+	// 初始登录 1 次 + 401 重新登录 1 次（NoRetries 下不能重试 5 次）。
 	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 2 {
 		t.Fatalf("login requests = %d, want 2 (1 initial + 1 relogin under NoRetries)", got)
 	}

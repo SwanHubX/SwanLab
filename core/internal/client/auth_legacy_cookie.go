@@ -16,8 +16,8 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 )
 
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// Deprecated: 仅用于 identify < v2.1 网关的旧版 sid Cookie 登录。
+// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后删除。
 const (
 	loginPath                   = "/login/api_key"
 	sidCookieName               = "sid"
@@ -25,10 +25,7 @@ const (
 	refreshBuffer               = 7 * 24 * time.Hour
 )
 
-// gatedCookieJar 默认静默，仅在切换到 Cookie 模式后启用，确保 ApiKey 模式不存不发 Cookie。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// gatedCookieJar 默认关闭，切换到 Cookie 模式后才启用，确保 ApiKey 模式不保存、不发送 Cookie。
 type gatedCookieJar struct {
 	inner   http.CookieJar
 	enabled atomic.Bool
@@ -74,21 +71,15 @@ func backingCookieJar(httpClient *http.Client) http.CookieJar {
 	return httpClient.Jar
 }
 
-// renegotiator 是过渡期运行期重新协商接口，由 legacyFallbackAuth 实现。
-// 遇到 401 时按凭证代次合并并发切换/重登，使 Client 自身保持无锁无可变状态。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// renegotiator 在业务请求返回 401/403 时重新鉴权。
+// failedGen 是请求发出时的鉴权状态版本；如果它已经变化，说明其他请求完成了切换。
 type renegotiator interface {
 	authorizeWithGen(ctx context.Context, req *http.Request) (uint64, error)
-	renegotiate(ctx context.Context, failedGen uint64) (retry bool, err error)
+	renegotiate(ctx context.Context, failedGen uint64, status int) (retry bool, err error)
 }
 
-// cookieAuth 是过渡期的备用方案：当后端或网关不支持 ApiKey 鉴权时，
-// 通过 POST /api/login/api_key 换取 sid 会话 Cookie，并由 apiHTTP.Jar 托管发送与轮换。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// cookieAuth 是旧版登录方式：当后端或网关不支持 ApiKey 时，
+// 通过 POST /api/login/api_key 换取 sid Cookie，之后由 apiHTTP.Jar 自动发送和更新。
 type cookieAuth struct {
 	apiBase string
 	apiKey  string
@@ -107,7 +98,7 @@ var _ authenticator = (*cookieAuth)(nil)
 func (a *cookieAuth) mode() AuthMode { return AuthModeSessionCookie }
 
 func (a *cookieAuth) authorize(ctx context.Context, _ *http.Request) error {
-	// Cookie 由 apiHTTP.Jar 自动写入请求头，避免与手工 AddCookie 重复拼接 sid。
+	// Cookie 由 apiHTTP.Jar 自动写入请求头，避免和手工 AddCookie 重复添加 sid。
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.sid != "" && a.now().Add(refreshBuffer).Before(a.expiredAt) {
@@ -122,7 +113,7 @@ func (a *cookieAuth) profile() *Profile {
 	return a.user
 }
 
-// login 串行化换发 sid（同时用于首次登录与运行期 401 强制重登）。
+// login 串行执行获取 sid（用于首次登录和 401 后重新登录）。
 func (a *cookieAuth) login(ctx context.Context) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -135,7 +126,7 @@ func (a *cookieAuth) loginLocked(ctx context.Context) error {
 	if err != nil {
 		return newTransportError(http.MethodPost, endpoint, err)
 	}
-	// 登录接口使用裸 api_key（与 Python bootstrap.login_by_api_key 一致）。
+	// 登录接口直接使用 api_key（与 Python bootstrap.login_by_api_key 一致）。
 	req.Header.Set("authorization", a.apiKey)
 	req.Header.Set(sdkVersionHeader, a.version)
 
@@ -183,10 +174,10 @@ func (a *cookieAuth) loginLocked(ctx context.Context) error {
 	return nil
 }
 
-// storeSIDInJar 确保业务路由能实际携带本次登录的 sid：
-// 先保留服务端合法的 Set-Cookie，再校验 /api/ 路径下是否真能读出该 sid；
-// 若缺失（无 Set-Cookie、HTTP 下带 Secure、或省略 Path 导致作用域限缩在 /api/login），
-// 显式写入 Path="/" 的非 Secure Cookie，与 Python cookies.update({"sid": sid}) 对齐。
+// storeSIDInJar 确保业务请求能带上本次登录的 sid。
+// 先保存服务端返回的 Set-Cookie，再检查 /api/ 路径下是否能读到 sid；
+// 如果读不到（没有 Set-Cookie、HTTP 下带 Secure、或 Path 只覆盖 /api/login），
+// 就手动写入 Path="/" 的非 Secure Cookie。
 func (a *cookieAuth) storeSIDInJar(loginURL *url.URL, sid string, respCookies []*http.Cookie) {
 	jar := backingCookieJar(a.http)
 	if jar == nil {
@@ -218,9 +209,6 @@ func (a *cookieAuth) storeSIDInJar(loginURL *url.URL, sid string, respCookies []
 }
 
 // loginResponse 是 POST /api/login/api_key 的响应体。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
 type loginResponse struct {
 	SID       string `json:"sid"`
 	ExpiredAt string `json:"expiredAt"`
@@ -230,10 +218,7 @@ type loginResponse struct {
 }
 
 // parseExpiredAt 解析后端返回的过期时间（ISO 8601，通常带微秒）。
-// 兼容带/不带小数秒、带/不带 Z 的写法，避免因后端格式微调导致整体鉴权失败。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// 兼容带/不带小数秒、带/不带 Z 的写法，避免后端格式变化导致鉴权失败。
 func parseExpiredAt(value string) (time.Time, error) {
 	if value == "" {
 		return time.Time{}, errors.New("login response missing expiredAt")
@@ -251,17 +236,17 @@ func parseExpiredAt(value string) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("invalid expiredAt %q", value)
 }
 
-// authState 打包当前 Cookie 注入器与代次，单次原子读保证凭证与代次严格一致。
+// authState 同时保存当前 Cookie 登录状态和版本号，保证读取时两者一致。
 type authState struct {
 	cookie *cookieAuth
 	gen    uint64
 }
 
-// legacyFallbackAuth 封装运行期 ApiKey -> Cookie 单向降级与 Cookie 401 重登状态，
-// 保证正常 ApiKey 热路径只做单次原子读，无锁竞争。
+// legacyFallbackAuth 保存当前鉴权状态。
+// 正常 ApiKey 请求只读一次状态，不需要加锁。
 //
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// Deprecated: 仅用于 identify < v2.1 网关的旧版 sid Cookie 登录。
+// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后删除。
 type legacyFallbackAuth struct {
 	httpClient  *http.Client
 	apiBase     string
@@ -332,11 +317,14 @@ func (a *legacyFallbackAuth) mode() AuthMode {
 	return AuthModeAPIKey
 }
 
-// renegotiate 在业务请求返回 401 时尝试切换或刷新凭证：
-//   - 若并发请求已推进凭证代次，直接返回 retry=true 复用新凭证；
-//   - 若当前为 ApiKey 模式，单向尝试登录并切到 Cookie；遇 401/403/404 则禁用后续降级，遇瞬时错误允许下次再试；
-//   - 若当前已是 Cookie 模式，串行重登刷新 sid。
-func (a *legacyFallbackAuth) renegotiate(ctx context.Context, failedGen uint64) (bool, error) {
+// renegotiate 处理业务请求返回的 401/403：
+//   - 如果其他请求已经切换过鉴权方式，直接重试当前请求；
+//   - ApiKey 模式：尝试用 API Key 换取 sid Cookie，成功则切换并重试；
+//   - Cookie 模式：401 时重新登录；403 可能是权限不足，不重新登录。
+//
+// 登录返回 401/403/404 时不再尝试切换；临时错误保留下次重试机会。
+// 返回 retry=true 表示调用方应重试一次。
+func (a *legacyFallbackAuth) renegotiate(ctx context.Context, failedGen uint64, status int) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -346,11 +334,16 @@ func (a *legacyFallbackAuth) renegotiate(ctx context.Context, failedGen uint64) 
 	}
 
 	if cur.cookie != nil {
+		// 403 可能是权限不足，也可能是 sid 失效，无法仅凭状态码区分。
+		// 这里不重新登录，避免权限不足时每个请求都请求一次登录接口。
+		if status == http.StatusForbidden {
+			return false, nil
+		}
 		if err := cur.cookie.login(ctx); err != nil {
 			return false, err
 		}
 		a.state.Store(&authState{cookie: cur.cookie, gen: cur.gen + 1})
-		console.Debug("session cookie rejected with 401, refreshed sid via login")
+		console.Debug(fmt.Sprintf("session cookie rejected with %d, refreshed sid via login", status))
 		return true, nil
 	}
 
@@ -380,17 +373,14 @@ func (a *legacyFallbackAuth) renegotiate(ctx context.Context, failedGen uint64) 
 	enableLegacyJar(a.httpClient)
 	a.state.Store(&authState{cookie: c, gen: cur.gen + 1})
 	console.Warning(
-		fmt.Sprintf("request rejected with 401 under ApiKey auth (probe_status=%d),", a.probeStatus),
+		fmt.Sprintf("request rejected with %d under ApiKey auth (probe_status=%d),", status, a.probeStatus),
 		"falling back to legacy session-cookie authentication;",
 		"please upgrade your SwanLab gateway to enable ApiKey authentication.",
 	)
 	return true, nil
 }
 
-// fallbackOnProbe 在启动探测 /api/auth/verify 返回 404/401/403 或非法 200 时尝试 Cookie 登录。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// fallbackOnProbe 在启动检查 /api/auth/verify 返回 404/401/403 或异常的 200 时，尝试 Cookie 登录。
 func fallbackOnProbe(
 	ctx context.Context,
 	httpClient *http.Client,
@@ -412,7 +402,7 @@ func fallbackOnProbe(
 		if IsAuthenticationError(err) {
 			return nil, attachAuthDiagnostics(err, AuthModeSessionCookie, probeStatus)
 		}
-		// 现代部署已移除 /api/login/api_key（404）时，保留探测阶段的原始错误（401/403 或协议错误）。
+		// 现代部署移除 /api/login/api_key（404）时，保留启动检查的原始错误（401/403 或协议错误）。
 		if probeStatus != http.StatusNotFound && IsNotFound(err) {
 			return nil, attachAuthDiagnostics(probeErr, AuthModeAPIKey, probeStatus)
 		}
@@ -443,10 +433,7 @@ func logProbeFallbackWarning(probeStatus int) {
 	}
 }
 
-// decorateLegacyAuthError 为运行期鉴权错误补充当前鉴权模式与探测状态码，便于定位网关/会话问题。
-//
-// Deprecated: legacy sid-cookie fallback for identify < v2.1 gateways.
-// TODO(auth-legacy-cookie): remove after deployments upgrade to identify >= v2.1.
+// decorateLegacyAuthError 为鉴权错误补充当前登录方式和启动检查状态码，便于排查网关或会话问题。
 func decorateLegacyAuthError(auth authenticator, err error) error {
 	if err == nil || !IsAuthenticationError(err) {
 		return err
