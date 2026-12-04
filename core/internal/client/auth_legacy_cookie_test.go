@@ -3,6 +3,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -379,6 +380,151 @@ func TestRuntimeForbiddenKeepsOriginalError(t *testing.T) {
 				t.Fatalf("login requests after retry = %d, want 1", got)
 			}
 		})
+	}
+}
+
+// failingTransport 只对登录请求返回网络错误，模拟登录接口不可达。
+type failingTransport struct {
+	base http.RoundTripper
+	fail atomic.Bool
+}
+
+func (t *failingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if t.fail.Load() && req.URL.Path == apiPrefix+loginPath {
+		return nil, errors.New("connection reset by peer")
+	}
+	return t.base.RoundTrip(req)
+}
+
+// TestRuntimeForbiddenSurfacesLoginTransientError 处理业务 403 时登录失败，
+// 且失败原因是临时错误（5xx、网络错误），应返回登录侧错误而不是原始 403，
+// 否则调用方会把它当成不可重试的失败，丢掉这批记录。
+func TestRuntimeForbiddenSurfacesLoginTransientError(t *testing.T) {
+	const (
+		requestPath = "/project/alice/demo"
+		cloudPath   = apiPrefix + requestPath
+	)
+	modes := []struct {
+		name      string
+		network   bool
+		assertErr func(*testing.T, error)
+	}{
+		{
+			name: "login_503",
+			assertErr: func(t *testing.T, err error) {
+				t.Helper()
+				if got := StatusCode(err); got != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503 (err=%v)", got, err)
+				}
+			},
+		},
+		{
+			name:    "login_network_error",
+			network: true,
+			assertErr: func(t *testing.T, err error) {
+				t.Helper()
+				var apiErr *APIError
+				if !errors.As(err, &apiErr) || apiErr.Code != "network_error" {
+					t.Fatalf("error = %v, want network_error", err)
+				}
+			},
+		},
+	}
+	retries := []struct {
+		name     string
+		override *int
+	}{
+		{name: "default_retries"},
+		{name: "no_retries", override: NoRetries()},
+	}
+
+	for _, mode := range modes {
+		for _, retry := range retries {
+			t.Run(mode.name+"/"+retry.name, func(t *testing.T) {
+				cloud := clienttest.NewCloud(t)
+				var failing atomic.Bool
+				failing.Store(true)
+				transport := &failingTransport{base: http.DefaultTransport}
+				transport.fail.Store(mode.network)
+				cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
+					if failing.Load() {
+						clienttest.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{
+							"code": "Service_Unavailable", "message": "gateway restarting",
+						})
+						return
+					}
+					writeLegacyLogin(w, "sid-recovered", "alice")
+				})
+				cloud.Handle(http.MethodGet, cloudPath, func(w http.ResponseWriter, r *http.Request) {
+					if !strings.Contains(r.Header.Get("Cookie"), "sid-recovered") {
+						clienttest.WriteJSON(w, http.StatusForbidden, map[string]string{
+							"code": "Forbidden", "message": "该角色无READ权限，有NONE权限",
+						})
+						return
+					}
+					clienttest.WriteJSON(w, http.StatusOK, map[string]any{"cuid": "proj-1"})
+				})
+
+				authed, _ := newAuthedClient(t, cloud, Options{BaseTransport: transport})
+				_, err := authed.Do(context.Background(), Request{
+					Method: http.MethodGet, Path: requestPath, Retries: retry.override,
+				})
+				if err == nil {
+					t.Fatal("request succeeded, want login-side transient error")
+				}
+				mode.assertErr(t, err)
+				if !IsRetryable(err) {
+					t.Fatalf("error %v must stay retryable", err)
+				}
+				if got := authed.AuthMode(); got != AuthModeAPIKey {
+					t.Fatalf("auth mode = %q, want %q after failed downgrade", got, AuthModeAPIKey)
+				}
+
+				// 登录恢复后，下一次业务 403 应完成切换并重试成功。
+				failing.Store(false)
+				transport.fail.Store(false)
+				res, err := authed.Do(context.Background(), Request{
+					Method: http.MethodGet, Path: requestPath, Retries: retry.override,
+				})
+				if err != nil {
+					t.Fatalf("recover request failed: %v", err)
+				}
+				if res.Status != http.StatusOK {
+					t.Fatalf("status = %d, want 200", res.Status)
+				}
+				if got := authed.AuthMode(); got != AuthModeSessionCookie {
+					t.Fatalf("auth mode = %q, want %q after recovery", got, AuthModeSessionCookie)
+				}
+			})
+		}
+	}
+}
+
+// TestRuntimeForbiddenPrefersContextCanceled 登录期间请求被取消时，
+// 应返回 context.Canceled，而不是业务 403。
+func TestRuntimeForbiddenPrefersContextCanceled(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	loginStarted := make(chan struct{})
+	var once sync.Once
+	cloud.Handle(http.MethodPost, loginRoute, func(_ http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(loginStarted) })
+		<-r.Context().Done()
+	})
+	cloud.ServeJSON(http.MethodGet, "/api/project/alice/demo", http.StatusForbidden, map[string]string{
+		"code": "Forbidden", "message": "该角色无READ权限，有NONE权限",
+	})
+
+	authed, _ := newAuthedClient(t, cloud, Options{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-loginStarted
+		cancel()
+	}()
+
+	_, err := authed.Do(ctx, Request{Method: http.MethodGet, Path: "/project/alice/demo"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error = %v, want context.Canceled", err)
 	}
 }
 

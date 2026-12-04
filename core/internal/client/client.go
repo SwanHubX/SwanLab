@@ -262,9 +262,16 @@ func (c *Client) Do(ctx context.Context, spec Request) (*Response, error) {
 		if reneg, ok := c.auth.(renegotiator); ok {
 			retry, renegErr := reneg.renegotiate(goCtx, sentGen, res.Status)
 			if renegErr != nil {
-				// 401 通常是 API Key 无效，返回登录错误更直接。
-				// 403 可能是权限不足，保留原始错误，避免误报成 API Key 无效。
-				if res.Status == http.StatusUnauthorized {
+				// 请求已取消或超时，返回 context 错误，让调用方按可重试处理。
+				if ctxErr := goCtx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				// 401 多为 API Key 无效，直接返回登录错误。
+				// 403 可能只是权限不足；如果登录侧也返回 401/403，
+				// 保留原始错误，避免把权限问题说成凭证问题。
+				// 其他登录错误（5xx、429、网络错误等）需要返回给调用方，
+				// 否则会被当成不可重试的 403，这批数据可能被直接丢弃。
+				if res.Status == http.StatusUnauthorized || !IsAuthenticationError(renegErr) {
 					return nil, decorateLegacyAuthError(c.auth, renegErr)
 				}
 			} else if retry {
