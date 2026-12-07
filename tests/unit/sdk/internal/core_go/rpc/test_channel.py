@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from swanlab.sdk.internal.core_go.config import GRPC_MAX_MESSAGE_BYTES, CoreGoError, ReasonCode, Stage
+from swanlab.sdk.internal.core_go.config import MAX_MESSAGE_BYTES, CoreGoError, ReasonCode, Stage
 from swanlab.sdk.internal.core_go.rpc import Channel
 from swanlab.sdk.internal.core_go.runtime import Endpoint
 
@@ -39,7 +39,7 @@ def test_channel_missing_grpcio_is_reported_as_local_error(monkeypatch):
 
     assert caught.value.stage is Stage.CHANNEL
     # 本机缺少依赖重试无用，因此不能归到可重试的 GRPC_UNAVAILABLE
-    assert caught.value.reason is ReasonCode.GRPC_LOCAL_ERROR
+    assert caught.value.reason is ReasonCode.RPC_LOCAL_ERROR
     assert caught.value.retryable is False
     assert "grpcio is required" in caught.value.message
 
@@ -128,7 +128,7 @@ def test_channel_rejects_oversized_request_before_send():
 
     class Oversized:
         def ByteSize(self):
-            return GRPC_MAX_MESSAGE_BYTES + 1
+            return MAX_MESSAGE_BYTES + 1
 
     with pytest.raises(CoreGoError) as caught:
         channel.call(lambda request, timeout: called.append(request), Oversized(), timeout=0.1)
@@ -142,7 +142,7 @@ def test_channel_rejects_oversized_request_before_send():
 @pytest.mark.parametrize(
     "grpc_name, expected_reason, expected_code",
     [
-        ("UNAVAILABLE", ReasonCode.GRPC_UNAVAILABLE, 14),
+        ("UNAVAILABLE", ReasonCode.RPC_UNAVAILABLE, 14),
         ("UNIMPLEMENTED", ReasonCode.UNIMPLEMENTED, 12),
         ("NOT_FOUND", ReasonCode.SESSION_NOT_FOUND, 5),
     ],
@@ -168,8 +168,8 @@ def test_channel_maps_grpc_status(grpc_name, expected_reason, expected_code):
     error = caught.value
     assert error.stage is Stage.RPC
     assert error.reason is expected_reason
-    assert error.grpc_name == grpc_name
-    assert error.grpc_code == expected_code
+    assert error.status_name == grpc_name
+    assert error.status_code == expected_code
     assert error.__cause__ is not None
 
 

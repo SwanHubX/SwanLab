@@ -149,8 +149,8 @@ def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
                 Stage.RPC,
                 ReasonCode.UNIMPLEMENTED,
                 "CoreSyncService not implemented",
-                grpc_name="UNIMPLEMENTED",
-                grpc_code=12,
+                status_name="UNIMPLEMENTED",
+                status_code=12,
             )
 
     monkeypatch.setattr(sync_pb2_grpc, "CoreSyncServiceStub", lambda raw: fake_rpc_stub)
@@ -160,5 +160,5 @@ def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
         client.deliver_sync_flush()
 
     assert caught.value.reason is ReasonCode.UNIMPLEMENTED
-    assert caught.value.grpc_name == "UNIMPLEMENTED"
-    assert caught.value.grpc_code == 12
+    assert caught.value.status_name == "UNIMPLEMENTED"
+    assert caught.value.status_code == 12

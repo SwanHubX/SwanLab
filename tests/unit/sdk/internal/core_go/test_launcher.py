@@ -349,7 +349,7 @@ def test_detach_reuse_channel_failure_falls_back_to_spawn(launcher_env, monkeypa
         nonlocal open_calls
         open_calls += 1
         if open_calls == 1:
-            raise CoreGoError(Stage.CHANNEL, ReasonCode.GRPC_UNAVAILABLE, "dying core")
+            raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_UNAVAILABLE, "dying core")
         return FakeChannel(ep)
 
     monkeypatch.setattr(launcher_module.Channel, "open", flaky_open)
@@ -371,7 +371,7 @@ def test_detach_reuse_missing_grpcio_fails_without_spawn(launcher_env, monkeypat
     monkeypatch.setattr(launcher_module, "discover_endpoint", lambda *_: endpoint)
 
     def missing_grpc(ep: Endpoint, timeout: float = 0.0):
-        raise CoreGoError(Stage.CHANNEL, ReasonCode.GRPC_LOCAL_ERROR, "grpcio is required")
+        raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, "grpcio is required")
 
     monkeypatch.setattr(launcher_module.Channel, "open", missing_grpc)
 
@@ -379,7 +379,7 @@ def test_detach_reuse_missing_grpcio_fails_without_spawn(launcher_env, monkeypat
     with pytest.raises(CoreGoError) as caught:
         launcher.start()
 
-    assert caught.value.reason is ReasonCode.GRPC_LOCAL_ERROR
+    assert caught.value.reason is ReasonCode.RPC_LOCAL_ERROR
     assert calls["lock"] == 0
     assert calls["spawn"] == 0
     assert lease.port_file.exists()

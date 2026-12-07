@@ -203,8 +203,8 @@ def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
                 Stage.RPC,
                 ReasonCode.UNIMPLEMENTED,
                 "UpsertScalars is not implemented yet",
-                grpc_name="UNIMPLEMENTED",
-                grpc_code=12,
+                status_name="UNIMPLEMENTED",
+                status_code=12,
             )
 
     monkeypatch.setattr(core_pb2_grpc, "CoreServiceStub", lambda raw: fake_rpc_stub)
@@ -214,5 +214,5 @@ def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
         client.upsert_scalars([], "s-1")
 
     assert caught.value.reason is ReasonCode.UNIMPLEMENTED
-    assert caught.value.grpc_name == "UNIMPLEMENTED"
-    assert caught.value.grpc_code == 12
+    assert caught.value.status_name == "UNIMPLEMENTED"
+    assert caught.value.status_code == 12

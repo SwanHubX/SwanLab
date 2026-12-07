@@ -471,7 +471,7 @@ class NullCoreProtocol(CoreProtocol):
         """空操作。"""
 
 
-_TERMINAL_STATS_MARKERS = ("SESSION_NOT_FOUND", "NOT_STARTED", "CLOSED", "grpc=NOT_FOUND")
+_TERMINAL_STATS_MARKERS = ("SESSION_NOT_FOUND", "NOT_STARTED", "CLOSED", "status=NOT_FOUND")
 
 
 def is_terminal_stats_error(response: GetOperationStatsResponse) -> bool:

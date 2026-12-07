@@ -20,6 +20,7 @@ __all__ = [
     "PORT_FILE_NAME",
     "LOCK_FILE_NAME",
     "LOCK_FILE_MODE",
+    "MAX_MESSAGE_BYTES",
     "SOCKET_NAME",
     "STDERR_FILE_NAME",
     "PORT_FILE_MAX_BYTES",
@@ -44,7 +45,6 @@ __all__ = [
     "WAIT_TIMEOUT",
     "TERMINATE_TIMEOUT",
     "KILL_TIMEOUT",
-    "GRPC_MAX_MESSAGE_BYTES",
     "STDERR_TAIL_BYTES",
 ]
 
@@ -110,9 +110,9 @@ WAIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 3.0
 KILL_TIMEOUT = 2.0
 
-# ---------------------------------- gRPC 与诊断 ----------------------------------
+# ---------------------------------- 消息上限与诊断 ----------------------------------
 
-# 单条消息上限，与 Go 侧 maxRecvMsgSize 共用协议层的同一个值。
-GRPC_MAX_MESSAGE_BYTES = MAX_MESSAGE_BYTES
+# 单条消息上限，与 Go 侧 maxMessageBytes 共用协议层的同一个值。
+# MAX_MESSAGE_BYTES 直接复导出自 swanlab.sdk.protocol.core。
 # stderr 尾部最多读取的字节数。
 STDERR_TAIL_BYTES = 4096

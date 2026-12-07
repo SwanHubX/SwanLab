@@ -16,12 +16,12 @@ from typing import Any, Callable, Optional
 
 from swanlab.sdk.internal.core_go.config import (
     CHANNEL_READY_TIMEOUT,
-    GRPC_MAX_MESSAGE_BYTES,
+    MAX_MESSAGE_BYTES,
     RPC_TIMEOUT,
     CoreGoError,
     ReasonCode,
     Stage,
-    reason_for_grpc,
+    reason_for_status,
 )
 from swanlab.sdk.internal.core_go.runtime import Endpoint
 from swanlab.sdk.internal.pkg import safe
@@ -54,15 +54,15 @@ class Channel:
         except ImportError as exc:
             raise CoreGoError(
                 Stage.CHANNEL,
-                ReasonCode.GRPC_LOCAL_ERROR,
+                ReasonCode.RPC_LOCAL_ERROR,
                 "grpcio is required for CoreGo",
                 cause=exc,
             ) from exc
 
         target = endpoint.target
         options = [
-            ("grpc.max_receive_message_length", GRPC_MAX_MESSAGE_BYTES),
-            ("grpc.max_send_message_length", GRPC_MAX_MESSAGE_BYTES),
+            ("grpc.max_receive_message_length", MAX_MESSAGE_BYTES),
+            ("grpc.max_send_message_length", MAX_MESSAGE_BYTES),
             ("grpc.client_idle_timeout_ms", _IDLE_TIMEOUT_DISABLED_MS),
             # 本地 IPC（UDS / 127.0.0.1）严禁走 HTTP_PROXY
             ("grpc.enable_http_proxy", 0),
@@ -73,7 +73,7 @@ class Channel:
             # 建不出 channel 属于本机环境/参数问题，重试与换进程都无意义
             raise CoreGoError(
                 Stage.CHANNEL,
-                ReasonCode.GRPC_LOCAL_ERROR,
+                ReasonCode.RPC_LOCAL_ERROR,
                 f"failed to create grpc channel for {target}: {exc}",
                 cause=exc,
             ) from exc
@@ -92,7 +92,7 @@ class Channel:
             raw.close()
             raise CoreGoError(
                 Stage.CHANNEL,
-                ReasonCode.GRPC_UNAVAILABLE,
+                ReasonCode.RPC_UNAVAILABLE,
                 f"grpc channel failed before ready: {target}: {exc}",
                 cause=exc,
             ) from exc
@@ -128,29 +128,29 @@ class Channel:
         if byte_size is None:
             return
         size = byte_size()
-        if size > GRPC_MAX_MESSAGE_BYTES:
+        if size > MAX_MESSAGE_BYTES:
             raise CoreGoError(
                 stage,
                 ReasonCode.REQUEST_TOO_LARGE,
-                f"request size {size} exceeds gRPC limit {GRPC_MAX_MESSAGE_BYTES}",
+                f"request size {size} exceeds RPC limit {MAX_MESSAGE_BYTES}",
             )
 
     def _map_rpc_error(self, exc: Any, stage: Stage) -> CoreGoError:
         code = exc.code()
         name = getattr(code, "name", None) or "UNKNOWN"
         value = getattr(code, "value", None)
-        grpc_code = value[0] if isinstance(value, tuple) and value else None
+        status_code = value[0] if isinstance(value, tuple) and value else None
         details = exc.details() if hasattr(exc, "details") else None
-        reason = reason_for_grpc(name)
+        reason = reason_for_status(name)
         # 客户端消息超限也报 RESOURCE_EXHAUSTED，单独归为超限：上层可以拆片重发
         if reason is ReasonCode.RESOURCE_EXHAUSTED and "larger than max" in (details or "").lower():
             reason = ReasonCode.REQUEST_TOO_LARGE
         return CoreGoError(
             stage,
             reason,
-            details or f"gRPC call failed with {name}",
-            grpc_name=name,
-            grpc_code=grpc_code,
+            details or f"RPC call failed with {name}",
+            status_name=name,
+            status_code=status_code,
         )
 
     def close(self) -> None:

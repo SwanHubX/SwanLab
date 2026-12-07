@@ -47,8 +47,8 @@ class LauncherState(str, Enum):
 
 
 # 复用已有 Core 时，只有这些原因才可能是旧实例已经退出，需要重起一个新进程。
-# 缺少 grpcio、channel 等本机环境问题必须直接抛出。
-_STALE_ENDPOINT_REASONS = frozenset({ReasonCode.CHANNEL_TIMEOUT, ReasonCode.GRPC_UNAVAILABLE, ReasonCode.GRPC_ERROR})
+# 本机环境问题（如 RPC_LOCAL_ERROR）必须直接抛出。
+_STALE_ENDPOINT_REASONS = frozenset({ReasonCode.CHANNEL_TIMEOUT, ReasonCode.RPC_UNAVAILABLE, ReasonCode.RPC_ERROR})
 
 
 class CoreLauncher:
