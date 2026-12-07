@@ -461,7 +461,7 @@ func (t *Intake) commitLocked(
 		t.recoveryUploadLocked(records, immediate, deferred, tk)
 	default:
 		t.notifyStoredLocked(records, seqOf, wantStore, 0)
-		t.uploadLocked(records, immediate, deferred, tk)
+		t.uploadLocked(records, immediate, deferred, tk, payloads)
 	}
 	// 预留的名额已转为 pending 长度，这里核销票据中的延迟名额。
 	t.releaseDeferredLocked(tk.pending)
@@ -552,10 +552,20 @@ func (t *Intake) notifyStoredLocked(records []*recordv1.Record, seqOf []int64, w
 }
 
 // uploadLocked 修正立即记录的预算并投入上传通道，延迟记录暂存到 Close；需持有 mu。
-// 上传槽位已在 Reserve 预留，发送不会阻塞。
-func (t *Intake) uploadLocked(records []*recordv1.Record, immediate, deferred []int, tk Ticket) {
+// 上传槽位已在 Reserve 预留，发送不会阻塞。payloads 是本批写本地时的序列化结果，
+// 长度就是记录尺寸；不写本地时传 nil，改回 record.Size 计算。
+func (t *Intake) uploadLocked(
+	records []*recordv1.Record,
+	immediate, deferred []int,
+	tk Ticket,
+	payloads [][]byte,
+) {
 	actual := int64(0)
 	for _, i := range immediate {
+		if payloads != nil {
+			actual += int64(len(payloads[i]))
+			continue
+		}
 		actual += record.Size(records[i])
 	}
 	t.budget.Adjust(int64(len(immediate)-tk.upload), actual-tk.bytes)
