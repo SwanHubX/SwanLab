@@ -456,16 +456,18 @@ func TestErrorsPayloadLimitAndUnknownRoutes(t *testing.T) {
 		t.Fatalf("GET status = %d, want 400", respGet.StatusCode)
 	}
 
-	// 5. 非法 X-SwanLab-Timeout-Ms -> 400 INVALID_ARGUMENT
-	badTimeoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+CoreServicePrefix+"SpinupService", nil)
-	badTimeoutReq.Header.Set(HeaderTimeoutMs, "-5")
-	respBadTimeout, err := client.Do(badTimeoutReq)
-	if err != nil {
-		t.Fatalf("bad timeout request: %v", err)
-	}
-	_ = respBadTimeout.Body.Close()
-	if respBadTimeout.StatusCode != http.StatusBadRequest {
-		t.Fatalf("bad timeout status = %d, want 400", respBadTimeout.StatusCode)
+	// 5. 非法 X-SwanLab-Timeout-Ms（负数与溢出值）-> 400 INVALID_ARGUMENT
+	for _, rawTimeout := range []string{"-5", "9223372036854775807"} {
+		badTimeoutReq, _ := http.NewRequest(http.MethodPost, ts.URL+CoreServicePrefix+"SpinupService", nil)
+		badTimeoutReq.Header.Set(HeaderTimeoutMs, rawTimeout)
+		respBadTimeout, reqErr := client.Do(badTimeoutReq)
+		if reqErr != nil {
+			t.Fatalf("bad timeout request (%s): %v", rawTimeout, reqErr)
+		}
+		_ = respBadTimeout.Body.Close()
+		if respBadTimeout.StatusCode != http.StatusBadRequest {
+			t.Fatalf("bad timeout (%s) status = %d, want 400", rawTimeout, respBadTimeout.StatusCode)
+		}
 	}
 
 	// 6. 非法 protobuf -> 400 INVALID_ARGUMENT

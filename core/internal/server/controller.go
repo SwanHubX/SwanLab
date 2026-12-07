@@ -112,16 +112,20 @@ func (c *Controller) Shutdown(cause string) {
 			}
 
 			if c.server != nil {
-				graceful := make(chan struct{})
+				graceful := make(chan error, 1)
 				go func() {
-					_ = c.server.Shutdown(ctx)
-					close(graceful)
+					graceful <- c.server.Shutdown(ctx)
 				}()
 				select {
-				case <-graceful:
+				case err := <-graceful:
+					if err != nil || ctx.Err() != nil {
+						_ = c.server.Close()
+					}
 				case <-ctx.Done():
 					_ = c.server.Close()
-					<-graceful
+					if err := <-graceful; err != nil {
+						console.Debugf("server shutdown interrupted by close: %v", err)
+					}
 				}
 			}
 			c.lc.Close()

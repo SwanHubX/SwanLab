@@ -144,7 +144,8 @@ def test_channel_open_refused_maps_to_rpc_unavailable():
     endpoint = Endpoint(kind="tcp", pid=os.getpid(), tcp_port=_free_port())
 
     with pytest.raises(CoreGoError) as caught:
-        Channel.open(endpoint, timeout=0.5)
+        # Windows 回环未监听端口的 TCP SYN 重试约 1–2s 才返回 WSAECONNREFUSED，超时需大于该窗口
+        Channel.open(endpoint, timeout=5.0)
 
     assert caught.value.stage is Stage.CHANNEL
     assert caught.value.reason is ReasonCode.RPC_UNAVAILABLE
@@ -265,17 +266,20 @@ def test_channel_rejects_oversized_request_before_send():
 
     def responder(path, headers, body):
         called.append(path)
-        return 200, {}, b""
+        return 200, {"Content-Type": "application/proto"}, SpinupServiceResponse().SerializeToString()
 
     with _http_server(responder) as srv:
         channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
         try:
+            # 先完成一次控制调用，确保控制连接已被服务端接入，消除并发调度竞态
+            channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
             with pytest.raises(CoreGoError) as caught:
                 channel.call(_UPSERT_SCALARS_PATH, b"x" * (MAX_MESSAGE_BYTES + 1), Empty, timeout=0.5)
+            assert channel._data_conn is None
         finally:
             channel.close()
 
-    assert called == []
+    assert called == [_SPINUP_PATH]
     assert len(srv.connections) == 1  # 未懒建数据连接
     assert caught.value.reason is ReasonCode.REQUEST_TOO_LARGE
     assert caught.value.retryable is False
@@ -473,3 +477,59 @@ def test_channel_close_is_idempotent_and_rejects_calls():
             channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
 
     assert caught.value.reason is ReasonCode.CLOSED
+
+
+def test_channel_tcp_sets_nodelay_and_disables_auto_open():
+    def responder(path, headers, body):
+        return 200, {"Content-Type": "application/proto"}, b""
+
+    with _http_server(responder) as srv:
+        channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
+        try:
+            ctrl = channel._control_conn
+            assert ctrl is not None
+            assert ctrl.auto_open == 0
+            assert ctrl.sock is not None
+            assert ctrl.sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) != 0
+
+            # 模拟连接内部 sock 已关闭：auto_open=0 与显式保护必须抛出 RPC_UNAVAILABLE 且不能重连
+            ctrl.close()
+            assert ctrl.sock is None
+            with pytest.raises(CoreGoError) as caught:
+                channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
+            assert caught.value.reason is ReasonCode.RPC_UNAVAILABLE
+            assert len(srv.requests) == 0
+        finally:
+            channel.close()
+
+
+def test_channel_close_wakes_inflight_call_without_reconnect():
+    entered = threading.Event()
+    release = threading.Event()
+
+    def responder(path, headers, body):
+        entered.set()
+        release.wait(timeout=2.0)
+        return 200, {"Content-Type": "application/proto"}, SpinupServiceResponse().SerializeToString()
+
+    errors: List[CoreGoError] = []
+
+    with _http_server(responder) as srv:
+        channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
+
+        def worker():
+            try:
+                channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=5.0)
+            except CoreGoError as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        assert entered.wait(timeout=2.0)
+        channel.close()
+        thread.join(timeout=2.0)
+        release.set()
+
+    assert not thread.is_alive()
+    assert len(errors) == 1
+    assert errors[0].reason is ReasonCode.CLOSED

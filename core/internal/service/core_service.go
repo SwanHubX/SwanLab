@@ -31,7 +31,7 @@ import (
 )
 
 // RunManager 是 service 依赖的会话编排接口，由 manager.Manager 实现；
-// gRPC 单测可注入 Fake，避免每个 RPC 用例都依赖真实云端。
+// RPC 单测可注入 Fake，避免每个 RPC 用例都依赖真实云端。
 type RunManager interface {
 	DeliverRunStart(context.Context, config.Settings, *runv1.StartRecord) (*manager.StartResult, error)
 	UpsertColumns(context.Context, string, []*columnv1.ColumnRecord) error
@@ -292,7 +292,7 @@ func (s *CoreService) UpsertSaves(
 
 // DeliverRunFinish 执行指定会话的收尾序列。
 // 收尾失败（Intake.Close 中断）不是 RPC 错误，而是 success=false + message，
-// 会话保留供 Confirm 重试；参数错误与状态错误仍走 gRPC 状态码。
+// 会话保留供 Confirm 重试；参数错误与状态错误仍走 RPC 状态码。
 func (s *CoreService) DeliverRunFinish(
 	ctx context.Context,
 	req *corev1.DeliverRunFinishRequest,

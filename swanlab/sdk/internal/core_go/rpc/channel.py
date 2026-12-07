@@ -67,8 +67,22 @@ _HTTP_STATUS_FALLBACK: Dict[int, Tuple[ReasonCode, str, Optional[int]]] = {
 }
 
 
+class _TCPHTTPConnection(http.client.HTTPConnection):
+    """通过 Loopback TCP 直连本地 HTTP/1.1 服务端的连接实现。"""
+
+    auto_open = 0
+
+    def connect(self) -> None:
+        super().connect()
+        if self.sock is not None:
+            # 本地小包连续写请求头与 Protobuf 请求体，禁用 Nagle 避免 Delayed ACK 停顿
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 class _UnixHTTPConnection(http.client.HTTPConnection):
     """通过 AF_UNIX Domain Socket 直连本地 HTTP/1.1 服务端的连接实现。"""
+
+    auto_open = 0
 
     def __init__(self, unix_path: str, timeout: Optional[float] = None) -> None:
         super().__init__("127.0.0.1", timeout=timeout)
@@ -90,6 +104,7 @@ class _UnixHTTPConnection(http.client.HTTPConnection):
 
 
 def _build_connection(endpoint: Endpoint, timeout: Optional[float]) -> http.client.HTTPConnection:
+    conn: http.client.HTTPConnection
     if endpoint.kind == "unix":
         if not endpoint.unix_path:
             raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, "unix endpoint missing unix_path")
@@ -99,23 +114,30 @@ def _build_connection(endpoint: Endpoint, timeout: Optional[float]) -> http.clie
                 ReasonCode.RPC_LOCAL_ERROR,
                 "AF_UNIX sockets are not supported on this platform",
             )
-        return _UnixHTTPConnection(endpoint.unix_path, timeout=timeout)
-
-    if endpoint.kind == "tcp":
+        conn = _UnixHTTPConnection(endpoint.unix_path, timeout=timeout)
+    elif endpoint.kind == "tcp":
         if endpoint.tcp_port is None or endpoint.tcp_port <= 0:
             raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, "tcp endpoint missing tcp_port")
-        return http.client.HTTPConnection("127.0.0.1", endpoint.tcp_port, timeout=timeout)
+        conn = _TCPHTTPConnection("127.0.0.1", endpoint.tcp_port, timeout=timeout)
+    else:
+        raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, f"unsupported endpoint kind: {endpoint.kind}")
 
-    raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, f"unsupported endpoint kind: {endpoint.kind}")
+    conn.auto_open = 0
+    return conn
 
 
-def _close_connection(conn: Optional[http.client.HTTPConnection], label: str) -> None:
+def _shutdown_connection(conn: Optional[http.client.HTTPConnection], label: str) -> None:
     if conn is None:
         return
     sock = conn.sock
     if sock is not None:
         with safe.block(level="debug", message=f"failed to shutdown {label}"):
             sock.shutdown(socket.SHUT_RDWR)
+
+
+def _close_connection(conn: Optional[http.client.HTTPConnection], label: str) -> None:
+    if conn is None:
+        return
     with safe.block(level="debug", message=f"failed to close {label}"):
         conn.close()
 
@@ -436,10 +458,13 @@ class Channel:
         payload: bytes,
         timeout: Optional[float],
     ) -> Tuple[int, str, bytes, bool]:
+        sock = conn.sock
+        if sock is None:
+            raise http.client.NotConnected(f"HTTP connection is closed before sending {path}")
+
         sock_timeout = _socket_timeout(timeout)
         conn.timeout = sock_timeout
-        if conn.sock is not None:
-            conn.sock.settimeout(sock_timeout)
+        sock.settimeout(sock_timeout)
 
         headers = _build_headers(timeout)
         conn.request("POST", path, body=payload, headers=headers)
@@ -452,12 +477,14 @@ class Channel:
         with self._state_lock:
             if self._control_conn is conn:
                 self._control_conn = None
+        _shutdown_connection(conn, f"control channel {self._target}")
         _close_connection(conn, f"control channel {self._target}")
 
     def _discard_data_conn(self, conn: http.client.HTTPConnection) -> None:
         with self._state_lock:
             if self._data_conn is conn:
                 self._data_conn = None
+        _shutdown_connection(conn, f"data channel {self._target}")
         _close_connection(conn, f"data channel {self._target}")
 
     def close(self) -> None:
@@ -471,5 +498,10 @@ class Channel:
             self._control_conn = None
             self._data_conn = None
 
-        _close_connection(control, f"control channel {self._target}")
-        _close_connection(data, f"data channel {self._target}")
+        _shutdown_connection(control, f"control channel {self._target}")
+        _shutdown_connection(data, f"data channel {self._target}")
+
+        with self._control_lock:
+            _close_connection(control, f"control channel {self._target}")
+        with self._data_lock:
+            _close_connection(data, f"data channel {self._target}")

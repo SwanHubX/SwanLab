@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -284,6 +285,8 @@ func callWithRecover[Resp any, PResp protoPtr[Resp]](
 	return fn()
 }
 
+const maxTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
+
 func parseTimeoutHeader(h http.Header) (time.Duration, bool, error) {
 	values, exists := h[http.CanonicalHeaderKey(HeaderTimeoutMs)]
 	if !exists {
@@ -294,7 +297,7 @@ func parseTimeoutHeader(h http.Header) (time.Duration, bool, error) {
 		raw = strings.TrimSpace(values[0])
 	}
 	ms, parseErr := strconv.ParseInt(raw, 10, 64)
-	if parseErr != nil || ms <= 0 {
+	if parseErr != nil || ms <= 0 || ms > maxTimeoutMs {
 		return 0, false, rpcstatus.Errorf(rpcstatus.InvalidArgument, "invalid %s header: %q", HeaderTimeoutMs, raw)
 	}
 	return time.Duration(ms) * time.Millisecond, true, nil
