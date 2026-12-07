@@ -17,8 +17,8 @@ import (
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/portinfo"
 	"github.com/swanhubx/swanlab/core/internal/pkg/record"
+	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/store"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	columnv1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/column/v1"
 	datav1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/data/v1"
@@ -108,7 +108,7 @@ func TestRunDetachedExitsBusyWhenPortFileServed(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, spinErr := callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
-		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+		ctx, cli, server.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
 	); spinErr != nil {
 		t.Fatalf("SpinupService: %v", spinErr)
 	}
@@ -119,7 +119,7 @@ func TestRunDetachedExitsBusyWhenPortFileServed(t *testing.T) {
 	}
 
 	if _, tdErr := callMainHTTP[corev1.TeardownServiceRequest, corev1.TeardownServiceResponse](
-		ctx, cli, http1.CoreServicePrefix+"TeardownService", &corev1.TeardownServiceRequest{},
+		ctx, cli, server.CoreServicePrefix+"TeardownService", &corev1.TeardownServiceRequest{},
 	); tdErr != nil {
 		t.Fatalf("TeardownService: %v", tdErr)
 	}
@@ -271,13 +271,13 @@ func TestRunDetachedDisconnectCleansSessionAndExitsIdle(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, spinErr := callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
-		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+		ctx, cli, server.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
 	); spinErr != nil {
 		t.Fatalf("SpinupService: %v", spinErr)
 	}
 
 	startResp, startErr := callMainHTTP[corev1.DeliverRunStartRequest, corev1.DeliverRunStartResponse](
-		ctx, cli, http1.CoreServicePrefix+"DeliverRunStart", &corev1.DeliverRunStartRequest{
+		ctx, cli, server.CoreServicePrefix+"DeliverRunStart", &corev1.DeliverRunStartRequest{
 			CoreSettings: &settingsv1.CoreSettings{
 				RunId:          runID,
 				RunDir:         runDir,
@@ -297,7 +297,7 @@ func TestRunDetachedDisconnectCleansSessionAndExitsIdle(t *testing.T) {
 	}
 
 	if _, upErr := callMainHTTP[corev1.UpsertScalarsRequest, emptypb.Empty](
-		ctx, cli, http1.CoreServicePrefix+"UpsertScalars", &corev1.UpsertScalarsRequest{
+		ctx, cli, server.CoreServicePrefix+"UpsertScalars", &corev1.UpsertScalarsRequest{
 			SessionId: startResp.GetSessionId(),
 			Data: []*datav1.ScalarRecord{{
 				Key:   "loss",
@@ -419,12 +419,12 @@ func TestRunDegradesWhenDiagnosticLogOpenFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if _, spinErr := callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
-		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+		ctx, cli, server.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
 	); spinErr != nil {
 		t.Fatalf("SpinupService: %v", spinErr)
 	}
 	if _, tdErr := callMainHTTP[corev1.TeardownServiceRequest, corev1.TeardownServiceResponse](
-		ctx, cli, http1.CoreServicePrefix+"TeardownService", &corev1.TeardownServiceRequest{},
+		ctx, cli, server.CoreServicePrefix+"TeardownService", &corev1.TeardownServiceRequest{},
 	); tdErr != nil {
 		t.Fatalf("TeardownService: %v", tdErr)
 	}

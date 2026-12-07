@@ -176,7 +176,9 @@ def _map_http_error(
 
     if isinstance(raw_code, str) and raw_code.strip():
         status_name = raw_code.strip()
-        status_code = raw_numeric if isinstance(raw_numeric, int) and not isinstance(raw_numeric, bool) else fallback_code
+        status_code = (
+            raw_numeric if isinstance(raw_numeric, int) and not isinstance(raw_numeric, bool) else fallback_code
+        )
         reason = (
             ReasonCode.REQUEST_TOO_LARGE
             if status == http.HTTPStatus.REQUEST_ENTITY_TOO_LARGE
@@ -342,7 +344,9 @@ class Channel:
         except (socket.timeout, TimeoutError) as exc:
             discard(conn)
             if self._is_closed():
-                raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc) from exc
+                raise CoreGoError(
+                    stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc
+                ) from exc
             raise CoreGoError(
                 stage,
                 ReasonCode.DEADLINE_EXCEEDED,
@@ -354,7 +358,9 @@ class Channel:
         except (OSError, http.client.HTTPException) as exc:
             discard(conn)
             if self._is_closed():
-                raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc) from exc
+                raise CoreGoError(
+                    stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc
+                ) from exc
             raise CoreGoError(
                 stage,
                 ReasonCode.RPC_UNAVAILABLE,
@@ -386,7 +392,9 @@ class Channel:
         except (socket.timeout, TimeoutError) as exc:
             _close_connection(new_conn, f"data channel {self._target}")
             if self._is_closed():
-                raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc) from exc
+                raise CoreGoError(
+                    stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc
+                ) from exc
             raise CoreGoError(
                 stage,
                 ReasonCode.DEADLINE_EXCEEDED,
@@ -398,7 +406,9 @@ class Channel:
         except OSError as exc:
             _close_connection(new_conn, f"data channel {self._target}")
             if self._is_closed():
-                raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc) from exc
+                raise CoreGoError(
+                    stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc
+                ) from exc
             raise CoreGoError(
                 stage,
                 ReasonCode.RPC_UNAVAILABLE,

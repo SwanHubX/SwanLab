@@ -14,8 +14,8 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/portinfo"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/server"
 )
 
 type mainHTTPClient struct {
@@ -104,7 +104,7 @@ func callMainHTTP[Req any, Resp any, PReq interface {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", http1.ContentTypeProto)
+	req.Header.Set("Content-Type", server.ContentTypeProto)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

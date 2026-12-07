@@ -19,11 +19,10 @@ import (
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/clienttest"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/store"
 	"github.com/swanhubx/swanlab/core/internal/syncer"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	columnv1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/column/v1"
 	datav1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/data/v1"
@@ -160,18 +159,18 @@ type syncTestEnv struct {
 
 func newSyncTestEnv(t *testing.T, tracked bool) *syncTestEnv {
 	t.Helper()
-	var cfg http1.Config
+	var cfg server.Config
 	var tracker *server.ConnTracker
 	if tracked {
 		tracker = server.NewConnTracker()
 		cfg.ConnContext = tracker.ConnContext
 		cfg.ConnState = tracker.ConnState
 	}
-	srv := http1.NewServer(cfg)
+	srv := server.NewServer(cfg)
 	ctrl := server.NewController(srv, 2*time.Second)
 	mgr := newFakeSyncManager()
 	svc := NewSyncService(ctrl, mgr)
-	http1.RegisterSyncService(srv, svc)
+	server.RegisterSyncService(srv, svc)
 	if tracker != nil {
 		tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	}
@@ -546,7 +545,7 @@ func TestSyncServiceEndToEndWithRealSyncer(t *testing.T) {
 	}
 
 	tracker := server.NewConnTracker()
-	srv := http1.NewServer(http1.Config{
+	srv := server.NewServer(server.Config{
 		ConnContext: tracker.ConnContext,
 		ConnState:   tracker.ConnState,
 	})
@@ -559,8 +558,8 @@ func TestSyncServiceEndToEndWithRealSyncer(t *testing.T) {
 		coreSvc.HandleConnDisconnect(connID)
 		syncSvc.HandleConnDisconnect(connID)
 	})
-	http1.RegisterCoreService(srv, coreSvc)
-	http1.RegisterSyncService(srv, syncSvc)
+	server.RegisterCoreService(srv, coreSvc)
+	server.RegisterSyncService(srv, syncSvc)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

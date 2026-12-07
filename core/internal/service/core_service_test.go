@@ -16,9 +16,8 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/config"
 	"github.com/swanhubx/swanlab/core/internal/manager"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	columnv1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/column/v1"
 	datav1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/data/v1"
@@ -282,10 +281,10 @@ type testEnv struct {
 
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	srv := http1.NewServer(http1.Config{})
+	srv := server.NewServer(server.Config{})
 	ctrl := server.NewController(srv, 2*time.Second)
 	runs := newFakeManager()
-	http1.RegisterCoreService(srv, NewCoreService(ctrl, runs))
+	server.RegisterCoreService(srv, NewCoreService(ctrl, runs))
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1145,7 +1144,7 @@ type trackedTestEnv struct {
 func newTrackedTestEnv(t *testing.T, grace time.Duration) *trackedTestEnv {
 	t.Helper()
 	tracker := server.NewConnTracker()
-	srv := http1.NewServer(http1.Config{
+	srv := server.NewServer(server.Config{
 		ConnContext: tracker.ConnContext,
 		ConnState:   tracker.ConnState,
 	})
@@ -1155,7 +1154,7 @@ func newTrackedTestEnv(t *testing.T, grace time.Duration) *trackedTestEnv {
 	svc := NewCoreService(ctrl, runs)
 	tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	ctrl.SetOnShutdown(svc.WaitDisconnectCleanups)
-	http1.RegisterCoreService(srv, svc)
+	server.RegisterCoreService(srv, svc)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -1429,7 +1428,7 @@ func TestHTTPConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 	}
 
 	tracker := server.NewConnTracker()
-	srv := http1.NewServer(http1.Config{
+	srv := server.NewServer(server.Config{
 		ConnContext: tracker.ConnContext,
 		ConnState:   tracker.ConnState,
 	})
@@ -1440,7 +1439,7 @@ func TestHTTPConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 		_ = svc.WaitDisconnectCleanups(ctx)
 		return mgr.Shutdown(ctx)
 	})
-	http1.RegisterCoreService(srv, svc)
+	server.RegisterCoreService(srv, svc)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

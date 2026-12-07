@@ -8,7 +8,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/syncer"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"

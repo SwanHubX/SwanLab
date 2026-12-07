@@ -48,7 +48,6 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/service"
 	"github.com/swanhubx/swanlab/core/internal/syncer"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
 )
 
 // version 与 commit 由构建管线通过 -ldflags -X 注入（见 core/hatch.py），
@@ -84,7 +83,7 @@ const (
 const endpointProbeTimeout = 200 * time.Millisecond
 
 // maxMessageBytes 是单条 RPC 请求消息的上限。
-const maxMessageBytes = http1.DefaultMaxMessageBytes
+const maxMessageBytes = server.DefaultMaxMessageBytes
 
 // errEndpointBusy 表示端点已被其它 core 占用。
 var errEndpointBusy = errors.New("endpoint is already served by a running swanlab-core")
@@ -474,13 +473,13 @@ func preparePortFileInDir(ctx context.Context, runtimeDir string) (string, *port
 
 func assembleServer(
 	idleTimeout time.Duration,
-) (*http1.Server, *server.Controller, *manager.Manager, *syncer.Manager, *server.IdleMonitor) {
+) (*server.Server, *server.Controller, *manager.Manager, *syncer.Manager, *server.IdleMonitor) {
 	httpOpts := client.Options{Version: version}
 	mgr := manager.New(manager.Options{HTTP: httpOpts})
 	syncMgr := syncer.NewManager(syncer.Options{HTTP: httpOpts})
 
 	tracker := server.NewConnTracker()
-	httpServer := http1.NewServer(http1.Config{
+	httpServer := server.NewServer(server.Config{
 		MaxMessageBytes:   maxMessageBytes,
 		ConnContext:       tracker.ConnContext,
 		ConnState:         tracker.ConnState,
@@ -527,8 +526,8 @@ func assembleServer(
 		wg.Wait()
 		return errors.Join(waitRunErr, waitSyncErr, shutdownRunErr, shutdownSyncErr)
 	})
-	http1.RegisterCoreService(httpServer, svc)
-	http1.RegisterSyncService(httpServer, syncSvc)
+	server.RegisterCoreService(httpServer, svc)
+	server.RegisterSyncService(httpServer, syncSvc)
 	return httpServer, ctrl, mgr, syncMgr, idleMonitor
 }
 

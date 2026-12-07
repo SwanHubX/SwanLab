@@ -1,4 +1,4 @@
-package http1
+package server
 
 import (
 	"bytes"
@@ -19,18 +19,13 @@ import (
 	"testing"
 	"time"
 
-	"go.uber.org/goleak"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 )
-
-func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
-}
 
 type fakeCoreHandler struct {
 	mu      sync.Mutex

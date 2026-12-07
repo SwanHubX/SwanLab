@@ -21,8 +21,8 @@ import (
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 	"github.com/swanhubx/swanlab/core/internal/pkg/portinfo"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/server"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	runv1 "github.com/swanhubx/swanlab/core/proto/swanlab/run/v1"
 	settingsv1 "github.com/swanhubx/swanlab/core/proto/swanlab/settings/core/v1"
@@ -183,22 +183,22 @@ func TestAssembleServerRegistersRunAndSyncServices(t *testing.T) {
 		registered[p] = struct{}{}
 	}
 	for _, path := range []string{
-		http1.CoreServicePrefix + "SpinupService",
-		http1.CoreServicePrefix + "TeardownService",
-		http1.CoreServicePrefix + "DeliverRunStart",
-		http1.CoreServicePrefix + "UpsertColumns",
-		http1.CoreServicePrefix + "UpsertScalars",
-		http1.CoreServicePrefix + "UpsertMedia",
-		http1.CoreServicePrefix + "UpsertHistograms",
-		http1.CoreServicePrefix + "UpsertLogs",
-		http1.CoreServicePrefix + "UpsertSaves",
-		http1.CoreServicePrefix + "DeliverRunFinish",
-		http1.CoreServicePrefix + "GetOperationStats",
-		http1.CoreServicePrefix + "ConfirmRunFinish",
-		http1.SyncServicePrefix + "DeliverSyncStart",
-		http1.SyncServicePrefix + "DeliverSyncFlush",
-		http1.SyncServicePrefix + "GetOperationStats",
-		http1.SyncServicePrefix + "ConfirmSyncFinish",
+		server.CoreServicePrefix + "SpinupService",
+		server.CoreServicePrefix + "TeardownService",
+		server.CoreServicePrefix + "DeliverRunStart",
+		server.CoreServicePrefix + "UpsertColumns",
+		server.CoreServicePrefix + "UpsertScalars",
+		server.CoreServicePrefix + "UpsertMedia",
+		server.CoreServicePrefix + "UpsertHistograms",
+		server.CoreServicePrefix + "UpsertLogs",
+		server.CoreServicePrefix + "UpsertSaves",
+		server.CoreServicePrefix + "DeliverRunFinish",
+		server.CoreServicePrefix + "GetOperationStats",
+		server.CoreServicePrefix + "ConfirmRunFinish",
+		server.SyncServicePrefix + "DeliverSyncStart",
+		server.SyncServicePrefix + "DeliverSyncFlush",
+		server.SyncServicePrefix + "GetOperationStats",
+		server.SyncServicePrefix + "ConfirmSyncFinish",
 	} {
 		if _, ok := registered[path]; !ok {
 			t.Fatalf("HTTP route %q is not registered; got %v", path, httpServer.RegisteredPaths())
@@ -208,7 +208,7 @@ func TestAssembleServerRegistersRunAndSyncServices(t *testing.T) {
 
 func TestAssembleServerRecoversHandlerPanic(t *testing.T) {
 	httpServer, _, mgr, syncMgr, _ := assembleServer(0)
-	http1.RegisterUnary(httpServer, "/test.PanicService/Call", func(_ context.Context, req *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	server.RegisterUnary(httpServer, "/test.PanicService/Call", func(_ context.Context, req *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
 		if req.GetValue() == "panic" {
 			panic("boom")
 		}
@@ -252,7 +252,7 @@ func TestAssembleServerRecoversHandlerPanic(t *testing.T) {
 func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	baseline := goleak.IgnoreCurrent()
 	httpServer, ctrl, mgr, syncMgr, _ := assembleServer(0)
-	http1.RegisterUnary(httpServer, "/test.SessionPanicService/Call", func(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
+	server.RegisterUnary(httpServer, "/test.SessionPanicService/Call", func(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
 		panic("session boom")
 	})
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -270,12 +270,12 @@ func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err = callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
-		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+		ctx, cli, server.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
 	); err != nil {
 		t.Fatalf("SpinupService: %v", err)
 	}
 	startResp, err := callMainHTTP[corev1.DeliverRunStartRequest, corev1.DeliverRunStartResponse](
-		ctx, cli, http1.CoreServicePrefix+"DeliverRunStart", &corev1.DeliverRunStartRequest{
+		ctx, cli, server.CoreServicePrefix+"DeliverRunStart", &corev1.DeliverRunStartRequest{
 			CoreSettings: &settingsv1.CoreSettings{
 				RunId:          "panic-run",
 				RunDir:         t.TempDir(),
@@ -303,7 +303,7 @@ func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	}
 
 	if _, err = callMainHTTP[corev1.GetOperationStatsRequest, corev1.GetOperationStatsResponse](
-		ctx, cli, http1.CoreServicePrefix+"GetOperationStats", &corev1.GetOperationStatsRequest{SessionId: sessionID},
+		ctx, cli, server.CoreServicePrefix+"GetOperationStats", &corev1.GetOperationStatsRequest{SessionId: sessionID},
 	); rpcstatus.CodeOf(err) != rpcstatus.NotFound {
 		t.Fatalf("GetOperationStats after panic err=%v, want rpcstatus.NotFound", err)
 	}
@@ -327,15 +327,15 @@ func TestPanicRecoveryDeduplicatesStackByMethod(t *testing.T) {
 	t.Cleanup(console.Reset)
 
 	var invalidated []string
-	srv := http1.NewServer(http1.Config{
+	srv := server.NewServer(server.Config{
 		InvalidateSession: func(id string) {
 			invalidated = append(invalidated, id)
 		},
 	})
-	http1.RegisterUnary(srv, "/svc/MethodA", func(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
+	server.RegisterUnary(srv, "/svc/MethodA", func(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
 		panic("boom")
 	})
-	http1.RegisterUnary(srv, "/svc/MethodB", func(context.Context, *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
+	server.RegisterUnary(srv, "/svc/MethodB", func(context.Context, *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
 		panic("boom")
 	})
 

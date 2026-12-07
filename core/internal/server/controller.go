@@ -13,7 +13,7 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 )
 
-// StoppableServer 抽象可被 Controller 优雅关闭的底层传输服务（如 http1.Server）。
+// StoppableServer 抽象可被 Controller 优雅关闭的底层传输服务（如 server.Server）。
 type StoppableServer interface {
 	Shutdown(context.Context) error
 	Close() error

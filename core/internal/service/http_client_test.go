@@ -17,8 +17,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
-	"github.com/swanhubx/swanlab/core/internal/transport/http1"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/server"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 )
 
@@ -105,10 +105,10 @@ func callHTTPProto[Req any, Resp any, PReq interface {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", http1.ContentTypeProto)
+	req.Header.Set("Content-Type", server.ContentTypeProto)
 	if deadline, ok := ctx.Deadline(); ok {
 		ms := max(time.Until(deadline).Milliseconds(), 1)
-		req.Header.Set(http1.HeaderTimeoutMs, strconv.FormatInt(ms, 10))
+		req.Header.Set(server.HeaderTimeoutMs, strconv.FormatInt(ms, 10))
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -148,65 +148,65 @@ func callHTTPProto[Req any, Resp any, PReq interface {
 }
 
 func (c *httpTestClient) SpinupService(ctx context.Context, req *corev1.SpinupServiceRequest) (*corev1.SpinupServiceResponse, error) {
-	return callHTTPProto[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](ctx, c, http1.CoreServicePrefix+"SpinupService", req)
+	return callHTTPProto[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](ctx, c, server.CoreServicePrefix+"SpinupService", req)
 }
 
 func (c *httpTestClient) TeardownService(ctx context.Context, req *corev1.TeardownServiceRequest) (*corev1.TeardownServiceResponse, error) {
-	return callHTTPProto[corev1.TeardownServiceRequest, corev1.TeardownServiceResponse](ctx, c, http1.CoreServicePrefix+"TeardownService", req)
+	return callHTTPProto[corev1.TeardownServiceRequest, corev1.TeardownServiceResponse](ctx, c, server.CoreServicePrefix+"TeardownService", req)
 }
 
 func (c *httpTestClient) DeliverRunStart(ctx context.Context, req *corev1.DeliverRunStartRequest) (*corev1.DeliverRunStartResponse, error) {
-	return callHTTPProto[corev1.DeliverRunStartRequest, corev1.DeliverRunStartResponse](ctx, c, http1.CoreServicePrefix+"DeliverRunStart", req)
+	return callHTTPProto[corev1.DeliverRunStartRequest, corev1.DeliverRunStartResponse](ctx, c, server.CoreServicePrefix+"DeliverRunStart", req)
 }
 
 func (c *httpTestClient) UpsertColumns(ctx context.Context, req *corev1.UpsertColumnsRequest) (*emptypb.Empty, error) {
-	return callHTTPProto[corev1.UpsertColumnsRequest, emptypb.Empty](ctx, c, http1.CoreServicePrefix+"UpsertColumns", req)
+	return callHTTPProto[corev1.UpsertColumnsRequest, emptypb.Empty](ctx, c, server.CoreServicePrefix+"UpsertColumns", req)
 }
 
 func (c *httpTestClient) UpsertScalars(ctx context.Context, req *corev1.UpsertScalarsRequest) (*emptypb.Empty, error) {
-	return callHTTPProto[corev1.UpsertScalarsRequest, emptypb.Empty](ctx, c, http1.CoreServicePrefix+"UpsertScalars", req)
+	return callHTTPProto[corev1.UpsertScalarsRequest, emptypb.Empty](ctx, c, server.CoreServicePrefix+"UpsertScalars", req)
 }
 
 func (c *httpTestClient) UpsertMedia(ctx context.Context, req *corev1.UpsertMediaRequest) (*emptypb.Empty, error) {
-	return callHTTPProto[corev1.UpsertMediaRequest, emptypb.Empty](ctx, c, http1.CoreServicePrefix+"UpsertMedia", req)
+	return callHTTPProto[corev1.UpsertMediaRequest, emptypb.Empty](ctx, c, server.CoreServicePrefix+"UpsertMedia", req)
 }
 
 func (c *httpTestClient) UpsertHistograms(ctx context.Context, req *corev1.UpsertHistogramsRequest) (*emptypb.Empty, error) {
-	return callHTTPProto[corev1.UpsertHistogramsRequest, emptypb.Empty](ctx, c, http1.CoreServicePrefix+"UpsertHistograms", req)
+	return callHTTPProto[corev1.UpsertHistogramsRequest, emptypb.Empty](ctx, c, server.CoreServicePrefix+"UpsertHistograms", req)
 }
 
 func (c *httpTestClient) UpsertLogs(ctx context.Context, req *corev1.UpsertLogsRequest) (*emptypb.Empty, error) {
-	return callHTTPProto[corev1.UpsertLogsRequest, emptypb.Empty](ctx, c, http1.CoreServicePrefix+"UpsertLogs", req)
+	return callHTTPProto[corev1.UpsertLogsRequest, emptypb.Empty](ctx, c, server.CoreServicePrefix+"UpsertLogs", req)
 }
 
 func (c *httpTestClient) UpsertSaves(ctx context.Context, req *corev1.UpsertSavesRequest) (*emptypb.Empty, error) {
-	return callHTTPProto[corev1.UpsertSavesRequest, emptypb.Empty](ctx, c, http1.CoreServicePrefix+"UpsertSaves", req)
+	return callHTTPProto[corev1.UpsertSavesRequest, emptypb.Empty](ctx, c, server.CoreServicePrefix+"UpsertSaves", req)
 }
 
 func (c *httpTestClient) DeliverRunFinish(ctx context.Context, req *corev1.DeliverRunFinishRequest) (*corev1.DeliverRunFinishResponse, error) {
-	return callHTTPProto[corev1.DeliverRunFinishRequest, corev1.DeliverRunFinishResponse](ctx, c, http1.CoreServicePrefix+"DeliverRunFinish", req)
+	return callHTTPProto[corev1.DeliverRunFinishRequest, corev1.DeliverRunFinishResponse](ctx, c, server.CoreServicePrefix+"DeliverRunFinish", req)
 }
 
 func (c *httpTestClient) GetOperationStats(ctx context.Context, req *corev1.GetOperationStatsRequest) (*corev1.GetOperationStatsResponse, error) {
-	return callHTTPProto[corev1.GetOperationStatsRequest, corev1.GetOperationStatsResponse](ctx, c, http1.CoreServicePrefix+"GetOperationStats", req)
+	return callHTTPProto[corev1.GetOperationStatsRequest, corev1.GetOperationStatsResponse](ctx, c, server.CoreServicePrefix+"GetOperationStats", req)
 }
 
 func (c *httpTestClient) ConfirmRunFinish(ctx context.Context, req *corev1.ConfirmRunFinishRequest) (*corev1.ConfirmRunFinishResponse, error) {
-	return callHTTPProto[corev1.ConfirmRunFinishRequest, corev1.ConfirmRunFinishResponse](ctx, c, http1.CoreServicePrefix+"ConfirmRunFinish", req)
+	return callHTTPProto[corev1.ConfirmRunFinishRequest, corev1.ConfirmRunFinishResponse](ctx, c, server.CoreServicePrefix+"ConfirmRunFinish", req)
 }
 
 func (c *httpTestClient) DeliverSyncStart(ctx context.Context, req *corev1.DeliverSyncStartRequest) (*corev1.DeliverSyncStartResponse, error) {
-	return callHTTPProto[corev1.DeliverSyncStartRequest, corev1.DeliverSyncStartResponse](ctx, c, http1.SyncServicePrefix+"DeliverSyncStart", req)
+	return callHTTPProto[corev1.DeliverSyncStartRequest, corev1.DeliverSyncStartResponse](ctx, c, server.SyncServicePrefix+"DeliverSyncStart", req)
 }
 
 func (c *httpTestClient) DeliverSyncFlush(ctx context.Context, req *emptypb.Empty) (*corev1.DeliverSyncFlushResponse, error) {
-	return callHTTPProto[emptypb.Empty, corev1.DeliverSyncFlushResponse](ctx, c, http1.SyncServicePrefix+"DeliverSyncFlush", req)
+	return callHTTPProto[emptypb.Empty, corev1.DeliverSyncFlushResponse](ctx, c, server.SyncServicePrefix+"DeliverSyncFlush", req)
 }
 
 func (c *httpTestClient) SyncGetOperationStats(ctx context.Context, req *emptypb.Empty) (*corev1.GetOperationStatsResponse, error) {
-	return callHTTPProto[emptypb.Empty, corev1.GetOperationStatsResponse](ctx, c, http1.SyncServicePrefix+"GetOperationStats", req)
+	return callHTTPProto[emptypb.Empty, corev1.GetOperationStatsResponse](ctx, c, server.SyncServicePrefix+"GetOperationStats", req)
 }
 
 func (c *httpTestClient) ConfirmSyncFinish(ctx context.Context, req *emptypb.Empty) (*corev1.ConfirmSyncFinishResponse, error) {
-	return callHTTPProto[emptypb.Empty, corev1.ConfirmSyncFinishResponse](ctx, c, http1.SyncServicePrefix+"ConfirmSyncFinish", req)
+	return callHTTPProto[emptypb.Empty, corev1.ConfirmSyncFinishResponse](ctx, c, server.SyncServicePrefix+"ConfirmSyncFinish", req)
 }

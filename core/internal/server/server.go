@@ -1,5 +1,5 @@
-// Package http1 实现基于标准库 net/http 的本地 HTTP/1.1 + Protobuf Unary 服务端传输层。
-package http1
+// Package server 同时承载本地 HTTP/1.1 + Protobuf Unary 服务端传输层与生命周期控制。
+package server
 
 import (
 	"context"
@@ -21,7 +21,7 @@ import (
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
-	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 )
 

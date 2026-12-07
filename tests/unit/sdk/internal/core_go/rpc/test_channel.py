@@ -246,7 +246,9 @@ def test_channel_dual_connections_lazy_data_and_reuse():
         try:
             # 多次控制请求共用第 1 条连接
             channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
-            channel.call(_CONFIRM_PATH, ConfirmRunFinishRequest(session_id="s-1"), ConfirmRunFinishResponse, timeout=None)
+            channel.call(
+                _CONFIRM_PATH, ConfirmRunFinishRequest(session_id="s-1"), ConfirmRunFinishResponse, timeout=None
+            )
             assert len(srv.connections) == 1
 
             # 首次数据请求才建第 2 条连接，后续数据请求复用它
@@ -392,7 +394,9 @@ def test_channel_timeout_none_omits_header_and_clears_socket_timeout(monkeypatch
             # 先把控制连接 socket timeout 设成很短的 0.06s
             channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=0.01)
             # 再发 Confirm (timeout=None)，必须清除已有 socket 上的短超时，等待 0.15s 不超时
-            channel.call(_CONFIRM_PATH, ConfirmRunFinishRequest(session_id="s-1"), ConfirmRunFinishResponse, timeout=None)
+            channel.call(
+                _CONFIRM_PATH, ConfirmRunFinishRequest(session_id="s-1"), ConfirmRunFinishResponse, timeout=None
+            )
         finally:
             channel.close()
 
