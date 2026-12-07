@@ -1,4 +1,4 @@
-// Package client 是 SwanLab 云端的 HTTP 传输层：连接池复用、API Key 注入与底层重试。
+// Package client 是 SwanLab 云端的 HTTP 传输层：连接池复用、身份注入与底层重试。
 //
 // 本包只提供「一次 HTTP 往返」（Do），不含业务端点；REST 协议封装与请求/响应体
 // 模型在 internal/api。
@@ -98,39 +98,33 @@ func (o Options) retryPolicy() RetryPolicy {
 	}
 }
 
-// AuthMode 是客户端实际使用的鉴权方式。
+// AuthMode 是客户端实际使用的鉴权形态。
 type AuthMode string
 
 const (
-	// AuthModeAPIKey 表示使用 Authorization: ApiKey 请求头。
+	// AuthModeAPIKey 表示目标形态：常驻 Authorization: ApiKey 请求头。
 	AuthModeAPIKey AuthMode = "apikey"
-	// AuthModeSessionCookie 表示旧版 sid Cookie 登录。
-	//
-	// Deprecated: 仅用于 identify < v2.1 网关的旧版 sid Cookie 登录。
-	// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后删除。
+	// AuthModeSessionCookie 表示过渡期兜底：sid Cookie。
 	AuthModeSessionCookie AuthMode = "session-cookie"
 )
 
-// Client 是一个已认证的云端客户端，绑定一组 (api_host, api_key)。
+// Client 是一个已认证的云端客户端，绑定单一 (api_host, api_key) 身份。
 //
-// 并发安全：Client 自身没有可变状态，可被同账号的多个会话共享；
-// 鉴权方式切换和 sid 刷新由 authenticator 内部处理。
+// 并发安全：Client 自身无可变状态（身份在构造时确定），可被同账号的多个会话共享；
+// 过渡期 Cookie 模式下的 sid 由其 authenticator 内部加锁维护。
 type Client struct {
 	apiHost string
 	apiBase string
 	version string
-	apiHTTP *http.Client
-	// objectHTTP 不挂载 CookieJar，避免预签名对象上传时自动附带会话 Cookie。
-	// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后，把 apiHTTP 和 objectHTTP 合并回一个不带 CookieJar 的 client。
-	objectHTTP *http.Client
-	auth       authenticator
-	now        func() time.Time
+	http    *http.Client
+	auth    authenticator
+	now     func() time.Time
 }
 
-// New 构造 Client，并完成一次鉴权检查。
+// New 构造并完成一次鉴权探活，返回可直接使用的 Client。
 //
-// 检查失败（API Key 无效、后端不可达）时返回错误，不返回半初始化的客户端，
-// 避免把不可用的实例交给调用方。
+// 探活失败（凭证无效、后端不可达）时返回错误，不返回半初始化的客户端，
+// 避免把「看起来能用」的实例交给会话层。
 func New(ctx context.Context, apiHost, apiKey string, opts Options) (*Client, error) {
 	opts = opts.withDefaults()
 	normalized, err := NormalizeHost(apiHost)
@@ -141,35 +135,18 @@ func New(ctx context.Context, apiHost, apiKey string, opts Options) (*Client, er
 		return nil, ErrMissingAPIKey
 	}
 	transport := newRetryTransport(opts.BaseTransport, opts.retryPolicy())
-	return newAuthenticatedClient(ctx, transport, normalized, apiKey, opts)
-}
-
-func newAuthenticatedClient(
-	ctx context.Context,
-	transport http.RoundTripper,
-	apiHost, apiKey string,
-	opts Options,
-) (*Client, error) {
-	// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后，删除 gatedCookieJar 和独立的 objectHTTP。
-	jar, err := newGatedCookieJar()
-	if err != nil {
-		return nil, err
-	}
-	apiHTTP := &http.Client{Transport: transport, Timeout: opts.Timeout, Jar: jar}
-	objectHTTP := &http.Client{Transport: transport, Timeout: opts.Timeout}
-	apiBase := apiHost + apiPrefix
-	auth, err := authenticate(ctx, apiHTTP, apiBase, apiKey, opts.Version, opts.Now)
+	httpClient := &http.Client{Transport: transport, Timeout: opts.Timeout}
+	auth, err := authenticate(ctx, httpClient, normalized+apiPrefix, apiKey, opts.Version, opts.Now)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
-		apiHost:    apiHost,
-		apiBase:    apiBase,
-		version:    opts.Version,
-		apiHTTP:    apiHTTP,
-		objectHTTP: objectHTTP,
-		auth:       auth,
-		now:        opts.Now,
+		apiHost: normalized,
+		apiBase: normalized + apiPrefix,
+		version: opts.Version,
+		http:    httpClient,
+		auth:    auth,
+		now:     opts.Now,
 	}, nil
 }
 
@@ -184,8 +161,13 @@ func (c *Client) Username() string {
 	return ""
 }
 
-// AuthMode 返回当前实际使用的鉴权方式，供会话记录。
-func (c *Client) AuthMode() AuthMode { return c.auth.mode() }
+// AuthMode 返回实际协商到的鉴权形态，供会话层记录（旧部署需提示升级）。
+func (c *Client) AuthMode() AuthMode {
+	if _, ok := c.auth.(*apiKeyAuth); ok {
+		return AuthModeAPIKey
+	}
+	return AuthModeSessionCookie
+}
 
 // Now 返回客户端的时钟。
 //
@@ -232,7 +214,7 @@ func (r *Response) Decode(target any) error {
 	return nil
 }
 
-// Do 执行一次云端调用：写入 API Key 和版本头，非 2xx 转成 APIError。
+// Do 执行一次云端调用：注入身份与版本头，非 2xx 转成 APIError。
 // 这是传输层唯一的请求原语，业务端点与响应语义由 internal/api 封装。
 func (c *Client) Do(ctx context.Context, spec Request) (*Response, error) {
 	if err := ctx.Err(); err != nil {
@@ -251,82 +233,45 @@ func (c *Client) Do(ctx context.Context, spec Request) (*Response, error) {
 		goCtx = WithRetries(ctx, *spec.Retries)
 	}
 
-	res, sentGen, err := c.send(goCtx, spec.Method, endpoint, payload)
+	res, err := c.send(goCtx, spec.Method, endpoint, payload)
 	if err != nil {
 		return nil, err
 	}
-	// 旧网关对未登录请求可能返回 401，也可能返回 403。
-	// 两者都可能是鉴权问题，交给 renegotiate 判断是否需要改用 Cookie 登录。
-	// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后删除。
-	if res.Status == http.StatusUnauthorized || res.Status == http.StatusForbidden {
-		if reneg, ok := c.auth.(renegotiator); ok {
-			retry, renegErr := reneg.renegotiate(goCtx, sentGen, res.Status)
-			if renegErr != nil {
-				// 请求已取消或超时，返回 context 错误，让调用方按可重试处理。
-				if ctxErr := goCtx.Err(); ctxErr != nil {
-					return nil, ctxErr
-				}
-				// 401 多为 API Key 无效，直接返回登录错误。
-				// 403 可能只是权限不足；如果登录侧也返回 401/403，
-				// 保留原始错误，避免把权限问题说成凭证问题。
-				// 其他登录错误（5xx、429、网络错误等）需要返回给调用方，
-				// 否则会被当成不可重试的 403，这批数据可能被直接丢弃。
-				if res.Status == http.StatusUnauthorized || !IsAuthenticationError(renegErr) {
-					return nil, decorateLegacyAuthError(c.auth, renegErr)
-				}
-			} else if retry {
-				res, _, err = c.send(goCtx, spec.Method, endpoint, payload)
-				if err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
 	if res.Status < http.StatusOK || res.Status >= http.StatusMultipleChoices {
-		apiErr := newAPIError(res.Method, res.Endpoint, res.Status, res.Header, res.Body)
-		// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后，删除鉴权错误补充信息。
-		return nil, decorateLegacyAuthError(c.auth, apiErr)
+		return nil, newAPIError(res.Method, res.Endpoint, res.Status, res.Header, res.Body)
 	}
 	return res, nil
 }
 
 // send 发出单次请求并读完全部响应体。
-func (c *Client) send(ctx context.Context, method, endpoint string, payload []byte) (*Response, uint64, error) {
+func (c *Client) send(ctx context.Context, method, endpoint string, payload []byte) (*Response, error) {
 	var body io.Reader
 	if payload != nil {
 		body = bytes.NewReader(payload)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return nil, 0, newTransportError(method, endpoint, err)
+		return nil, newTransportError(method, endpoint, err)
 	}
 	req.Header.Set(sdkVersionHeader, c.version)
 	req.Header.Set("Accept", "application/json")
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	var sentGen uint64
-	// TODO(auth-legacy-cookie): 等部署升级到 identify >= v2.1 后，简化为 c.auth.authorize(ctx, req)。
-	if reneg, ok := c.auth.(renegotiator); ok {
-		sentGen, err = reneg.authorizeWithGen(ctx, req)
-	} else {
-		err = c.auth.authorize(ctx, req)
-	}
-	if err != nil {
-		return nil, sentGen, err
+	if authErr := c.auth.authorize(ctx, req); authErr != nil {
+		return nil, authErr
 	}
 
-	resp, err := c.apiHTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		// 调用方主动取消/超时优先返回 ctx 错误，保持与 Go 生态一致的中断语义。
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, sentGen, ctxErr
+			return nil, ctxErr
 		}
-		return nil, sentGen, newTransportError(method, endpoint, err)
+		return nil, newTransportError(method, endpoint, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
-	res, err := readResponse(ctx, method, endpoint, resp)
-	return res, sentGen, err
+	return readResponse(ctx, method, endpoint, resp)
 }
 
 // readResponse 读取响应快照；读失败按 ctx 取消或传输错误分类。
@@ -371,7 +316,7 @@ func (c *Client) PutObject(ctx context.Context, rawURL string, body io.Reader, s
 		req.Header.Set("Content-Type", contentType)
 	}
 
-	resp, err := c.objectHTTP.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
@@ -389,7 +334,7 @@ func (c *Client) PutObject(ctx context.Context, rawURL string, body io.Reader, s
 	return strings.Trim(res.Header.Get("ETag"), `"`), nil
 }
 
-// validateObjectURL 校验预签名 URL；格式非法说明协议被破坏，返回非 APIError 以便上层处理。
+// validateObjectURL 校验预签名 URL；非法形态说明协议被破坏，返回非 APIError 以便上层终结。
 func validateObjectURL(rawURL string) error {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
@@ -450,10 +395,10 @@ func NewFactory(opts Options) *Factory {
 	}
 }
 
-// Client 返回指定 API Key 的客户端，已缓存则直接复用。
+// Client 返回指定身份的客户端，已缓存则直接复用。
 //
-// 鉴权检查在锁外完成，慢请求不会阻塞其他 API Key；同一个 key 并发请求可能重复检查，
-// 最终只保留第一个写入缓存的实例（transport 共享，丢弃不会额外占用连接池）。
+// 鉴权探活在锁外完成，慢探活不会阻塞其它身份；同 key 并发可能重复探活，
+// 最终只保留首个写入缓存的实例（transport 共享，丢弃不额外占用连接池）。
 func (f *Factory) Client(ctx context.Context, apiHost, apiKey string) (*Client, error) {
 	normalized, err := NormalizeHost(apiHost)
 	if err != nil {
@@ -471,9 +416,18 @@ func (f *Factory) Client(ctx context.Context, apiHost, apiKey string) (*Client, 
 		return existing, nil
 	}
 
-	created, err := newAuthenticatedClient(ctx, f.transport, normalized, apiKey, f.opts)
+	httpClient := &http.Client{Transport: f.transport, Timeout: f.opts.Timeout}
+	auth, err := authenticate(ctx, httpClient, normalized+apiPrefix, apiKey, f.opts.Version, f.opts.Now)
 	if err != nil {
 		return nil, err
+	}
+	created := &Client{
+		apiHost: normalized,
+		apiBase: normalized + apiPrefix,
+		version: f.opts.Version,
+		http:    httpClient,
+		auth:    auth,
+		now:     f.opts.Now,
 	}
 
 	f.mu.Lock()
@@ -493,7 +447,7 @@ func (f *Factory) Close() error {
 	return nil
 }
 
-// identityKey 生成「站点 + API Key 摘要」的键：api_key 不会出现在键里，避免泄漏到日志或堆栈。
+// identityKey 生成「站点 + 凭证摘要」的身份键：api_key 不回显在键里，避免泄漏到日志或堆栈。
 func identityKey(apiHost, apiKey string) string {
 	sum := sha256.Sum256([]byte(apiKey))
 	return apiHost + "|" + hex.EncodeToString(sum[:])

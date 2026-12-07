@@ -1,6 +1,6 @@
 """
 @file: test_require.py
-@description: 验证 SWANLAB_REQUIRE / swanlab.require 默认 CoreGo、静默幂等切换与 core_python 回切。
+@description: 验证 SWANLAB_REQUIRE / swanlab.require 默认 CorePython、静默幂等切换与 core 启用。
 """
 
 import os
@@ -44,12 +44,13 @@ def captured_warnings(monkeypatch) -> List[str]:
     return captured
 
 
-def test_default_core_impl_is_go_and_probe_is_python():
-    # conftest 为用例隔离把进程内实现固定为 CorePython；默认值须在干净子进程中验证
-    assert _query_impl_in_subprocess() == "go python"
+def test_default_core_impl_is_python_and_probe_is_python():
+    assert helper.get_core_impl() == "python"
+    assert helper.get_probe_impl() == "python"
+    assert _query_impl_in_subprocess() == "python python"
 
 
-def test_env_core_and_core_python_select_expected_impls():
+def test_env_core_switches_to_go_and_core_python_stays_python():
     assert _query_impl_in_subprocess("core") == "go python"
     assert _query_impl_in_subprocess("CORE") == "go python"
     assert _query_impl_in_subprocess("core_python") == "python python"
@@ -69,7 +70,7 @@ def test_require_is_quietly_idempotent(captured_warnings):
 
 
 def test_require_switches_to_core_and_back(captured_warnings):
-    assert helper.get_core_impl() == "python"  # conftest 用例隔离固定值
+    assert helper.get_core_impl() == "python"
 
     assert swanlab.require("CORE") == ["core"]
     assert helper.get_core_impl() == "go"

@@ -132,8 +132,7 @@ def isolate_sdk_environment(tmp_path, monkeypatch):
     for callback in global_callbacker.registered_callbacks:
         global_callbacker.remove_callback(callback.name)
 
-    # 8. 用例隔离：将后端实现固定为 CorePython（生产默认是 CoreGo，默认值由 test_require 子进程校验），
-    #    避免单测启动或依赖真实 swanlab-core；同时重置回退告警状态。
+    # 8. 恢复默认后端实现并重置回退告警状态，避免 require() 调用跨测试污染
     helper.set_core_impl(CoreEnum.CORE_PYTHON)
     helper.set_probe_impl(ProbeEnum.PROBE_PYTHON)
     reset_fallback_warning()

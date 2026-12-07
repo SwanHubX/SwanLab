@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -109,6 +110,88 @@ func TestNewRejectsInvalidProfile(t *testing.T) {
 	}
 	if IsRetryable(err) {
 		t.Fatal("protocol error must not be retryable")
+	}
+}
+
+// TestLegacyCookieFallback 覆盖过渡期兜底：后端缺少 /api/auth/verify 时退化为
+// sid Cookie 登录，后续请求携带 Cookie 而不是 ApiKey 头。
+func TestLegacyCookieFallback(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeJSON(http.MethodPost, loginRoute, http.StatusOK, map[string]any{
+		"sid":       "sid-xyz",
+		"expiredAt": "2999-01-01T00:00:00.000000Z",
+		"userInfo":  map[string]string{"username": "legacy"},
+	})
+	cloud.ServeJSON(http.MethodPost, "/api/house/metrics", http.StatusOK, map[string]any{"ok": true})
+
+	clock := clienttest.NewClock()
+	authed, err := New(context.Background(), cloud.URL(), "legacy-key", Options{Now: clock.Now, Sleep: clock.Sleep})
+	if err != nil {
+		t.Fatalf("create legacy client: %v", err)
+	}
+	if got := authed.Username(); got != "legacy" {
+		t.Fatalf("username = %q, want legacy", got)
+	}
+	if got := authed.AuthMode(); got != AuthModeSessionCookie {
+		t.Fatalf("auth mode = %q, want %q", got, AuthModeSessionCookie)
+	}
+
+	loginReqs := cloud.RequestsFor(http.MethodPost, loginRoute)
+	if len(loginReqs) != 1 {
+		t.Fatalf("login requests = %d, want 1", len(loginReqs))
+	}
+	if got := loginReqs[0].Header.Get("authorization"); got != "legacy-key" {
+		t.Fatalf("login authorization = %q, want raw api key", got)
+	}
+
+	if _, err := authed.Do(context.Background(), metricsRequest()); err != nil {
+		t.Fatalf("do request: %v", err)
+	}
+	metricsReqs := cloud.RequestsFor(http.MethodPost, "/api/house/metrics")
+	if len(metricsReqs) != 1 {
+		t.Fatalf("metrics requests = %d, want 1", len(metricsReqs))
+	}
+	if got := metricsReqs[0].Header.Get("Authorization"); got != "" {
+		t.Fatalf("legacy mode must not send ApiKey header, got %q", got)
+	}
+	if cookie := metricsReqs[0].Header.Get("Cookie"); !strings.Contains(cookie, "sid=sid-xyz") {
+		t.Fatalf("legacy Cookie = %q, want sid cookie", cookie)
+	}
+}
+
+// TestLegacyCookieDoesNotReloginOnUnauthorized 覆盖过渡期 401：与 Python 一致，
+// 请求层不重放，直接返回鉴权错误，也不会额外登录。
+func TestLegacyCookieDoesNotReloginOnUnauthorized(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	var logins atomic.Int32
+	cloud.Handle(http.MethodPost, loginRoute, func(w http.ResponseWriter, _ *http.Request) {
+		n := logins.Add(1)
+		clienttest.WriteJSON(w, http.StatusOK, map[string]any{
+			"sid":       fmt.Sprintf("sid-%d", n),
+			"expiredAt": "2999-01-01T00:00:00.000000Z",
+			"userInfo":  map[string]string{"username": "legacy"},
+		})
+	})
+	var hits atomic.Int32
+	cloud.Handle(http.MethodPost, "/api/house/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		clienttest.WriteJSON(w, http.StatusUnauthorized, map[string]string{"code": "unauthorized", "message": "sid expired"})
+	})
+
+	clock := clienttest.NewClock()
+	authed, err := New(context.Background(), cloud.URL(), "legacy-key", Options{Now: clock.Now, Sleep: clock.Sleep})
+	if err != nil {
+		t.Fatalf("create legacy client: %v", err)
+	}
+	_, err = authed.Do(context.Background(), metricsRequest())
+	if !IsAuthenticationError(err) {
+		t.Fatalf("error = %v, want authentication error", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("metrics attempts = %d, want 1 (401 must not be replayed)", got)
+	}
+	if got := logins.Load(); got != 1 {
+		t.Fatalf("logins = %d, want 1 (initial login only)", got)
 	}
 }
 
@@ -261,7 +344,7 @@ func TestFactoryReusesAndIsolates(t *testing.T) {
 	if other == first {
 		t.Fatal("different api key must not reuse the client")
 	}
-	if other.apiHTTP.Transport != first.apiHTTP.Transport || other.objectHTTP.Transport != first.objectHTTP.Transport {
+	if other.http.Transport != first.http.Transport {
 		t.Fatal("clients must share the process-wide transport")
 	}
 	// 同 host 不同 key 各自完成一次探活。
@@ -368,6 +451,15 @@ func (errReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 func TestVerifyReadErrorIsRetryable(t *testing.T) {
 	_, err := New(context.Background(), "https://api.example.com", "smoke-key",
 		Options{BaseTransport: truncatedBodyTransport{verifyStatus: http.StatusOK}})
+	if !IsRetryable(err) || IsInvalidResponse(err) {
+		t.Fatalf("error = %v, want retryable transport error", err)
+	}
+}
+
+// TestLoginReadErrorIsRetryable 覆盖旧后端登录响应读取中断：同样保留重试。
+func TestLoginReadErrorIsRetryable(t *testing.T) {
+	_, err := New(context.Background(), "https://api.example.com", "smoke-key",
+		Options{BaseTransport: truncatedBodyTransport{verifyStatus: http.StatusNotFound}})
 	if !IsRetryable(err) || IsInvalidResponse(err) {
 		t.Fatalf("error = %v, want retryable transport error", err)
 	}
@@ -600,9 +692,9 @@ func TestContextCancellationIsNotRetried(t *testing.T) {
 	}
 }
 
-// TestApiKeyModeReturnsAuthErrorWhenNoLegacyLogin 覆盖纯新版后端的 401：
-// 无 /api/login/api_key（404）时直接返回鉴权错误，且后续 401 不重复探测登录端点。
-func TestApiKeyModeReturnsAuthErrorWhenNoLegacyLogin(t *testing.T) {
+// TestApiKeyModeDoesNotReloginOnUnauthorized 覆盖 ApiKey 模式的 401：无状态凭证不重登，
+// 直接返回鉴权错误且只发一次请求（过渡期 Cookie 模式才需要换发 sid）。
+func TestApiKeyModeDoesNotReloginOnUnauthorized(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	cloud.ServeJSON(http.MethodGet, verifyRoute, http.StatusOK, apiKeyProfile("alice"))
 	cloud.ServeJSON(http.MethodPost, "/api/house/experiments/exp-1/heartbeat", http.StatusUnauthorized, map[string]string{
@@ -621,21 +713,10 @@ func TestApiKeyModeReturnsAuthErrorWhenNoLegacyLogin(t *testing.T) {
 		t.Fatalf("error = %v, want authentication error", err)
 	}
 	if got := cloud.CountFor(http.MethodPost, "/api/house/experiments/exp-1/heartbeat"); got != 1 {
-		t.Fatalf("attempts = %d, want 1 (no replay when login returns 404)", got)
+		t.Fatalf("attempts = %d, want 1 (no relogin for stateless api key)", got)
 	}
-	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
-		t.Fatalf("login attempts = %d, want 1 (probe once then disable downgrade)", got)
-	}
-
-	_, err = authed.Do(context.Background(), Request{
-		Method: http.MethodPost,
-		Path:   "/house/experiments/exp-1/heartbeat",
-	})
-	if !IsAuthenticationError(err) {
-		t.Fatalf("second error = %v, want authentication error", err)
-	}
-	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 1 {
-		t.Fatalf("login attempts after disable = %d, want 1", got)
+	if got := cloud.CountFor(http.MethodPost, loginRoute); got != 0 {
+		t.Fatalf("login attempts = %d, want 0", got)
 	}
 }
 
