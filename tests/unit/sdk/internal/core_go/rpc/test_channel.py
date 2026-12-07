@@ -22,12 +22,23 @@ from google.protobuf.empty_pb2 import Empty
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     ConfirmRunFinishRequest,
     ConfirmRunFinishResponse,
+    DeliverRunFinishRequest,
+    DeliverRunFinishResponse,
+    DeliverRunStartRequest,
+    DeliverRunStartResponse,
+    GetOperationStatsResponse,
     SpinupServiceRequest,
     SpinupServiceResponse,
     UpsertScalarsRequest,
 )
+from swanlab.proto.swanlab.grpc.core.v1.sync_pb2 import (
+    ConfirmSyncFinishResponse,
+    DeliverSyncFlushResponse,
+    DeliverSyncStartRequest,
+    DeliverSyncStartResponse,
+)
 from swanlab.sdk.internal.core_go.config import MAX_MESSAGE_BYTES, CoreGoError, ReasonCode, Stage
-from swanlab.sdk.internal.core_go.rpc import Channel
+from swanlab.sdk.internal.core_go.rpc import Channel, CoreServiceRpc, CoreSyncRpc
 from swanlab.sdk.internal.core_go.rpc import channel as channel_module
 from swanlab.sdk.internal.core_go.runtime import Endpoint
 
@@ -533,3 +544,121 @@ def test_channel_close_wakes_inflight_call_without_reconnect():
     assert not thread.is_alive()
     assert len(errors) == 1
     assert errors[0].reason is ReasonCode.CLOSED
+
+
+@pytest.mark.parametrize(
+    ("resp_headers", "resp_body"),
+    [
+        ({}, b""),
+        ({}, SpinupServiceResponse().SerializeToString()),
+        ({"Content-Type": "text/plain"}, b""),
+        ({"Content-Type": "application/json"}, b"{}"),
+    ],
+)
+def test_channel_rejects_200_with_missing_or_wrong_content_type_and_keeps_keepalive(resp_headers, resp_body):
+    calls = 0
+
+    def responder(path, headers, body):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return 200, resp_headers, resp_body
+        return 200, {"Content-Type": "application/proto"}, SpinupServiceResponse().SerializeToString()
+
+    with _http_server(responder) as srv:
+        channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
+        try:
+            with pytest.raises(CoreGoError) as caught:
+                channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
+            assert caught.value.reason is ReasonCode.PROTOCOL_VIOLATION
+            assert caught.value.retryable is False
+
+            # 响应体已读尽，Keep-Alive 连接仍可继续复用
+            resp = channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
+            assert isinstance(resp, SpinupServiceResponse)
+        finally:
+            channel.close()
+
+    assert len(srv.connections) == 1
+    assert len(srv.requests) == 2
+
+
+def test_channel_accepts_proto_content_type_with_mime_parameters():
+    def responder(path, headers, body):
+        return 200, {"Content-Type": "Application/Proto; charset=utf-8"}, SpinupServiceResponse().SerializeToString()
+
+    with _http_server(responder) as srv:
+        channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
+        try:
+            resp = channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
+            assert isinstance(resp, SpinupServiceResponse)
+        finally:
+            channel.close()
+
+
+def test_all_upsert_wrappers_use_data_connection_and_others_use_control():
+    """CoreServiceRpc 的全部 Upsert* 封装必须走数据连接，其余控制与 Sync 方法走控制连接。"""
+    responses = {
+        "/swanlab.grpc.core.v1.CoreService/DeliverRunStart": DeliverRunStartResponse(
+            success=True, session_id="s-1"
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreService/DeliverRunFinish": DeliverRunFinishResponse(
+            success=True
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreService/GetOperationStats": GetOperationStatsResponse(
+            success=True
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish": ConfirmRunFinishResponse(
+            success=True
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart": DeliverSyncStartResponse(
+            success=True, message="success"
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush": DeliverSyncFlushResponse(
+            success=True, message="success"
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats": GetOperationStatsResponse(
+            success=True
+        ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish": ConfirmSyncFinishResponse(
+            success=True, message="success"
+        ).SerializeToString(),
+    }
+
+    def responder(path, headers, body):
+        return 200, {"Content-Type": "application/proto"}, responses.get(path, b"")
+
+    with _http_server(responder) as srv:
+        channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
+        try:
+            core_rpc = CoreServiceRpc(channel)
+            sync_rpc = CoreSyncRpc(channel)
+
+            core_rpc.spinup()
+            core_rpc.deliver_run_start(DeliverRunStartRequest())
+            core_rpc.get_operation_stats("s-1")
+            core_rpc.deliver_run_finish(DeliverRunFinishRequest(), "s-1")
+            core_rpc.confirm_run_finish("s-1")
+            core_rpc.teardown()
+            sync_rpc.deliver_sync_start(DeliverSyncStartRequest())
+            sync_rpc.deliver_sync_flush()
+            sync_rpc.get_operation_stats()
+            sync_rpc.confirm_sync_finish()
+
+            core_rpc.upsert_columns([], "s-1")
+            core_rpc.upsert_scalars([], "s-1")
+            core_rpc.upsert_media([], "s-1")
+            core_rpc.upsert_histograms([], "s-1")
+            core_rpc.upsert_logs([], "s-1")
+            core_rpc.upsert_saves([], "s-1")
+        finally:
+            channel.close()
+
+    assert len(srv.connections) == 2
+    by_path = {path: conn_id for conn_id, path, _, _ in srv.requests}
+    assert len(by_path) == 16
+    for path, conn_id in by_path.items():
+        if path.startswith("/swanlab.grpc.core.v1.CoreService/Upsert"):
+            assert conn_id == 2, f"{path} should use data connection"
+        else:
+            assert conn_id == 1, f"{path} should use control connection"

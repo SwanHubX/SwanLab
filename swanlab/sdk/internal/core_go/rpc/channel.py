@@ -41,16 +41,16 @@ _SOCKET_TIMEOUT_GRACE = 1.0
 _ERROR_BODY_SNIPPET_LIMIT = 200
 
 _CORE_SERVICE_PREFIX = "/swanlab.grpc.core.v1.CoreService/"
-_DATA_METHOD_PATHS = frozenset(
-    {
-        f"{_CORE_SERVICE_PREFIX}UpsertColumns",
-        f"{_CORE_SERVICE_PREFIX}UpsertScalars",
-        f"{_CORE_SERVICE_PREFIX}UpsertMedia",
-        f"{_CORE_SERVICE_PREFIX}UpsertHistograms",
-        f"{_CORE_SERVICE_PREFIX}UpsertLogs",
-        f"{_CORE_SERVICE_PREFIX}UpsertSaves",
-    }
-)
+_DATA_METHOD_PREFIX = f"{_CORE_SERVICE_PREFIX}Upsert"
+
+
+def _is_data_method(path: str) -> bool:
+    return path.startswith(_DATA_METHOD_PREFIX)
+
+
+def _parse_media_type(content_type: str) -> str:
+    return content_type.split(";", 1)[0].strip().lower()
+
 
 _HTTP_STATUS_FALLBACK: Dict[int, Tuple[ReasonCode, str, Optional[int]]] = {
     400: (ReasonCode.INVALID_ARGUMENT, "INVALID_ARGUMENT", 3),
@@ -310,7 +310,7 @@ class Channel:
                 f"request size {len(payload)} exceeds RPC limit {MAX_MESSAGE_BYTES}",
             )
 
-        if path in _DATA_METHOD_PATHS:
+        if _is_data_method(path):
             resp_bytes = self._call_data(path, payload, timeout, stage)
         else:
             resp_bytes = self._call_control(path, payload, timeout, stage)
@@ -362,7 +362,7 @@ class Channel:
         stage: Stage,
     ) -> bytes:
         try:
-            status, reason_phrase, body, closing = self._send_and_read(conn, path, payload, timeout)
+            status, reason_phrase, content_type, body, closing = self._send_and_read(conn, path, payload, timeout)
         except (socket.timeout, TimeoutError) as exc:
             discard(conn)
             if self._is_closed():
@@ -397,6 +397,12 @@ class Channel:
 
         if status != http.HTTPStatus.OK:
             raise _map_http_error(status, reason_phrase, body, path, stage)
+        if _parse_media_type(content_type) != _CONTENT_TYPE_PROTO:
+            raise CoreGoError(
+                stage,
+                ReasonCode.PROTOCOL_VIOLATION,
+                f"unexpected Content-Type {content_type!r} from {path}, expected {_CONTENT_TYPE_PROTO!r}",
+            )
         return body
 
     def _ensure_data_conn_locked(self, timeout: Optional[float], stage: Stage) -> http.client.HTTPConnection:
@@ -457,7 +463,7 @@ class Channel:
         path: str,
         payload: bytes,
         timeout: Optional[float],
-    ) -> Tuple[int, str, bytes, bool]:
+    ) -> Tuple[int, str, str, bytes, bool]:
         sock = conn.sock
         if sock is None:
             raise http.client.NotConnected(f"HTTP connection is closed before sending {path}")
@@ -470,8 +476,9 @@ class Channel:
         conn.request("POST", path, body=payload, headers=headers)
         response = conn.getresponse()
         body = response.read()
+        content_type = response.getheader("Content-Type") or ""
         closing = _server_wants_close(response) or bool(response.will_close)
-        return response.status, response.reason or "", body, closing
+        return response.status, response.reason or "", content_type, body, closing
 
     def _discard_control_conn(self, conn: http.client.HTTPConnection) -> None:
         with self._state_lock:

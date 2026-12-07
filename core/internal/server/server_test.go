@@ -663,3 +663,130 @@ func TestServerUnixDomainSocketRoundTrip(t *testing.T) {
 		t.Fatalf("UDS SpinupService status = %d, want 200", resp.StatusCode)
 	}
 }
+
+type slowBodyReader struct {
+	payload []byte
+	delay   time.Duration
+	sent    bool
+}
+
+func (r *slowBodyReader) Read(p []byte) (int, error) {
+	if !r.sent {
+		time.Sleep(r.delay)
+		r.sent = true
+		n := copy(p, r.payload)
+		r.payload = r.payload[n:]
+		if len(r.payload) == 0 {
+			return n, io.EOF
+		}
+		return n, nil
+	}
+	if len(r.payload) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload)
+	r.payload = r.payload[n:]
+	if len(r.payload) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func TestTimeoutBudgetSharedAcrossBodyReadAndHandler(t *testing.T) {
+	var handlerCalls int
+	var mu sync.Mutex
+	coreSvc := &fakeCoreHandler{
+		handler: func(method string, ctx context.Context, _ proto.Message) (proto.Message, error) {
+			if method == "GetOperationStats" {
+				mu.Lock()
+				handlerCalls++
+				mu.Unlock()
+				return &corev1.GetOperationStatsResponse{Success: true}, nil
+			}
+			if method == "DeliverRunStart" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &corev1.SpinupServiceResponse{}, nil
+		},
+	}
+
+	srv := NewServer(Config{})
+	RegisterCoreService(srv, coreSvc)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	client := ts.Client()
+	statsPayload, err := proto.Marshal(&corev1.GetOperationStatsRequest{SessionId: "s-1"})
+	if err != nil {
+		t.Fatalf("marshal stats req: %v", err)
+	}
+
+	// 1. 慢速 body（90ms）超出统一预算（40ms），读完后直接返回 504 且不调用 handler，Keep-Alive 保持可用。
+	slowReq, err := http.NewRequest(
+		http.MethodPost,
+		ts.URL+CoreServicePrefix+"GetOperationStats",
+		&slowBodyReader{payload: statsPayload, delay: 90 * time.Millisecond},
+	)
+	if err != nil {
+		t.Fatalf("new slow stats req: %v", err)
+	}
+	slowReq.ContentLength = int64(len(statsPayload))
+	slowReq.Header.Set("Content-Type", ContentTypeProto)
+	slowReq.Header.Set(HeaderTimeoutMs, "40")
+
+	respSlow, err := client.Do(slowReq)
+	if err != nil {
+		t.Fatalf("slow stats req failed: %v", err)
+	}
+	bodySlow, _ := io.ReadAll(respSlow.Body)
+	_ = respSlow.Body.Close()
+	if respSlow.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("slow body status = %d, want 504 (body=%s)", respSlow.StatusCode, string(bodySlow))
+	}
+	var errPayload errorPayload
+	if unmarshalErr := json.Unmarshal(bodySlow, &errPayload); unmarshalErr != nil {
+		t.Fatalf("unmarshal 504 body: %v", unmarshalErr)
+	}
+	if errPayload.Code != "DEADLINE_EXCEEDED" {
+		t.Fatalf("504 code = %q, want DEADLINE_EXCEEDED", errPayload.Code)
+	}
+	mu.Lock()
+	gotCalls := handlerCalls
+	mu.Unlock()
+	if gotCalls != 0 {
+		t.Fatalf("handler called %d times after deadline expired during body read, want 0", gotCalls)
+	}
+
+	// 2. 慢速 body（80ms）消耗部分预算（总预算 160ms）+ 阻塞 handler：handler 仅继承剩余预算而非重置 160ms。
+	startPayload, err := proto.Marshal(&corev1.DeliverRunStartRequest{})
+	if err != nil {
+		t.Fatalf("marshal start req: %v", err)
+	}
+	blockingReq, err := http.NewRequest(
+		http.MethodPost,
+		ts.URL+CoreServicePrefix+"DeliverRunStart",
+		&slowBodyReader{payload: startPayload, delay: 80 * time.Millisecond},
+	)
+	if err != nil {
+		t.Fatalf("new blocking start req: %v", err)
+	}
+	blockingReq.ContentLength = int64(len(startPayload))
+	blockingReq.Header.Set("Content-Type", ContentTypeProto)
+	blockingReq.Header.Set(HeaderTimeoutMs, "160")
+
+	begin := time.Now()
+	respBlock, err := client.Do(blockingReq)
+	elapsed := time.Since(begin)
+	if err != nil {
+		t.Fatalf("blocking start req failed: %v", err)
+	}
+	_ = respBlock.Body.Close()
+	if respBlock.StatusCode != http.StatusGatewayTimeout {
+		t.Fatalf("blocking handler status = %d, want 504", respBlock.StatusCode)
+	}
+	// 若读完 body 后重置预算，总耗时将 >= 240ms；共享绝对 deadline 时应在约 160ms 处返回。
+	if elapsed >= 230*time.Millisecond {
+		t.Fatalf("blocking handler deadline appears reset after body read: elapsed=%s, want < 230ms", elapsed)
+	}
+}

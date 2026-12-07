@@ -204,6 +204,15 @@ func RegisterUnary[Req any, Resp any, PReq protoPtr[Req], PResp protoPtr[Resp]](
 			return
 		}
 
+		ctx := r.Context()
+		var deadline time.Time
+		if hasTimeout {
+			deadline = time.Now().Add(timeout)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, deadline)
+			defer cancel()
+		}
+
 		if r.ContentLength > s.maxMessageBytes {
 			w.Header().Set("Connection", "close")
 			writeRPCError(w, rpcstatus.ErrorWithHTTPStatus(
@@ -214,10 +223,15 @@ func RegisterUnary[Req any, Resp any, PReq protoPtr[Req], PResp protoPtr[Resp]](
 			return
 		}
 
-		body, bodyErr := readRequestBody(w, r, s.maxMessageBytes, timeout, hasTimeout)
+		body, bodyErr := readRequestBody(w, r, s.maxMessageBytes, deadline, hasTimeout)
 		if bodyErr != nil {
 			w.Header().Set("Connection", "close")
 			writeRPCError(w, bodyErr)
+			return
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			writeRPCError(w, ctxErr)
 			return
 		}
 
@@ -226,13 +240,6 @@ func RegisterUnary[Req any, Resp any, PReq protoPtr[Req], PResp protoPtr[Resp]](
 		if unmarshalErr := proto.Unmarshal(body, req); unmarshalErr != nil {
 			writeRPCError(w, rpcstatus.Errorf(rpcstatus.InvalidArgument, "invalid protobuf payload: %v", unmarshalErr))
 			return
-		}
-
-		ctx := r.Context()
-		if hasTimeout {
-			var cancel context.CancelFunc
-			ctx, cancel = context.WithTimeout(ctx, timeout)
-			defer cancel()
 		}
 
 		resp, callErr := callWithRecover(s, path, req, func() (PResp, error) {
@@ -285,7 +292,7 @@ func callWithRecover[Resp any, PResp protoPtr[Resp]](
 	return fn()
 }
 
-const maxTimeoutMs = math.MaxInt64 / int64(time.Millisecond)
+const maxTimeoutMs = (math.MaxInt64 - int64(bodyReadGrace)) / int64(time.Millisecond)
 
 func parseTimeoutHeader(h http.Header) (time.Duration, bool, error) {
 	values, exists := h[http.CanonicalHeaderKey(HeaderTimeoutMs)]
@@ -307,12 +314,12 @@ func readRequestBody(
 	w http.ResponseWriter,
 	r *http.Request,
 	maxBytes int64,
-	timeout time.Duration,
-	hasTimeout bool,
+	deadline time.Time,
+	hasDeadline bool,
 ) ([]byte, error) {
 	rc := http.NewResponseController(w)
-	if hasTimeout {
-		if dlErr := rc.SetReadDeadline(time.Now().Add(timeout + bodyReadGrace)); dlErr != nil && !errors.Is(dlErr, http.ErrNotSupported) {
+	if hasDeadline {
+		if dlErr := rc.SetReadDeadline(deadline.Add(bodyReadGrace)); dlErr != nil && !errors.Is(dlErr, http.ErrNotSupported) {
 			console.Debugf("set request body read deadline failed: %v", dlErr)
 		}
 		defer func() {
