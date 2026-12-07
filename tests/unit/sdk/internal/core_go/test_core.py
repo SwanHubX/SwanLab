@@ -159,7 +159,7 @@ def test_core_go_does_not_log_on_upsert_failure(monkeypatch):
 
 
 def test_default_protocol_swallows_upsert_error(monkeypatch):
-    """默认实现（CorePython 路径）保持吞异常语义。"""
+    """基类默认实现（CorePython 路径）保持吞异常语义。"""
     monkeypatch.setattr(pkg_console, "trace", lambda *args, **kwargs: None)
 
     class BoomCore(NullCoreProtocol):
@@ -170,7 +170,7 @@ def test_default_protocol_swallows_upsert_error(monkeypatch):
 
 
 def test_default_protocol_swallows_histogram_error(monkeypatch):
-    """默认实现（CorePython 路径）对直方图同样吞异常。"""
+    """基类默认实现（CorePython 路径）对直方图同样吞异常。"""
     monkeypatch.setattr(pkg_console, "trace", lambda *args, **kwargs: None)
 
     class BoomCore(NullCoreProtocol):
