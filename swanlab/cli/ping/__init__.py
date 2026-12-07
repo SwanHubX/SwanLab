@@ -6,6 +6,7 @@
 
 ╭─ SwanLab Diagnostics ─────────────────────────────────────╮
 │ Server link: OK · https://api.swanlab.cn · 42 ms          │
+│ Metrics: OK · https://api.swanlab.cn · 31 ms              │
 │                                                           │
 │ 1. SDK                                                    │
 │   ✓ Version        0.7.0                                  │
@@ -59,6 +60,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 
+from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.grpc.probe.v1.probe_pb2 import DeliverProbeStartRequest, GetMetadataSnapshotResponse
 from swanlab.proto.swanlab.probe.v1.metadata_pb2 import (
     AppleSiliconSnapshot,
@@ -85,17 +87,17 @@ def ping(host: Optional[str]):
     """Diagnose connectivity and system environment for the current machine."""
     args = {"api_host": host}
     settings = Settings(**pkg.helper.strip_none(args))
+    endpoint: str = settings.api_host
+    api_host = endpoint + "/api"
 
     # 定义变量来存储检查结果，供后续展示使用
     check_server_result: Optional[CheckServerResult] = None
+    check_metrics_result: Optional[CheckServerResult] = None
     check_probe_result: Optional[GetMetadataSnapshotResponse] = None
 
     # 1. 调用接口，检查服务器连通性和响应状态
     async def check_server():
         nonlocal check_server_result
-
-        endpoint: str = settings.api_host
-        api_host = endpoint + "/api"
 
         def request_server() -> CheckServerResult:
             start = time.perf_counter()
@@ -128,7 +130,40 @@ def ping(host: Optional[str]):
 
         check_server_result = await asyncio.to_thread(request_server)
 
-    # 2. 启动probe获取当前环境信息
+    # 2. 检查指标服务是否存活，旧版本后端没有这个接口
+    async def check_metrics():
+        nonlocal check_metrics_result
+
+        def request_metrics() -> CheckServerResult:
+            start = time.perf_counter()
+
+            def latency_ms() -> int:
+                return int((time.perf_counter() - start) * 1000)
+
+            try:
+                with pkg.client.session.create(timeout=5, default_retry=0) as session:
+                    session.get(api_host + "/house/health", log_error=False)
+            except ApiError as e:
+                status = getattr(e.response, "status_code", None)
+                # 旧版本的指标服务对不存在的接口返回固定正文 404 page not found；
+                # 网关找不到指标服务时请求被转给其他服务，那样得到的 404 按异常处理
+                unsupported = status == 404 and getattr(e.response, "text", "").strip() == "404 page not found"
+                return CheckServerResult(
+                    ok=unsupported,
+                    unsupported=unsupported,
+                    status="N/A (legacy server)" if unsupported else f"HTTP {status}",
+                    endpoint=endpoint,
+                    latency_ms=latency_ms(),
+                )
+            except requests.Timeout:
+                return CheckServerResult(ok=False, status="TIMEOUT", endpoint=endpoint, latency_ms=5000)
+            except requests.RequestException:
+                return CheckServerResult(ok=False, status="ERROR", endpoint=endpoint, latency_ms=latency_ms())
+            return CheckServerResult(ok=True, status="OK", endpoint=endpoint, latency_ms=latency_ms())
+
+        check_metrics_result = await asyncio.to_thread(request_metrics)
+
+    # 3. 启动probe获取当前环境信息
     async def check_probe():
         nonlocal check_probe_result
 
@@ -141,16 +176,17 @@ def ping(host: Optional[str]):
 
         check_probe_result = await asyncio.to_thread(request_probe)
 
-    # 3. 并行执行服务器检查和probe检查，减少等待时间
+    # 4. 并行执行服务器检查、指标服务检查和probe检查，减少等待时间
     async def main():
         await asyncio.gather(
             check_server(),
+            check_metrics(),
             check_probe(),
         )
 
     asyncio.run(main())
 
-    show_result(settings, check_server_result, check_probe_result)
+    show_result(settings, check_server_result, check_metrics_result, check_probe_result)
 
 
 @dataclass
@@ -159,11 +195,14 @@ class CheckServerResult:
     status: str
     endpoint: str
     latency_ms: int
+    # 旧版本后端没有指标服务健康接口，此时既不算正常也不算异常
+    unsupported: bool = False
 
 
 def show_result(
     settings: Settings,
     server_result: Optional[CheckServerResult],
+    metrics_result: Optional[CheckServerResult],
     probe_result: Optional[GetMetadataSnapshotResponse],
 ):
     """展示检查结果，格式化输出"""
@@ -187,12 +226,12 @@ def show_result(
         sys.exit(1)
 
     metadata = probe_result.metadata
-    status_style = "green" if server_result.ok else "red"
+    status_style = "red" if any(r is not None and not r.ok for r in (server_result, metrics_result)) else "green"
 
     # 2. 按用户可读的诊断分组组装展示内容
-    server_link = f"Server {server_result.status} · {server_result.endpoint} · {server_result.latency_ms} ms"
     lines = [
-        f"[{status_style}]{escape(server_link)}[/{status_style}]",
+        _link_line("Server", server_result),
+        *([_link_line("Metrics", metrics_result)] if metrics_result is not None else []),
         "",
         "[bold cyan]1. SDK[/bold cyan]",
         _result_line(True, "Version", pkg.helper.get_swanlab_version()),
@@ -223,6 +262,13 @@ def _mark(ok: bool) -> str:
 
 def _missing() -> str:
     return "[dim]-[/dim]"
+
+
+def _link_line(label: str, result: CheckServerResult) -> str:
+    """Server 与 Metrics 共用的状态行：接口不存在时显示为灰色，其余情况绿色表示正常、红色表示异常。"""
+    style = "dim" if result.unsupported else "green" if result.ok else "red"
+    link = f"{label} {result.status} · {result.endpoint} · {result.latency_ms} ms"
+    return f"[{style}]{escape(link)}[/{style}]"
 
 
 def _result_line(ok: bool, label: str, value: str) -> str:
