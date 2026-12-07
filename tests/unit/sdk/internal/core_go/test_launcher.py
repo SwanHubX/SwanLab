@@ -364,16 +364,16 @@ def test_detach_reuse_channel_failure_falls_back_to_spawn(launcher_env, monkeypa
     launcher.close()
 
 
-def test_detach_reuse_missing_grpcio_fails_without_spawn(launcher_env, monkeypatch):
-    """缺少 grpcio 属于本机环境问题：不删 port-file、不拉新进程，直接抛出。"""
+def test_detach_reuse_local_channel_error_fails_without_spawn(launcher_env, monkeypatch):
+    """本地传输不可用属于本机环境问题：不删 port-file、不拉新进程，直接抛出。"""
     binary, lease, endpoint, calls = launcher_env
     lease.port_file.write_text("4242 unix:/tmp/core.sock\n")
     monkeypatch.setattr(launcher_module, "discover_endpoint", lambda *_: endpoint)
 
-    def missing_grpc(ep: Endpoint, timeout: float = 0.0):
-        raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, "grpcio is required")
+    def local_channel_error(ep: Endpoint, timeout: float = 0.0):
+        raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, "AF_UNIX sockets are not supported")
 
-    monkeypatch.setattr(launcher_module.Channel, "open", missing_grpc)
+    monkeypatch.setattr(launcher_module.Channel, "open", local_channel_error)
 
     launcher = CoreLauncher(binary, detach=True)
     with pytest.raises(CoreGoError) as caught:

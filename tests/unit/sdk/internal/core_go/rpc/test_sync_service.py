@@ -2,15 +2,14 @@
 @author: Nexisato
 @file: test_sync_service.py
 @time: 2026/11/18
-@description: CoreSyncRpc 的请求构造、超时语义与协议错误映射测试。
+@description: CoreSyncRpc 的 HTTP 路由、请求构造、超时语义与协议错误映射测试。
 """
 
-from typing import Optional
+from typing import Any, Optional, Type, TypeVar
 
 import pytest
 from google.protobuf.empty_pb2 import Empty
 
-import swanlab.proto.swanlab.grpc.core.v1.sync_pb2_grpc as sync_pb2_grpc
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import GetOperationStatsResponse
 from swanlab.proto.swanlab.grpc.core.v1.sync_pb2 import (
     ConfirmSyncFinishResponse,
@@ -29,41 +28,48 @@ from swanlab.sdk.internal.core_go.config import (
 )
 from swanlab.sdk.internal.core_go.rpc import CoreSyncRpc
 
+_RespT = TypeVar("_RespT")
+
 
 @pytest.fixture
-def sync_service(monkeypatch, fake_rpc_stub, fake_rpc_channel):
-    monkeypatch.setattr(sync_pb2_grpc, "CoreSyncServiceStub", lambda raw: fake_rpc_stub)
-    return CoreSyncRpc(fake_rpc_channel), fake_rpc_stub, fake_rpc_channel
+def sync_service(fake_rpc_channel):
+    return CoreSyncRpc(fake_rpc_channel), fake_rpc_channel
 
 
 def test_sync_service_module_does_not_load_grpc(run_python_isolated):
     code = (
         "import sys; import swanlab.sdk.internal.core_go.rpc.sync_service; "
-        "print('grpc' in sys.modules, 'sync_pb2_grpc' in ' '.join(sys.modules))"
+        "print('grpc' in sys.modules, 'pb2_grpc' in ' '.join(sys.modules))"
     )
     result = run_python_isolated(code)
 
     assert result.stdout.strip() == "False False", result.stderr
 
 
-def test_deliver_sync_start_calls_stub_and_checks_success(sync_service):
-    client, stub, channel = sync_service
-    stub.responses["DeliverSyncStart"] = DeliverSyncStartResponse(success=True, message="success")
+def test_deliver_sync_start_calls_channel_and_checks_success(sync_service):
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"] = DeliverSyncStartResponse(
+        success=True,
+        message="success",
+    )
     req = DeliverSyncStartRequest(workspace="ws", project="proj", id="r1")
 
     resp = client.deliver_sync_start(req)
 
     assert resp.success is True
-    name, sent_req, timeout = stub.calls[0]
-    assert name == "DeliverSyncStart"
+    path, sent_req, _, timeout = channel.calls[0]
+    assert path == "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"
     assert sent_req is req
     assert timeout == RUN_START_TIMEOUT
     assert channel.stages[0] is Stage.RUN_START
 
 
 def test_deliver_sync_start_rejected_raises_non_retryable_error(sync_service):
-    client, stub, _ = sync_service
-    stub.responses["DeliverSyncStart"] = DeliverSyncStartResponse(success=False, message="missing start record")
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"] = DeliverSyncStartResponse(
+        success=False,
+        message="missing start record",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.deliver_sync_start(DeliverSyncStartRequest())
@@ -75,22 +81,28 @@ def test_deliver_sync_start_rejected_raises_non_retryable_error(sync_service):
 
 
 def test_deliver_sync_flush_sends_empty_and_checks_success(sync_service):
-    client, stub, channel = sync_service
-    stub.responses["DeliverSyncFlush"] = DeliverSyncFlushResponse(success=True, path="/@alice/proj/slug")
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush"] = DeliverSyncFlushResponse(
+        success=True,
+        path="/@alice/proj/slug",
+    )
 
     resp = client.deliver_sync_flush()
 
     assert resp.path == "/@alice/proj/slug"
-    name, sent_req, timeout = stub.calls[0]
-    assert name == "DeliverSyncFlush"
+    path, sent_req, _, timeout = channel.calls[0]
+    assert path == "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush"
     assert isinstance(sent_req, Empty)
     assert timeout == RUN_START_TIMEOUT
     assert channel.stages[0] is Stage.RUN_START
 
 
 def test_deliver_sync_flush_rejected_raises_error(sync_service):
-    client, stub, _ = sync_service
-    stub.responses["DeliverSyncFlush"] = DeliverSyncFlushResponse(success=False, message="403 forbidden")
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush"] = DeliverSyncFlushResponse(
+        success=False,
+        message="403 forbidden",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.deliver_sync_flush()
@@ -101,8 +113,11 @@ def test_deliver_sync_flush_rejected_raises_error(sync_service):
 
 
 def test_get_operation_stats_rejected_raises_protocol_violation(sync_service):
-    client, stub, _ = sync_service
-    stub.responses["GetOperationStats"] = GetOperationStatsResponse(success=False, message="sync session not started")
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats"] = GetOperationStatsResponse(
+        success=False,
+        message="sync session not started",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.get_operation_stats()
@@ -111,8 +126,11 @@ def test_get_operation_stats_rejected_raises_protocol_violation(sync_service):
 
 
 def test_confirm_sync_finish_rejected_raises_run_finish_rejected(sync_service):
-    client, stub, _ = sync_service
-    stub.responses["ConfirmSyncFinish"] = ConfirmSyncFinishResponse(success=False, message="stop failed")
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish"] = ConfirmSyncFinishResponse(
+        success=False,
+        message="stop failed",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.confirm_sync_finish()
@@ -122,29 +140,44 @@ def test_confirm_sync_finish_rejected_raises_run_finish_rejected(sync_service):
 
 
 def test_sync_rpc_timeouts_match_semantics(sync_service):
-    client, stub, _ = sync_service
-    stub.responses["DeliverSyncStart"] = DeliverSyncStartResponse(success=True)
-    stub.responses["DeliverSyncFlush"] = DeliverSyncFlushResponse(success=True, path="/p")
-    stub.responses["GetOperationStats"] = GetOperationStatsResponse(success=True)
-    stub.responses["ConfirmSyncFinish"] = ConfirmSyncFinishResponse(success=True)
+    client, channel = sync_service
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"] = DeliverSyncStartResponse(
+        success=True,
+    )
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush"] = DeliverSyncFlushResponse(
+        success=True,
+        path="/p",
+    )
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats"] = GetOperationStatsResponse(
+        success=True,
+    )
+    channel.responses["/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish"] = ConfirmSyncFinishResponse(
+        success=True,
+    )
 
     client.deliver_sync_start(DeliverSyncStartRequest())
     client.deliver_sync_flush()
     client.get_operation_stats()
     client.confirm_sync_finish()
 
-    timeouts = {name: timeout for name, _, timeout in stub.calls}
-    assert timeouts["DeliverSyncStart"] == RUN_START_TIMEOUT
-    assert timeouts["DeliverSyncFlush"] == RUN_START_TIMEOUT
-    assert timeouts["GetOperationStats"] == STATS_TIMEOUT
-    assert timeouts["ConfirmSyncFinish"] is CONFIRM_TIMEOUT is None
+    timeouts = {path: timeout for path, _, _, timeout in channel.calls}
+    assert timeouts["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"] == RUN_START_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush"] == RUN_START_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats"] == STATS_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish"] is CONFIRM_TIMEOUT is None
 
 
-def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
+def test_unimplemented_is_not_rewritten():
     class ErrorChannel:
-        raw = object()
-
-        def call(self, method, request, timeout: Optional[float] = RPC_TIMEOUT, *, stage=Stage.RPC):
+        def call(
+            self,
+            path: str,
+            request: Any,
+            response_type: Type[_RespT],
+            timeout: Optional[float] = RPC_TIMEOUT,
+            *,
+            stage: Any = Stage.RPC,
+        ) -> _RespT:
             raise CoreGoError(
                 Stage.RPC,
                 ReasonCode.UNIMPLEMENTED,
@@ -153,7 +186,6 @@ def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
                 status_code=12,
             )
 
-    monkeypatch.setattr(sync_pb2_grpc, "CoreSyncServiceStub", lambda raw: fake_rpc_stub)
     client = CoreSyncRpc(ErrorChannel())
 
     with pytest.raises(CoreGoError) as caught:
