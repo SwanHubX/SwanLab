@@ -498,10 +498,14 @@ class Channel:
             self._control_conn = None
             self._data_conn = None
 
-        _shutdown_connection(control, f"control channel {self._target}")
-        _shutdown_connection(data, f"data channel {self._target}")
+        if control is not None:
+            _shutdown_connection(control, f"control channel {self._target}")
+        if data is not None:
+            _shutdown_connection(data, f"data channel {self._target}")
 
-        with self._control_lock:
-            _close_connection(control, f"control channel {self._target}")
-        with self._data_lock:
-            _close_connection(data, f"data channel {self._target}")
+        if control is not None:
+            with self._control_lock:
+                _close_connection(control, f"control channel {self._target}")
+        if data is not None:
+            with self._data_lock:
+                _close_connection(data, f"data channel {self._target}")
