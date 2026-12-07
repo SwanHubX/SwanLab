@@ -14,10 +14,9 @@ from swanlab.sdk.protocol import CoreEnum, ProbeEnum
 
 require_env = os.environ.get("SWANLAB_REQUIRE", "")
 # probe 默认使用 Python
-# core 默认使用 Go 实现（swanlab-core）；二进制不可用时由 core 工厂回退 CorePython，
-# 可通过 core_python 显式切回内置实现。
+# core 默认使用 Python 内置实现（可通过 core 切换到 Go 实现）。
 _probe_impl: ProbeEnum = ProbeEnum.PROBE_PYTHON
-_core_impl: CoreEnum = CoreEnum.CORE
+_core_impl: CoreEnum = CoreEnum.CORE_PYTHON
 
 
 def set_probe_impl(impl: ProbeEnum) -> None:
@@ -55,9 +54,9 @@ def get_core_impl() -> Literal["python", "go"]:
 # requirement token -> (人类可读说明, 设置器)
 # 过渡态：通过 swanlab.require(...) 或 SWANLAB_REQUIRE 环境变量切换后端实现
 REQUIREMENTS: Dict[str, Tuple[str, Callable[[], None]]] = {
-    "core": ("SwanLab Go core (swanlab-core, default)", lambda: set_core_impl(CoreEnum.CORE)),
+    "core": ("SwanLab Go core (swanlab-core)", lambda: set_core_impl(CoreEnum.CORE)),
     "probe": ("SwanLab Rust probe", lambda: set_probe_impl(ProbeEnum.PROBE)),
-    "core_python": ("SwanLab Python core (built-in, opt-out)", lambda: set_core_impl(CoreEnum.CORE_PYTHON)),
+    "core_python": ("SwanLab Python core (built-in)", lambda: set_core_impl(CoreEnum.CORE_PYTHON)),
     "probe_python": ("SwanLab Python probe (built-in)", lambda: set_probe_impl(ProbeEnum.PROBE_PYTHON)),
 }
 

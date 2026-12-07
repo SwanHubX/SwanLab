@@ -220,7 +220,6 @@ class TestLoginE2E:
     @responses.activate
     def test_login_connection_error_defers_and_preserves_session_config(self, monkeypatch):
         """公开 swanlab.login() 遇连接失败时不刷 ERROR/retry 日志，只发一条 🚨 告警并保留 key/host 返回 False。"""
-        swanlab.require("core_python")
         warnings: list[str] = []
         errors: list[str] = []
         monkeypatch.setattr(console, "warning", lambda *args, **kwargs: warnings.append(" ".join(map(str, args))))
