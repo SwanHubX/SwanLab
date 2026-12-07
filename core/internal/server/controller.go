@@ -1,4 +1,4 @@
-// Package server 负责管理本地 gRPC 服务的宿主环境与生命周期。
+// Package server 负责管理本地 Core RPC 服务的宿主环境与生命周期。
 //
 // 职责：
 // - 管理服务级生命周期状态（NotReady、Ready、Stopping、Closed）；
@@ -10,19 +10,23 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 )
+
+// StoppableServer 抽象可被 Controller 优雅关闭的底层传输服务（如 http1.Server）。
+type StoppableServer interface {
+	Shutdown(context.Context) error
+	Close() error
+}
 
 // Controller 负责协调服务的统一关闭路径，并管理服务生命周期。
 //
 // 实现方式：
 // 汇集 Teardown RPC、系统信号、父进程退出及 Serve 异常等所有退出来源；
 // 通过 sync.Once 保证幂等执行：先执行 onShutdown 钩子回收活跃会话，再触发
-// GracefulStop；两者共享同一个 grace deadline，超时后强制调用 Stop 兜底。
+// Shutdown；两者共享同一个 grace deadline，超时后强制调用 Close 兜底。
 type Controller struct {
-	server *grpc.Server
+	server StoppableServer
 	grace  time.Duration
 	once   sync.Once
 	done   chan struct{}
@@ -36,9 +40,9 @@ type Controller struct {
 }
 
 // NewController 创建服务控制器，grace 为优雅退出的等待上限。
-func NewController(g *grpc.Server, grace time.Duration) *Controller {
+func NewController(srv StoppableServer, grace time.Duration) *Controller {
 	return &Controller{
-		server: g,
+		server: srv,
 		grace:  grace,
 		done:   make(chan struct{}),
 		lc:     newLifecycle(),
@@ -107,16 +111,18 @@ func (c *Controller) Shutdown(cause string) {
 				}
 			}
 
-			graceful := make(chan struct{})
-			go func() {
-				c.server.GracefulStop()
-				close(graceful)
-			}()
-			select {
-			case <-graceful:
-			case <-ctx.Done():
-				c.server.Stop()
-				<-graceful
+			if c.server != nil {
+				graceful := make(chan struct{})
+				go func() {
+					_ = c.server.Shutdown(ctx)
+					close(graceful)
+				}()
+				select {
+				case <-graceful:
+				case <-ctx.Done():
+					_ = c.server.Close()
+					<-graceful
+				}
 			}
 			c.lc.Close()
 		}()

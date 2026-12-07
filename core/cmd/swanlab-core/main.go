@@ -20,7 +20,7 @@
 //
 // 生命周期管理：
 // 汇集 Teardown RPC、系统信号、父进程退出监控或 Serve 异常，统一触发 Controller 的
-// 关闭序列（优先 GracefulStop，超时强制 Stop）；退出时清理自己创建的 socket 与 port-file 文件。
+// 关闭序列（优先 Shutdown，超时强制 Close）；退出时清理自己创建的 socket 与 port-file 文件。
 package main
 
 import (
@@ -29,20 +29,16 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/manager"
@@ -52,6 +48,7 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/service"
 	"github.com/swanhubx/swanlab/core/internal/syncer"
+	"github.com/swanhubx/swanlab/core/internal/transport/http1"
 )
 
 // version 与 commit 由构建管线通过 -ldflags -X 注入（见 core/hatch.py），
@@ -86,8 +83,8 @@ const (
 // endpointProbeTimeout 是端点存活探测的超时上限。
 const endpointProbeTimeout = 200 * time.Millisecond
 
-// maxRecvMsgSize 是单条 gRPC 消息的上限。
-const maxRecvMsgSize = 4 << 20
+// maxMessageBytes 是单条 RPC 请求消息的上限。
+const maxMessageBytes = http1.DefaultMaxMessageBytes
 
 // errEndpointBusy 表示端点已被其它 core 占用。
 var errEndpointBusy = errors.New("endpoint is already served by a running swanlab-core")
@@ -189,10 +186,10 @@ func run(args []string) int {
 	}
 
 	// 装配服务核心分层：
-	// - server.Controller: 负责 gRPC 进程宿主生命周期与优雅退出控制；
+	// - server.Controller: 负责 Core 服务进程宿主生命周期与优雅退出控制；
 	// - manager.Manager: 负责 Run 领域会话管理与路由注册；
-	// - service.CoreService: 负责 gRPC 请求接入与协议映射。
-	grpcServer, ctrl, mgr, syncMgr, idleMonitor := assembleServer(*idleTimeout)
+	// - service.CoreService: 负责 RPC 请求接入与协议映射。
+	httpServer, ctrl, mgr, syncMgr, idleMonitor := assembleServer(*idleTimeout)
 	defer func() {
 		_ = mgr.Close()
 		_ = syncMgr.Close()
@@ -222,7 +219,7 @@ func run(args []string) int {
 
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- grpcServer.Serve(ln)
+		serveErr <- httpServer.Serve(ln)
 	}()
 	if idleMonitor != nil {
 		idleMonitor.Start()
@@ -244,14 +241,14 @@ func run(args []string) int {
 		cause = "serve-error"
 	}
 	ctrl.Shutdown(cause)
-	// Shutdown 的关闭序列会让 Serve 返回（GracefulStop 超时转 Stop）；
+	// Shutdown 的关闭序列会让 Serve 返回（Shutdown 超时转 Close）；
 	// 上面的 select 未消费 serveErr 时，在此收取其结果。
 	if !served {
 		serveFailure = <-serveErr
 	}
 	<-ctrl.Done()
-	if serveFailure != nil && !errors.Is(serveFailure, grpc.ErrServerStopped) {
-		console.Error("gRPC Serve exited with error:", serveFailure)
+	if serveFailure != nil && !errors.Is(serveFailure, http.ErrServerClosed) {
+		console.Error("HTTP Serve exited with error:", serveFailure)
 		exitCode = exitRunError
 	}
 	return exitCode
@@ -477,18 +474,19 @@ func preparePortFileInDir(ctx context.Context, runtimeDir string) (string, *port
 
 func assembleServer(
 	idleTimeout time.Duration,
-) (*grpc.Server, *server.Controller, *manager.Manager, *syncer.Manager, *server.IdleMonitor) {
+) (*http1.Server, *server.Controller, *manager.Manager, *syncer.Manager, *server.IdleMonitor) {
 	httpOpts := client.Options{Version: version}
 	mgr := manager.New(manager.Options{HTTP: httpOpts})
 	syncMgr := syncer.NewManager(syncer.Options{HTTP: httpOpts})
 
 	tracker := server.NewConnTracker()
-	grpcServer := grpc.NewServer(
-		grpc.MaxRecvMsgSize(maxRecvMsgSize),
-		grpc.StatsHandler(tracker),
-		grpc.UnaryInterceptor(newPanicRecoveryInterceptor(mgr.Invalidate)),
-	)
-	ctrl := server.NewController(grpcServer, shutdownGrace)
+	httpServer := http1.NewServer(http1.Config{
+		MaxMessageBytes:   maxMessageBytes,
+		ConnContext:       tracker.ConnContext,
+		ConnState:         tracker.ConnState,
+		InvalidateSession: mgr.Invalidate,
+	})
+	ctrl := server.NewController(httpServer, shutdownGrace)
 	var idleMonitor *server.IdleMonitor
 	if idleTimeout > 0 {
 		idleMonitor = server.NewIdleMonitor(idleTimeout, func() {
@@ -503,7 +501,7 @@ func assembleServer(
 		svc.HandleConnDisconnect(connID)
 		syncSvc.HandleConnDisconnect(connID)
 	})
-	// 关闭顺序：并发等待断连清理与活跃会话排空（共享 shutdownGrace），随后停止 gRPC。
+	// 关闭顺序：并发等待断连清理与活跃会话排空（共享 shutdownGrace），随后停止 HTTP 服务端。
 	ctrl.SetOnShutdown(func(ctx context.Context) error {
 		var (
 			waitRunErr      error
@@ -529,44 +527,9 @@ func assembleServer(
 		wg.Wait()
 		return errors.Join(waitRunErr, waitSyncErr, shutdownRunErr, shutdownSyncErr)
 	})
-	svc.Register(grpcServer)
-	syncSvc.Register(grpcServer)
-	return grpcServer, ctrl, mgr, syncMgr, idleMonitor
-}
-
-type sessionRequest interface {
-	GetSessionId() string
-}
-
-// newPanicRecoveryInterceptor 防止单个 RPC handler 的 panic 终止整个 core 进程，
-// 在恢复后立即使异常会话失效，并按方法名对完整调用栈输出做去重节流。
-func newPanicRecoveryInterceptor(invalidate func(string)) grpc.UnaryServerInterceptor {
-	var loggedStack sync.Map
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				method := "<unknown>"
-				if info != nil && info.FullMethod != "" {
-					method = info.FullMethod
-				}
-				if _, seen := loggedStack.LoadOrStore(method, struct{}{}); !seen {
-					console.Errorf("panic in gRPC %s: %v\n%s", method, recovered, debug.Stack())
-				} else {
-					console.Errorf("panic in gRPC %s: %v (stack suppressed)", method, recovered)
-				}
-				if invalidate != nil {
-					if sr, ok := req.(sessionRequest); ok {
-						if sid := sr.GetSessionId(); sid != "" {
-							invalidate(sid)
-						}
-					}
-				}
-				resp = nil
-				err = status.Errorf(codes.Internal, "internal panic: %v", recovered)
-			}
-		}()
-		return handler(ctx, req)
-	}
+	http1.RegisterCoreService(httpServer, svc)
+	http1.RegisterSyncService(httpServer, syncSvc)
+	return httpServer, ctrl, mgr, syncMgr, idleMonitor
 }
 
 func watchParentIfAttached(detach bool, parentPID int) (<-chan struct{}, int, error) {

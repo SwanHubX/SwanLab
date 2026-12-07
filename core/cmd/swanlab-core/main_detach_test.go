@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -13,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/portinfo"
 	"github.com/swanhubx/swanlab/core/internal/pkg/record"
 	"github.com/swanhubx/swanlab/core/internal/store"
+	"github.com/swanhubx/swanlab/core/internal/transport/http1"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	columnv1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/column/v1"
 	datav1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/data/v1"
@@ -63,13 +62,6 @@ func waitForPortInfo(t *testing.T, portFile string, doneCh <-chan int) portinfo.
 	}
 }
 
-func grpcTarget(info portinfo.Info) string {
-	if info.UnixPath != "" {
-		return "unix://" + info.UnixPath
-	}
-	return fmt.Sprintf("127.0.0.1:%d", info.SockPort)
-}
-
 func TestRunRejectsNegativeIdleTimeout(t *testing.T) {
 	code := run([]string{"--listen", "tcp://127.0.0.1:0", "--idle-timeout", "-1s"})
 	if code != exitUsageError {
@@ -111,16 +103,13 @@ func TestRunDetachedExitsBusyWhenPortFileServed(t *testing.T) {
 	}()
 
 	info := waitForPortInfo(t, portFile, doneCh)
-	conn, err := grpc.NewClient(grpcTarget(info), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
+	cli := dialPortInfoHTTP(t, info)
 
-	client := corev1.NewCoreServiceClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, spinErr := client.SpinupService(ctx, &corev1.SpinupServiceRequest{}); spinErr != nil {
+	if _, spinErr := callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
+		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+	); spinErr != nil {
 		t.Fatalf("SpinupService: %v", spinErr)
 	}
 
@@ -129,7 +118,9 @@ func TestRunDetachedExitsBusyWhenPortFileServed(t *testing.T) {
 		t.Fatalf("second core exit code = %d, want %d", secondCode, exitEndpointBusy)
 	}
 
-	if _, tdErr := client.TeardownService(ctx, &corev1.TeardownServiceRequest{}); tdErr != nil {
+	if _, tdErr := callMainHTTP[corev1.TeardownServiceRequest, corev1.TeardownServiceResponse](
+		ctx, cli, http1.CoreServicePrefix+"TeardownService", &corev1.TeardownServiceRequest{},
+	); tdErr != nil {
 		t.Fatalf("TeardownService: %v", tdErr)
 	}
 	select {
@@ -275,54 +266,53 @@ func TestRunDetachedDisconnectCleansSessionAndExitsIdle(t *testing.T) {
 	}()
 
 	info := waitForPortInfo(t, portFile, doneCh)
-	conn, err := grpc.NewClient(grpcTarget(info), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
+	cli := dialPortInfoHTTP(t, info)
 
-	client := corev1.NewCoreServiceClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, spinErr := client.SpinupService(ctx, &corev1.SpinupServiceRequest{}); spinErr != nil {
-		_ = conn.Close()
+	if _, spinErr := callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
+		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+	); spinErr != nil {
 		t.Fatalf("SpinupService: %v", spinErr)
 	}
 
-	startResp, startErr := client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
-		CoreSettings: &settingsv1.CoreSettings{
-			RunId:          runID,
-			RunDir:         runDir,
-			Mode:           settingsv1.CoreMode_CORE_MODE_LOCAL,
-			RecordBatch:    16,
-			RecordInterval: 0.05,
-			SaveSize:       1024,
-			SaveSplit:      1024,
-			SavePart:       1024,
-			SaveBatch:      16,
+	startResp, startErr := callMainHTTP[corev1.DeliverRunStartRequest, corev1.DeliverRunStartResponse](
+		ctx, cli, http1.CoreServicePrefix+"DeliverRunStart", &corev1.DeliverRunStartRequest{
+			CoreSettings: &settingsv1.CoreSettings{
+				RunId:          runID,
+				RunDir:         runDir,
+				Mode:           settingsv1.CoreMode_CORE_MODE_LOCAL,
+				RecordBatch:    16,
+				RecordInterval: 0.05,
+				SaveSize:       1024,
+				SaveSplit:      1024,
+				SavePart:       1024,
+				SaveBatch:      16,
+			},
+			StartRecord: &runv1.StartRecord{Id: runID, Project: "smoke"},
 		},
-		StartRecord: &runv1.StartRecord{Id: runID, Project: "smoke"},
-	})
+	)
 	if startErr != nil || !startResp.GetSuccess() {
-		_ = conn.Close()
 		t.Fatalf("DeliverRunStart resp=%v err=%v", startResp, startErr)
 	}
 
-	if _, upErr := client.UpsertScalars(ctx, &corev1.UpsertScalarsRequest{
-		SessionId: startResp.GetSessionId(),
-		Data: []*datav1.ScalarRecord{{
-			Key:   "loss",
-			Step:  1,
-			Type:  columnv1.ColumnType_COLUMN_TYPE_SCALAR,
-			Value: &datav1.ScalarValue{Number: 0.25},
-		}},
-	}); upErr != nil {
-		_ = conn.Close()
+	if _, upErr := callMainHTTP[corev1.UpsertScalarsRequest, emptypb.Empty](
+		ctx, cli, http1.CoreServicePrefix+"UpsertScalars", &corev1.UpsertScalarsRequest{
+			SessionId: startResp.GetSessionId(),
+			Data: []*datav1.ScalarRecord{{
+				Key:   "loss",
+				Step:  1,
+				Type:  columnv1.ColumnType_COLUMN_TYPE_SCALAR,
+				Value: &datav1.ScalarValue{Number: 0.25},
+			}},
+		},
+	); upErr != nil {
 		t.Fatalf("UpsertScalars: %v", upErr)
 	}
 
 	// 不调 finish/confirm 直接断开连接：Core 须先排空落盘该会话，再在空闲到期后退出。
-	if closeErr := conn.Close(); closeErr != nil {
-		t.Fatalf("conn.Close: %v", closeErr)
+	if closeErr := cli.Close(); closeErr != nil {
+		t.Fatalf("cli.Close: %v", closeErr)
 	}
 
 	select {
@@ -424,19 +414,18 @@ func TestRunDegradesWhenDiagnosticLogOpenFails(t *testing.T) {
 	}()
 
 	info := waitForPortInfo(t, portFile, doneCh)
-	conn, err := grpc.NewClient(grpcTarget(info), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
-	defer func() { _ = conn.Close() }()
+	cli := dialPortInfoHTTP(t, info)
 
-	client := corev1.NewCoreServiceClient(conn)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if _, spinErr := client.SpinupService(ctx, &corev1.SpinupServiceRequest{}); spinErr != nil {
+	if _, spinErr := callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
+		ctx, cli, http1.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+	); spinErr != nil {
 		t.Fatalf("SpinupService: %v", spinErr)
 	}
-	if _, tdErr := client.TeardownService(ctx, &corev1.TeardownServiceRequest{}); tdErr != nil {
+	if _, tdErr := callMainHTTP[corev1.TeardownServiceRequest, corev1.TeardownServiceResponse](
+		ctx, cli, http1.CoreServicePrefix+"TeardownService", &corev1.TeardownServiceRequest{},
+	); tdErr != nil {
 		t.Fatalf("TeardownService: %v", tdErr)
 	}
 

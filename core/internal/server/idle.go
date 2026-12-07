@@ -2,11 +2,11 @@ package server
 
 import (
 	"context"
+	"net"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"google.golang.org/grpc/stats"
 )
 
 // Timer 抽象空闲定时器句柄，便于测试注入可控定时器。
@@ -157,6 +157,7 @@ type connCtxKey struct{}
 
 type connState struct {
 	id     uint64
+	begun  atomic.Bool
 	closed atomic.Bool
 }
 
@@ -178,7 +179,7 @@ func IsConnClosed(ctx context.Context) bool {
 	return state.closed.Load()
 }
 
-// ConnTracker 实现 gRPC stats.Handler，用于统计传输层活跃连接并驱动 IdleMonitor。
+// ConnTracker 通过 net/http 连接钩子统计传输层活跃连接并驱动 IdleMonitor。
 type ConnTracker struct {
 	active atomic.Int64
 	nextID atomic.Uint64
@@ -186,21 +187,26 @@ type ConnTracker struct {
 	mu           sync.RWMutex
 	monitor      *IdleMonitor
 	onDisconnect func(uint64)
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]*connState
 }
 
 // NewConnTracker 创建连接追踪器。
 func NewConnTracker() *ConnTracker {
-	return &ConnTracker{}
+	return &ConnTracker{
+		conns: make(map[net.Conn]*connState),
+	}
 }
 
-// SetMonitor 绑定空闲监控器；应在 gRPC Serve 开始前设置。
+// SetMonitor 绑定空闲监控器；应在 HTTP Serve 开始前设置。
 func (t *ConnTracker) SetMonitor(m *IdleMonitor) {
 	t.mu.Lock()
 	t.monitor = m
 	t.mu.Unlock()
 }
 
-// SetOnDisconnect 注册连接断开回调；每条连接的 ConnEnd 最多触发一次。
+// SetOnDisconnect 注册连接断开回调；每条连接的 StateClosed 最多触发一次。
 func (t *ConnTracker) SetOnDisconnect(fn func(uint64)) {
 	t.mu.Lock()
 	t.onDisconnect = fn
@@ -212,45 +218,64 @@ func (t *ConnTracker) Active() int64 {
 	return t.active.Load()
 }
 
-// TagRPC 满足 stats.Handler 接口，连接追踪无需附加 RPC 上下文。
-func (t *ConnTracker) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
-	return ctx
+func (t *ConnTracker) ensureConnState(conn net.Conn) *connState {
+	t.connsMu.Lock()
+	defer t.connsMu.Unlock()
+	if t.conns == nil {
+		t.conns = make(map[net.Conn]*connState)
+	}
+	if state, ok := t.conns[conn]; ok {
+		return state
+	}
+	state := &connState{id: t.nextID.Add(1)}
+	t.conns[conn] = state
+	return state
 }
 
-// HandleRPC 满足 stats.Handler 接口，连接追踪只关心连接生命周期事件。
-func (t *ConnTracker) HandleRPC(context.Context, stats.RPCStats) {}
-
-// TagConn 为每条传输连接分配唯一 ID 并绑定幂等关闭标记。
-func (t *ConnTracker) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
-	return context.WithValue(ctx, connCtxKey{}, &connState{id: t.nextID.Add(1)})
+// ConnContext 为每条传输连接分配唯一 ID 并绑定幂等关闭标记，供 http.Server.ConnContext 使用。
+func (t *ConnTracker) ConnContext(ctx context.Context, conn net.Conn) context.Context {
+	if conn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, connCtxKey{}, t.ensureConnState(conn))
 }
 
-// HandleConn 统计连接建立与断开事件，并同步触发断连回调与 IdleMonitor。
-func (t *ConnTracker) HandleConn(ctx context.Context, st stats.ConnStats) {
-	switch st.(type) {
-	case *stats.ConnBegin:
-		t.active.Add(1)
-		if m := t.getMonitor(); m != nil {
-			m.OnConnBegin()
+// ConnState 统计连接建立与断开事件并触发断连回调与 IdleMonitor，供 http.Server.ConnState 使用。
+func (t *ConnTracker) ConnState(conn net.Conn, st http.ConnState) {
+	if conn == nil {
+		return
+	}
+	switch st {
+	case http.StateNew:
+		state := t.ensureConnState(conn)
+		if state.begun.CompareAndSwap(false, true) {
+			t.active.Add(1)
+			if m := t.getMonitor(); m != nil {
+				m.OnConnBegin()
+			}
 		}
-	case *stats.ConnEnd:
+	case http.StateClosed:
 		// 本地 UDS/回环连接断开后立即触发异步排空清理（不支持跨传输连接重连迁移）；
 		// 断连清理完成并移除会话后，客户端若用旧 session_id 重试 RPC 将明确返回 NotFound。
-		var connID uint64
-		if state, ok := ctx.Value(connCtxKey{}).(*connState); ok {
-			if !state.closed.CompareAndSwap(false, true) {
-				return
-			}
-			connID = state.id
+		t.connsMu.Lock()
+		state, ok := t.conns[conn]
+		if ok {
+			delete(t.conns, conn)
 		}
-		if connID != 0 {
+		t.connsMu.Unlock()
+		if !ok || state == nil || !state.closed.CompareAndSwap(false, true) {
+			return
+		}
+		if state.id != 0 {
 			if cb := t.getOnDisconnect(); cb != nil {
-				cb(connID)
+				cb(state.id)
 			}
 		}
-		t.active.Add(-1)
-		if m := t.getMonitor(); m != nil {
-			m.OnConnEnd()
+		if state.begun.Load() {
+			t.active.Add(-1)
+			if m := t.getMonitor(); m != nil {
+				m.OnConnEnd()
+			}
 		}
 	}
 }

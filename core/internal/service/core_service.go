@@ -1,9 +1,9 @@
-// Package service 提供 swanlab-core 的 gRPC 协议接入层实现。
+// Package service 提供 swanlab-core 的 RPC 协议接入层实现。
 //
 // 职责：
-// - 实现 gRPC 契约（CoreServiceServer），校验并解析 Protobuf 请求；
+// - 实现 CoreService / CoreSyncService 业务契约，校验请求参数；
 // - 拦截未就绪服务的业务调用，前置统一做状态检查；
-// - 将内部领域错误（manager）映射为标准的 gRPC 状态码（InvalidArgument、NotFound 等）；
+// - 将内部领域错误（manager / syncer）映射为规范 RPC 状态码（InvalidArgument、NotFound 等）；
 // - 将服务退出指令委派给 internal/server 控制器执行。
 package service
 
@@ -12,15 +12,13 @@ import (
 	"errors"
 	"sync"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/config"
 	"github.com/swanhubx/swanlab/core/internal/manager"
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
+	"github.com/swanhubx/swanlab/core/internal/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	columnv1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/column/v1"
@@ -49,10 +47,8 @@ type RunManager interface {
 	DisconnectSession(context.Context, string) error
 }
 
-// CoreService 实现生成的 CoreServiceServer 契约，作为 gRPC 请求的接入网关。
+// CoreService 实现 CoreService 的业务接入网关。
 type CoreService struct {
-	corev1.UnimplementedCoreServiceServer
-
 	controller *server.Controller
 	lifecycle  *server.Lifecycle
 	runs       RunManager
@@ -63,7 +59,7 @@ type CoreService struct {
 	cleanups  *disconnectPool
 }
 
-// NewCoreService 创建 gRPC 接入服务实例，关联服务生命周期控制器与 Run 会话管理器。
+// NewCoreService 创建 CoreService 接入服务实例，关联服务生命周期控制器与 Run 会话管理器。
 func NewCoreService(controller *server.Controller, runManager RunManager) *CoreService {
 	return &CoreService{
 		controller: controller,
@@ -75,17 +71,12 @@ func NewCoreService(controller *server.Controller, runManager RunManager) *CoreS
 	}
 }
 
-// Register 将当前服务注册到指定的 gRPC Server。
-func (s *CoreService) Register(g *grpc.Server) {
-	corev1.RegisterCoreServiceServer(g, s)
-}
-
 // requireReady 检查服务是否处于就绪状态，未就绪时返回 FailedPrecondition 错误。
 func (s *CoreService) requireReady() error {
 	if s.lifecycle.Ready() {
 		return nil
 	}
-	return status.Error(codes.FailedPrecondition, "service is not ready; call SpinupService first")
+	return rpcstatus.Error(rpcstatus.FailedPrecondition, "service is not ready; call SpinupService first")
 }
 
 // SpinupService 执行服务启动握手，将服务状态置为就绪（Ready）。
@@ -94,7 +85,7 @@ func (s *CoreService) SpinupService(
 	_ *corev1.SpinupServiceRequest,
 ) (*corev1.SpinupServiceResponse, error) {
 	if !s.lifecycle.Spinup() {
-		return nil, status.Error(codes.FailedPrecondition, "service is stopping or closed")
+		return nil, rpcstatus.Error(rpcstatus.FailedPrecondition, "service is stopping or closed")
 	}
 	return &corev1.SpinupServiceResponse{}, nil
 }
@@ -121,11 +112,11 @@ func (s *CoreService) DeliverRunStart(
 	}
 	record := req.GetStartRecord()
 	if record == nil {
-		return nil, status.Error(codes.InvalidArgument, "start_record must not be nil")
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "start_record must not be nil")
 	}
 	settings, err := settingsFromProto(req.GetCoreSettings())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	}
 	result, err := s.runs.DeliverRunStart(ctx, settings, record)
 	if err != nil {
@@ -133,11 +124,11 @@ func (s *CoreService) DeliverRunStart(
 	}
 	if result.Path == "" && settings.NormalizedMode() == config.ModeOnline && !settings.RecoverOnline {
 		s.cleanupDisconnectedSessions([]string{result.SessionID})
-		return nil, status.Error(codes.InvalidArgument, "project path is empty; online mode requires a path")
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "project path is empty; online mode requires a path")
 	}
 	if !s.bindSession(ctx, result.SessionID) {
 		s.cleanupDisconnectedSessions([]string{result.SessionID})
-		return nil, status.Error(codes.Canceled, "client connection closed during DeliverRunStart")
+		return nil, rpcstatus.Error(rpcstatus.Canceled, "client connection closed during DeliverRunStart")
 	}
 	return &corev1.DeliverRunStartResponse{
 		Success:          true,
@@ -311,7 +302,7 @@ func (s *CoreService) DeliverRunFinish(
 	}
 	record := req.GetFinishRecord()
 	if record == nil {
-		return nil, status.Error(codes.InvalidArgument, "finish_record must not be nil")
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "finish_record must not be nil")
 	}
 	if err := s.runs.DeliverRunFinish(ctx, req.GetSessionId(), record); err != nil {
 		if errors.Is(err, manager.ErrRunFailed) {
@@ -378,7 +369,7 @@ func (s *CoreService) ConfirmRunFinish(
 	}
 	if result.ReleaseFailed && result.Retryable {
 		// 可重试的释放失败返回 Unavailable；确定性失败仍返回 success=false。
-		return nil, status.Error(codes.Unavailable, message)
+		return nil, rpcstatus.Error(rpcstatus.Unavailable, message)
 	}
 	return &corev1.ConfirmRunFinishResponse{
 		Success: !result.ReleaseFailed,
@@ -386,49 +377,49 @@ func (s *CoreService) ConfirmRunFinish(
 	}, nil
 }
 
-// managerStatus 将 manager 层的领域错误转换为对应的 gRPC 状态码。
+// managerStatus 将 manager 层的领域错误转换为对应的 RPC 状态码。
 func managerStatus(err error) error {
 	switch {
 	case errors.Is(err, manager.ErrEmptySessionID):
-		return status.Error(codes.InvalidArgument, err.Error())
+		return rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	case errors.Is(err, manager.ErrSessionNotFound):
-		return status.Error(codes.NotFound, err.Error())
+		return rpcstatus.Error(rpcstatus.NotFound, err.Error())
 	case errors.Is(err, manager.ErrRunNotFinished):
-		return status.Error(codes.FailedPrecondition, err.Error())
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 	case errors.Is(err, manager.ErrRunFailed):
-		return status.Error(codes.FailedPrecondition, err.Error())
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 	case errors.Is(err, manager.ErrNotRunning):
-		return status.Error(codes.FailedPrecondition, err.Error())
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 	case errors.Is(err, manager.ErrStoreUnavailable):
 		// 本地存储已降级，无法落盘，按确定性失败处理，避免客户端重试。
-		return status.Error(codes.FailedPrecondition, err.Error())
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 	case errors.Is(err, manager.ErrOverloaded):
-		return status.Error(codes.ResourceExhausted, err.Error())
+		return rpcstatus.Error(rpcstatus.ResourceExhausted, err.Error())
 	case errors.Is(err, manager.ErrInvalidSettings), errors.Is(err, manager.ErrInvalidStartRecord),
 		errors.Is(err, manager.ErrInvalidFinishRecord), errors.Is(err, manager.ErrInvalidRecord),
 		errors.Is(err, manager.ErrRequestTooLarge):
-		return status.Error(codes.InvalidArgument, err.Error())
+		return rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	case errors.Is(err, client.ErrMissingAPIKey), errors.Is(err, client.ErrMissingAPIHost):
-		return status.Error(codes.InvalidArgument, err.Error())
+		return rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	case errors.Is(err, manager.ErrTooManySessions):
-		return status.Error(codes.ResourceExhausted, err.Error())
+		return rpcstatus.Error(rpcstatus.ResourceExhausted, err.Error())
 	case errors.Is(err, manager.ErrServerUnreachable):
-		return status.Error(codes.Unavailable, err.Error())
+		return rpcstatus.Error(rpcstatus.Unavailable, err.Error())
 	case client.IsAuthenticationError(err):
-		return status.Error(codes.Unauthenticated, err.Error())
+		return rpcstatus.Error(rpcstatus.Unauthenticated, err.Error())
 	case client.IsNotFound(err):
-		return status.Error(codes.NotFound, err.Error())
+		return rpcstatus.Error(rpcstatus.NotFound, err.Error())
 	case client.IsInvalidResponse(err):
 		// 云端响应不符合协议是服务端问题，不归为调用方参数错误。
-		return status.Error(codes.Internal, err.Error())
+		return rpcstatus.Error(rpcstatus.Internal, err.Error())
 	case client.IsRetryable(err):
-		return status.Error(codes.Unavailable, err.Error())
+		return rpcstatus.Error(rpcstatus.Unavailable, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
-		return status.Error(codes.DeadlineExceeded, err.Error())
+		return rpcstatus.Error(rpcstatus.DeadlineExceeded, err.Error())
 	case errors.Is(err, context.Canceled):
-		return status.Error(codes.Canceled, err.Error())
+		return rpcstatus.Error(rpcstatus.Canceled, err.Error())
 	default:
-		return status.Error(codes.Internal, err.Error())
+		return rpcstatus.Error(rpcstatus.Internal, err.Error())
 	}
 }
 

@@ -8,8 +8,22 @@ import (
 	"time"
 
 	"go.uber.org/goleak"
-	"google.golang.org/grpc"
 )
+
+type fakeStoppableServer struct {
+	shutdowns atomic.Int32
+	closes    atomic.Int32
+}
+
+func (f *fakeStoppableServer) Shutdown(context.Context) error {
+	f.shutdowns.Add(1)
+	return nil
+}
+
+func (f *fakeStoppableServer) Close() error {
+	f.closes.Add(1)
+	return nil
+}
 
 const testGrace = 2 * time.Second
 
@@ -18,8 +32,7 @@ func TestMain(m *testing.M) {
 }
 
 func TestControllerRunsShutdownHook(t *testing.T) {
-	g := grpc.NewServer()
-	ctrl := NewController(g, testGrace)
+	ctrl := NewController(&fakeStoppableServer{}, testGrace)
 	var calls atomic.Int32
 	ctrl.SetOnShutdown(func(ctx context.Context) error {
 		calls.Add(1)
@@ -43,8 +56,7 @@ func TestControllerRunsShutdownHook(t *testing.T) {
 // 控制器仍要进入 Stop 兜底，总耗时只受一个 grace 预算约束。
 func TestControllerShutdownSharesGraceWithHook(t *testing.T) {
 	const grace = 300 * time.Millisecond
-	g := grpc.NewServer()
-	ctrl := NewController(g, grace)
+	ctrl := NewController(&fakeStoppableServer{}, grace)
 	entered := make(chan struct{})
 	ctrl.SetOnShutdown(func(ctx context.Context) error {
 		close(entered)
@@ -70,8 +82,7 @@ func TestControllerShutdownSharesGraceWithHook(t *testing.T) {
 }
 
 func TestControllerShutdownIdempotent(t *testing.T) {
-	g := grpc.NewServer()
-	ctrl := NewController(g, testGrace)
+	ctrl := NewController(&fakeStoppableServer{}, testGrace)
 	ctrl.Shutdown("first")
 	ctrl.Shutdown("second")
 	select {
