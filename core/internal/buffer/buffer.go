@@ -493,9 +493,9 @@ func (t *Intake) admit(n int) {
 }
 
 // routeRecords 按记录类型拆出立即上传与延迟上传（SAVE_POLICY_END）的下标。
+// 延迟上传下标按需追加：常规训练没有 END 保存，不必预先分配。
 func routeRecords(records []*recordv1.Record) (immediate, deferred []int) {
 	immediate = make([]int, 0, len(records))
-	deferred = make([]int, 0, len(records))
 	for i, rec := range records {
 		switch {
 		case record.IsDeferredSave(rec):
