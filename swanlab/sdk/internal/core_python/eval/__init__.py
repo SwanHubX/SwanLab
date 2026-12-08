@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from .errors import EvalErrorCode, EvalServerRejection
 from .ids import EVAL_ID_PATTERN, is_valid_eval_id, new_eval_id
 from .queue import EvalQueue, QueueRecord
 from .revisions import RevisionCounter, RevisionStateError
@@ -15,6 +16,8 @@ from .transport import EvalTransport, RecordingTransport
 from .versioning import ensure_normalized_version, normalize_version
 
 __all__ = [
+    "EvalErrorCode",
+    "EvalServerRejection",
     "EVAL_ID_PATTERN",
     "new_eval_id",
     "is_valid_eval_id",

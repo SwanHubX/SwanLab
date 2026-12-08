@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from .errors import EvalServerRejection
 from .ids import is_valid_eval_id, new_eval_id
 from .queue import EvalQueue
 from .revisions import RevisionCounter
@@ -188,6 +189,27 @@ class EvalRun:
 
     # ---------------------------------------------------------------- transport
 
+    def resync_revision(self, server_revision: int) -> int:
+        """采纳服务端的修订号（``STALE_REVISION`` 之后的必经一步）。
+
+        本地水位落后时重试同一条只会再被拒一次，所以先把水位推到服务端之上并落盘，再重放。
+        返回新的本地修订号。
+        """
+        if server_revision < self._revisions.last_revision:
+            raise ValueError(
+                f"server revision {server_revision} is behind the local counter "
+                f"{self._revisions.last_revision}; refusing to move the watermark backwards"
+            )
+        self._revisions.adopt(server_revision)
+        self._revision_open = False
+        self._current_revision = server_revision
+        return self._revisions.last_revision
+
+    def reopen_revision(self) -> int:
+        """为该修订已收尾的情形打开一个更高的修订，并返回它的编号。"""
+        self._revision_open = False
+        return self._open_revision()
+
     def flush(self) -> int:
         """按序重放队列，返回成功发送的条数。
 
@@ -208,6 +230,10 @@ class EvalRun:
             except (ConnectionError, TimeoutError, OSError):
                 # 只把"网络类失败"当作可重试：记录保留，下次重放同一条。
                 return False
+            except EvalServerRejection as rejection:
+                # 三种拒绝的处置不同：刷新水位 / 换修订 / 直接失败。记录一律保留，由调用方按
+                # 处置结果决定何时重放——flush() 自己不去猜该不该改历史。
+                raise rejection
             # 其它异常（例如路由尚未实现）是配置/编程错误，必须让调用方看见，
             # 不能被"0 条已发送"悄悄吞掉；此时记录同样保留在盘上。
             sent += 1
