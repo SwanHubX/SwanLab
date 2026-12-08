@@ -170,3 +170,32 @@ def test_unexpected_error_surfaces_as_runtime_error():
     session = FakeSession([FakeResponse(500, {"status": 500, "message": "boom"})])
     with pytest.raises(RuntimeError, match="HTTP 500"):
         transport(session).finish({"eval_id": "0" * 32, "revision": 1, "status": "FINISHED"})
+
+
+def test_batch_409_with_a_codes_list_is_understood():
+    """`/samples` 是批量端点：一条 409 可能带多个码，取最不可恢复的那个。"""
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {
+                    "status": 409,
+                    "message": "mixed",
+                    "codes": ["STALE_REVISION", "REVISION_CLOSED"],
+                    "currentRevision": 9,
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(
+            {"eval_id": "1" * 32, "revision": 2, "sample_id": "q_1", "value": 0.5, "judged": "correct"}
+        )
+    # REVISION_CLOSED 比 STALE_REVISION 更需要换号，优先暴露它
+    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
+
+
+def test_unknown_codes_in_a_409_are_not_treated_as_known_rejections():
+    session = FakeSession([FakeResponse(409, {"status": 409, "message": "?", "code": "SOMETHING_ELSE"})])
+    with pytest.raises(RuntimeError, match="HTTP 409"):
+        transport(session).finish({"eval_id": "2" * 32, "revision": 1, "status": "FINISHED"})
