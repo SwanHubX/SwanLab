@@ -61,12 +61,13 @@ MARKS = {
 
 
 def render(report: VerifyReport, *, as_json: bool) -> None:
-    """输出报告：--json 输出结构化 JSON，只做鉴权时输出单行登录提示，否则输出终端面板。"""
+    """输出报告：--json 输出结构化 JSON；只做鉴权或鉴权没有通过时输出单行结果，否则输出终端面板。"""
     if as_json:
         click.echo(json.dumps({"ok": report.ok, **dataclasses.asdict(report)}, indent=2))
         return
-    if report.mode == "auth":
-        result = report.checks[0]
+    result = report.checks[0]
+    # 鉴权失败后其余检查都不会执行，带 --full 时同样只输出鉴权这一项的结果
+    if report.mode == "auth" or result.status == CheckStatus.FAIL:
         if result.status == CheckStatus.PASS:
             console.info(
                 "You are logged into", Text(report.web_host, style="blue"), "as", Text(report.username, "bold"), sep=" "

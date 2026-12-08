@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
@@ -41,7 +42,8 @@ API_HOST = "https://api.verify.test"
 WEB_HOST = "https://web.verify.test"
 STORAGE_HOST = "https://storage.verify.test"
 USERNAME = "alice"
-PROJECT = "swanlab-verify-20261207"
+# 探针实验所在的项目按当天日期命名
+PROJECT = f"swanlab-verify-{datetime.now():%Y%m%d}"
 PROJECT_CUID = "project-cuid"
 RUN_CUID = "run-cuid"
 API_KEY = "test-api-key"
@@ -431,10 +433,12 @@ def ctx(service) -> VerifyContext:
 
 class TestVerifyAuth:
     def test_not_logged_in(self):
-        result = invoke("--local")
+        # 鉴权失败后其余检查不会执行，带 --full 时同样只输出鉴权这一项的结果
+        for args in (("--local",), ("--local", "--full")):
+            result = invoke(*args)
 
-        assert result.exit_code == 1
-        assert "You are not logged in" in result.output
+            assert result.exit_code == 1
+            assert "You are not logged in" in result.output
 
     def test_login_status_is_reported_without_writing(self, service, netrc):
         result = invoke("--local")
