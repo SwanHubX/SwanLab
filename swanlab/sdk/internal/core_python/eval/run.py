@@ -74,6 +74,10 @@ class EvalRun:
 
         self._state: str = RUNNING
         self._samples = SampleRegistry()
+        # 修订（revision）是"一次完整摘要的快照"，不是"一条记录"。逐题判分挂到当前修订上，
+        # 由一次 log() 收尾；这样 House 侧才能区分"同一修订内的真冲突"与"更高修订的合法重评"。
+        self._revision_open: bool = False
+        self._current_revision: int = 0
         self._transport: EvalTransport = transport or RecordingTransport()
 
         import pathlib
@@ -107,6 +111,13 @@ class EvalRun:
         if self._state != RUNNING:
             raise RuntimeError(f"cannot {action} an evaluation that is already {self._state}")
 
+    def _open_revision(self) -> int:
+        """返回当前修订号；没有打开的修订时分配一个新的。"""
+        if not self._revision_open:
+            self._current_revision = self._revisions.next()
+            self._revision_open = True
+        return self._current_revision
+
     def log(self, *, score: float, correct: Optional[int] = None, total: Optional[int] = None) -> int:
         """上报一次完整摘要，返回本次修订号。
 
@@ -120,12 +131,21 @@ class EvalRun:
                 raise ValueError(f"correct/total must be non-negative, got {correct}/{total}")
             if correct > total:
                 raise ValueError(f"correct ({correct}) cannot exceed total ({total})")
-        revision = self._revisions.next()
+        revision = self._open_revision()
         self._queue.enqueue(
             "summary",
             revision,
-            {"score": score, "correct": correct, "total": total, "state": self._state},
+            {
+                "score": score,
+                "correct": correct,
+                "total": total,
+                "state": self._state,
+                # 一次 log() 提交的是"全部已知范围的完整摘要"，因此这次提交**结束**该修订：
+                # 读侧只在已完成修订里取最新，半份数据不能当比较基准。
+                "complete": True,
+            },
         )
+        self._revision_open = False
         return revision
 
     def log_sample(
@@ -139,7 +159,8 @@ class EvalRun:
         """上报一条逐题判分，返回它所属的修订号。"""
         self._ensure_running("log_sample")
         self._samples.register(sample_id)
-        revision = self._revisions.next()
+        # 逐题判分不独立成修订：它属于当前修订，直到一次 log() 把它收尾。
+        revision = self._open_revision()
         self._queue.enqueue(
             "sample",
             revision,
@@ -161,8 +182,9 @@ class EvalRun:
                 return
             raise RuntimeError(f"evaluation already finished as {self._state}, cannot become {status}")
         self._state = status
-        revision = self._revisions.next()
-        self._queue.enqueue("finish", revision, {"status": status})
+        revision = self._open_revision()
+        self._queue.enqueue("finish", revision, {"status": status, "complete": True})
+        self._revision_open = False
 
     # ---------------------------------------------------------------- transport
 
@@ -197,6 +219,14 @@ class EvalRun:
     @property
     def state(self) -> str:
         return self._state
+
+    @property
+    def current_revision(self) -> int:
+        return self._current_revision
+
+    @property
+    def revision_open(self) -> bool:
+        return self._revision_open
 
     @property
     def last_revision(self) -> int:
