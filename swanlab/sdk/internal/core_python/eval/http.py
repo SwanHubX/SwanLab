@@ -1,0 +1,143 @@
+"""评测上报的 HTTP 传输层。
+
+形状按 #swanlab-dev:#58 的定稿（2026-12-08），不新造风格：
+
+| 端点 | body |
+|---|---|
+| ``POST /projects/{u}/{p}/evals`` | ``{evalId, runId, step, checkpointId?, datasetKey?, datasetName?, datasetVersion, manifestDigest, targetSamples?, scoringRuleRef, metricId}`` |
+| ``POST /evals/{evalId}/summary`` | ``{revision, score, correct, incorrect, failed, unjudged, total}`` |
+| ``POST /evals/{evalId}/samples`` | ``{revision, samples:[{sampleId, value?, judged?, output?, reason?}]}`` |
+| ``POST /evals/{evalId}/finish`` | ``{revision, status}`` |
+
+错误响应是 ``{status, message, code}``（仓库 ``errCatch`` 的统一形状），三种 409 的码：
+
+- ``STALE_REVISION`` 额外带 ``currentRevision`` → 客户端 ``resync_revision()`` 后可一次成功；
+- ``DIGEST_MISMATCH`` 额外带 ``existingDigest`` → 内容寻址冲突，重试无意义；
+- ``REVISION_CLOSED`` 不带水位 → 换更高的修订号。
+
+这一层只做"把一条队列记录变成一次请求"，不做重试（重试由 :meth:`EvalRun.flush` 的 ack 语义决定）。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from requests import Session
+
+from .errors import EvalErrorCode, EvalServerRejection
+
+# 队列里的 kind → 端点后缀（create 例外，它带项目路径）
+_ENDPOINT_SUFFIX = {
+    "summary": "summary",
+    "sample": "samples",
+    "finish": "finish",
+}
+
+
+class HttpEvalTransport:
+    """把队列记录发到 Server 的评测路由。
+
+    :param session: 已带好鉴权与重试策略的 ``requests.Session``
+    :param base_url: 例如 ``http://localhost:8000/api``
+    :param username: 项目所属用户名（``POST /projects/:u/:p/evals`` 需要）
+    :param project: 项目名
+    """
+
+    def __init__(
+        self,
+        session: Session,
+        base_url: str,
+        *,
+        username: str,
+        project: str,
+        timeout: float = 30.0,
+    ) -> None:
+        self._session = session
+        self._base = base_url.rstrip("/")
+        self._username = username
+        self._project = project
+        self._timeout = timeout
+        #: create 需要的、队列记录里没有的运行时上下文由调用方补齐
+        self._created: set[str] = set()
+
+    # ------------------------------------------------------------------ helpers
+
+    def _url(self, path: str) -> str:
+        return f"{self._base}/{path.lstrip('/')}"
+
+    def _handle(self, response: Any) -> dict[str, Any]:
+        """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。"""
+        if 200 <= response.status_code < 300:
+            try:
+                return response.json() or {}
+            except ValueError:
+                return {}
+        try:
+            body = response.json() or {}
+        except ValueError:
+            body = {}
+        code = body.get("code")
+        message = body.get("message") or f"HTTP {response.status_code}"
+        if response.status_code == 409 and code in {c.value for c in EvalErrorCode}:
+            raise EvalServerRejection(
+                EvalErrorCode(code),
+                server_revision=body.get("currentRevision"),
+                message=message,
+            )
+        raise RuntimeError(f"eval upload failed: HTTP {response.status_code} {message}")
+
+    # ------------------------------------------------------------------ actions
+
+    def create(self, payload: dict[str, Any]) -> None:
+        eval_id = payload["eval_id"]
+        body = {
+            "evalId": eval_id,
+            "runId": payload["run_id"],
+            "step": payload["step"],
+            "datasetKey": payload.get("dataset_key"),
+            "datasetName": payload.get("dataset_name"),
+            "datasetVersion": payload["dataset_version"],
+            "manifestDigest": payload["manifest_digest"],
+            "scoringRuleRef": payload["scoring_rule"],
+            "metricId": payload["metric"],
+        }
+        if payload.get("checkpoint") is not None:
+            body["checkpointId"] = payload["checkpoint"]
+        if payload.get("total_samples") is not None:
+            body["targetSamples"] = payload["total_samples"]
+        url = self._url(f"projects/{self._username}/{self._project}/evals")
+        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+        self._created.add(eval_id)
+
+    def log_summary(self, payload: dict[str, Any]) -> None:
+        body = {
+            "revision": payload["revision"],
+            "score": payload["score"],
+            "correct": payload["correct"],
+            "incorrect": payload["incorrect"],
+            "failed": payload["failed"],
+            "unjudged": payload["unjudged"],
+            "total": payload["total"],
+        }
+        url = self._url(f"evals/{payload['eval_id']}/summary")
+        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+
+    def log_sample(self, payload: dict[str, Any]) -> None:
+        sample = {
+            "sampleId": payload["sample_id"],
+            "value": payload.get("value"),
+            "judged": payload.get("judged"),
+            "output": payload.get("output"),
+            "reason": payload.get("reason"),
+        }
+        body = {"revision": payload["revision"], "samples": [sample]}
+        url = self._url(f"evals/{payload['eval_id']}/samples")
+        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+
+    def finish(self, payload: dict[str, Any]) -> None:
+        body = {"revision": payload["revision"], "status": payload["status"]}
+        url = self._url(f"evals/{payload['eval_id']}/finish")
+        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+
+
+__all__ = ["HttpEvalTransport"]

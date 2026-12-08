@@ -1,0 +1,172 @@
+"""HTTP 传输层：把队列记录翻译成 #58 定稿的请求形状，并把 409 翻译成可处置的异常。
+
+用假 Session，不产生网络请求。
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from swanlab.sdk.internal.core_python.eval import EvalErrorCode, EvalServerRejection
+from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
+
+
+class FakeResponse:
+    def __init__(self, status_code=200, body=None):
+        self.status_code = status_code
+        self._body = body if body is not None else {}
+
+    def json(self):
+        return self._body
+
+
+class FakeSession:
+    def __init__(self, responses=None):
+        self.calls: list[tuple[str, dict]] = []
+        self._responses = list(responses or [])
+
+    def post(self, url, json=None, timeout=None):  # noqa: A002 - requests 的签名
+        self.calls.append((url, json or {}))
+        return self._responses.pop(0) if self._responses else FakeResponse(200)
+
+
+def transport(session):
+    return HttpEvalTransport(session, "http://localhost:8000/api", username="alice", project="mnist", timeout=5)
+
+
+def create_payload(**over):
+    payload = {
+        "kind": "create",
+        "eval_id": "a" * 32,
+        "revision": 0,
+        "run_id": "run_cuid",
+        "step": 1000,
+        "dataset": "mnist",
+        "dataset_key": "ds_cuid",
+        "dataset_name": "mnist",
+        "dataset_version": "v1",
+        "manifest_digest": "f" * 64,
+        "scoring_rule": "exact_match@v1",
+        "metric": "accuracy",
+        "checkpoint": None,
+        "total_samples": 100,
+    }
+    payload.update(over)
+    return payload
+
+
+def test_create_posts_to_project_scoped_route():
+    session = FakeSession()
+    transport(session).create(create_payload())
+    url, body = session.calls[0]
+    assert url == "http://localhost:8000/api/projects/alice/mnist/evals"
+    assert body["evalId"] == "a" * 32
+    assert body["datasetKey"] == "ds_cuid"
+    assert body["manifestDigest"] == "f" * 64
+    assert body["targetSamples"] == 100
+    assert "checkpointId" not in body  # 可空字段不出现
+
+
+def test_summary_sends_class_counts_verbatim():
+    session = FakeSession()
+    transport(session).log_summary(
+        {
+            "eval_id": "b" * 32,
+            "revision": 3,
+            "score": 0.82,
+            "correct": 78,
+            "incorrect": 18,
+            "failed": 3,
+            "unjudged": 1,
+            "total": 96,
+        }
+    )
+    url, body = session.calls[0]
+    assert url == "http://localhost:8000/api/evals/" + "b" * 32 + "/summary"
+    assert body == {
+        "revision": 3,
+        "score": 0.82,
+        "correct": 78,
+        "incorrect": 18,
+        "failed": 3,
+        "unjudged": 1,
+        "total": 96,
+    }
+
+
+def test_sample_is_sent_as_a_batch_of_one():
+    session = FakeSession()
+    transport(session).log_sample(
+        {
+            "eval_id": "c" * 32,
+            "revision": 4,
+            "sample_id": "q_001",
+            "value": 0.9,
+            "judged": "correct",
+            "output": "cat",
+            "reason": None,
+        }
+    )
+    url, body = session.calls[0]
+    assert url.endswith("/samples")
+    assert body["revision"] == 4
+    assert body["samples"] == [
+        {"sampleId": "q_001", "value": 0.9, "judged": "correct", "output": "cat", "reason": None}
+    ]
+
+
+def test_finish_sends_status():
+    session = FakeSession()
+    transport(session).finish({"eval_id": "d" * 32, "revision": 5, "status": "FINISHED"})
+    url, body = session.calls[0]
+    assert url.endswith("/finish")
+    assert body == {"revision": 5, "status": "FINISHED"}
+
+
+def test_stale_revision_becomes_a_rejection_carrying_the_watermark():
+    session = FakeSession(
+        [FakeResponse(409, {"status": 409, "code": "STALE_REVISION", "message": "stale", "currentRevision": 7})]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_summary(
+            {
+                "eval_id": "e" * 32,
+                "revision": 2,
+                "score": 0.5,
+                "correct": 1,
+                "incorrect": 0,
+                "failed": 0,
+                "unjudged": 0,
+                "total": 1,
+            }
+        )
+    assert excinfo.value.code is EvalErrorCode.STALE_REVISION
+    assert excinfo.value.server_revision == 7
+
+
+def test_revision_closed_is_distinguishable_and_carries_no_watermark():
+    session = FakeSession([FakeResponse(409, {"status": 409, "code": "REVISION_CLOSED", "message": "closed"})])
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish({"eval_id": "f" * 32, "revision": 9, "status": "FINISHED"})
+    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
+    assert excinfo.value.server_revision is None
+
+
+def test_digest_mismatch_is_terminal():
+    session = FakeSession(
+        [
+            FakeResponse(
+                409, {"status": 409, "code": "DIGEST_MISMATCH", "message": "changed", "existingDigest": "0" * 64}
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).create(create_payload(manifest_digest="1" * 64))
+    assert excinfo.value.code is EvalErrorCode.DIGEST_MISMATCH
+    assert excinfo.value.retryable is False
+
+
+def test_unexpected_error_surfaces_as_runtime_error():
+    session = FakeSession([FakeResponse(500, {"status": 500, "message": "boom"})])
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        transport(session).finish({"eval_id": "0" * 32, "revision": 1, "status": "FINISHED"})
