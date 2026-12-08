@@ -111,7 +111,15 @@ def test_sample_is_sent_as_a_batch_of_one():
     url, body = session.calls[0]
     assert url.endswith("/samples")
     assert body["revision"] == 4
-    assert body["samples"] == [{"sampleId": "q_001", "metric": "accuracy", "value": 0.9, "judged": "correct"}]
+    assert body["samples"] == [
+        {
+            "sampleId": "q_001",
+            "metric": "accuracy",
+            "value": 0.9,
+            "judged": "correct",
+            "output": "cat",
+        }
+    ]
 
 
 def test_finish_sends_status():
@@ -233,4 +241,5 @@ def test_sample_payload_carries_metric_and_drops_fields_the_schema_rejects():
         }
     )
     sample = session.calls[0][1]["samples"][0]
-    assert set(sample) == {"sampleId", "metric", "value", "judged"}
+    # output/reason 现在随样本走（schema 已定会加这两个键）；空值仍然不发键
+    assert set(sample) == {"sampleId", "metric", "value", "judged", "output", "reason"}
