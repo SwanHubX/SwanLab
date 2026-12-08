@@ -245,12 +245,14 @@ def test_sample_payload_carries_metric_and_drops_fields_the_schema_rejects():
     assert set(sample) == {"sampleId", "metric", "value", "judged", "output", "reason"}
 
 
-def test_free_text_is_truncated_not_dropped():
-    """超限截断后仍然发送：诊断文本被截断有用，丢掉整条样本会丢分数。"""
-    from swanlab.sdk.internal.core_python.eval.http import FREE_TEXT_LIMIT
+def test_transport_passes_free_text_through_unchanged():
+    """传输层不再裁切自由文本：超长文本在调用点就被拒绝，这里原样透传。
 
+    若仍有超长记录到达（旧版本队列、外部写入），原样发出并让服务端 400 暴露，好过静默发出
+    一个"变短但看起来正常"的版本。
+    """
     session = FakeSession()
-    long_text = "x" * (FREE_TEXT_LIMIT + 500)
+    text = "x" * 5000
     transport(session).log_sample(
         {
             "eval_id": "8" * 32,
@@ -259,14 +261,10 @@ def test_free_text_is_truncated_not_dropped():
             "metric": "accuracy",
             "value": 0.5,
             "judged": "incorrect",
-            "output": long_text,
-            "reason": "short reason",
+            "output": text,
         }
     )
-    sample = session.calls[0][1]["samples"][0]
-    assert len(sample["output"]) <= FREE_TEXT_LIMIT
-    assert sample["output"]  # 仍然发了内容，不是空串也不是被丢掉
-    assert sample["reason"] == "short reason"
+    assert session.calls[0][1]["samples"][0]["output"] == text
 
 
 def test_empty_free_text_is_omitted_entirely():
