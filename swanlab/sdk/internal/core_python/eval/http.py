@@ -74,6 +74,14 @@ class HttpEvalTransport:
     def _url(self, path: str) -> str:
         return f"{self._base}/{path.lstrip('/')}"
 
+    def _eval_path(self, eval_id: str, action: str) -> str:
+        """评测相关端点**都是项目作用域的**（``/projects/:u/:p/evals/...``）。
+
+        卡片上曾写成 ``/evals/:evalId/...``，但 Server 的路由挂在 ``projects`` 这个 Router 下
+        （``server/router.js`` 的 ``/:projname/evals/:evalId/...``），少了项目段就是 Koa 默认 404。
+        """
+        return f"projects/{self._username}/{self._project}/evals/{eval_id}/{action}"
+
     def _post(self, url: str, body: dict[str, Any]) -> Any:
         return self._session.post(url, json=body, headers=self._headers or None, timeout=self._timeout)
 
@@ -141,16 +149,17 @@ class HttpEvalTransport:
         self._created.add(eval_id)
 
     def log_summary(self, payload: dict[str, Any]) -> None:
+        # 注意：Server 的 summary schema 是严格对象（未知键 400，实测 "body.score" is not allowed），
+        # 它只推进水位——分数由 House 从逐题明细聚合，这里不送 score。
         body = {
             "revision": payload["revision"],
-            "score": payload["score"],
             "correct": payload["correct"],
             "incorrect": payload["incorrect"],
             "failed": payload["failed"],
             "unjudged": payload["unjudged"],
             "total": payload["total"],
         }
-        url = self._url(f"evals/{payload['eval_id']}/summary")
+        url = self._url(self._eval_path(payload["eval_id"], "summary"))
         self._handle(self._post(url, body))
 
     def log_sample(self, payload: dict[str, Any]) -> None:
@@ -171,12 +180,12 @@ class HttpEvalTransport:
         if payload.get("reason"):
             sample["reason"] = payload["reason"]
         body = {"revision": payload["revision"], "samples": [sample]}
-        url = self._url(f"evals/{payload['eval_id']}/samples")
+        url = self._url(self._eval_path(payload["eval_id"], "samples"))
         self._handle(self._post(url, body))
 
     def finish(self, payload: dict[str, Any]) -> None:
         body = {"revision": payload["revision"], "status": payload["status"]}
-        url = self._url(f"evals/{payload['eval_id']}/finish")
+        url = self._url(self._eval_path(payload["eval_id"], "finish"))
         self._handle(self._post(url, body))
 
 
