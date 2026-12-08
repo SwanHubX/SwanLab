@@ -709,12 +709,16 @@ class TestFinishRevisionIsNeverBehind:
         same_rev = [r for r in records if r.revision == finish.revision]
         assert [r.kind for r in same_rev][-1] == "finish"
 
-    def test_finish_right_after_a_summary_still_advances(self, tmp_path):
+    def test_finish_right_after_a_summary_seals_that_same_revision(self, tmp_path):
+        """与 `==` 幂等规则一致：封的是承载数据的那个修订，不是新号。
+
+        另开新号会让"样本在修订 N、封口标记 N+1 已完成"，House 读侧按最新已完成修订取样本就会取空。
+        """
         run = self._run(tmp_path)
         summary_revision = run.log(score=0.5, correct=1, incorrect=0)
         run.finish()
         finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
-        assert finish.revision > summary_revision
+        assert finish.revision == summary_revision
 
 
 class TestFreeTextLimitRejectsInsteadOfTruncating:
@@ -749,3 +753,44 @@ class TestFreeTextLimitRejectsInsteadOfTruncating:
     def test_exactly_at_the_limit_is_accepted(self, tmp_path):
         run = self._run(tmp_path)
         assert run.log_sample(sample_id="q_1", value=0.5, judged="correct", output="x" * 4096) == 1
+
+
+class TestFinishSealsTheRevisionCarryingTheData:
+    """封口必须标记**承载数据的那个修订**，不能另开一个。
+
+    House 的读侧只认"最新已完成修订"，若样本写在修订 1、封口标记修订 2 已完成，
+    读侧按 2 去取样本会取到空——summary 永远是 `[]`（2026-12-08 实测定位）。
+    """
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_finish_after_a_summary_marks_the_same_revision(self, tmp_path):
+        run = self._run(tmp_path)
+        summary_revision = run.log(score=0.5, correct=1, incorrect=0)
+        run.finish()
+        finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
+        assert finish.revision == summary_revision
+
+    def test_finish_after_open_samples_marks_that_revision(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
+        sample_revision = run.current_revision
+        run.finish()
+        finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
+        assert finish.revision == sample_revision
+
+    def test_no_revision_used_yet_still_opens_one(self, tmp_path):
+        run = self._run(tmp_path)
+        run.finish()  # 没有任何上报，也要有一个可封口的修订
+        finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
+        assert finish.revision == 1
