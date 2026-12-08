@@ -101,6 +101,7 @@ def test_sample_is_sent_as_a_batch_of_one():
             "eval_id": "c" * 32,
             "revision": 4,
             "sample_id": "q_001",
+            "metric": "accuracy",
             "value": 0.9,
             "judged": "correct",
             "output": "cat",
@@ -110,9 +111,7 @@ def test_sample_is_sent_as_a_batch_of_one():
     url, body = session.calls[0]
     assert url.endswith("/samples")
     assert body["revision"] == 4
-    assert body["samples"] == [
-        {"sampleId": "q_001", "value": 0.9, "judged": "correct", "output": "cat", "reason": None}
-    ]
+    assert body["samples"] == [{"sampleId": "q_001", "metric": "accuracy", "value": 0.9, "judged": "correct"}]
 
 
 def test_finish_sends_status():
@@ -189,7 +188,14 @@ def test_batch_409_with_a_codes_list_is_understood():
     )
     with pytest.raises(EvalServerRejection) as excinfo:
         transport(session).log_sample(
-            {"eval_id": "1" * 32, "revision": 2, "sample_id": "q_1", "value": 0.5, "judged": "correct"}
+            {
+                "eval_id": "1" * 32,
+                "revision": 2,
+                "sample_id": "q_1",
+                "metric": "accuracy",
+                "value": 0.5,
+                "judged": "correct",
+            }
         )
     # REVISION_CLOSED 比 STALE_REVISION 更需要换号，优先暴露它
     assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
@@ -199,3 +205,32 @@ def test_unknown_codes_in_a_409_are_not_treated_as_known_rejections():
     session = FakeSession([FakeResponse(409, {"status": 409, "message": "?", "code": "SOMETHING_ELSE"})])
     with pytest.raises(RuntimeError, match="HTTP 409"):
         transport(session).finish({"eval_id": "2" * 32, "revision": 1, "status": "FINISHED"})
+
+
+def test_absent_dataset_fields_are_omitted_not_sent_as_null():
+    """服务端用 Joi：`J.string()` 收到显式 null 会 400（"datasetKey must be a string"）。"""
+    session = FakeSession()
+    payload = create_payload(dataset_key=None, dataset_name=None)
+    transport(session).create(payload)
+    body = session.calls[0][1]
+    assert "datasetKey" not in body
+    assert "datasetName" not in body
+
+
+def test_sample_payload_carries_metric_and_drops_fields_the_schema_rejects():
+    """samples 的 schema 只接受 sampleId/metric/value/judged；metric 必填。"""
+    session = FakeSession()
+    transport(session).log_sample(
+        {
+            "eval_id": "9" * 32,
+            "revision": 1,
+            "sample_id": "q_1",
+            "metric": "accuracy",
+            "value": 0.5,
+            "judged": "correct",
+            "output": "cat",
+            "reason": "exact",
+        }
+    )
+    sample = session.calls[0][1]["samples"][0]
+    assert set(sample) == {"sampleId", "metric", "value", "judged"}
