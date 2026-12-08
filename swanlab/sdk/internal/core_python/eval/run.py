@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from .errors import EvalServerRejection
-from .ids import is_valid_eval_id, new_eval_id
+from .ids import is_valid_eval_id, is_valid_manifest_digest, new_eval_id
 from .queue import EvalQueue
 from .refs import ensure_metric_id, ensure_scoring_rule_ref
 from .revisions import RevisionCounter
@@ -76,6 +76,9 @@ class EvalRun:
         self.dataset_key = dataset_key
         # manifestDigest 由打包方（SDK）给出：House 用它做 datasetVersionId（内容寻址）。
         # v1 由调用方提供或由 dataset 打包流程产生；没有打包流程时不允许静默编造一个。
+        # 与服务端同一条正则：64 位小写 hex，本地先挡住，不必等一次往返。
+        if manifest_digest is not None and not is_valid_manifest_digest(manifest_digest):
+            raise ValueError(f"manifest_digest must be 64 lowercase hex characters, got {manifest_digest!r}")
         self.manifest_digest = manifest_digest
 
         self._state: str = RUNNING
@@ -84,6 +87,8 @@ class EvalRun:
         # 由一次 log() 收尾；这样 House 侧才能区分"同一修订内的真冲突"与"更高修订的合法重评"。
         self._revision_open: bool = False
         self._current_revision: int = 0
+        #: 因 STALE_REVISION 被丢弃的过期记录数（不静默：它说明本地水位曾落后于服务端）
+        self.stale_dropped: int = 0
         self._transport: EvalTransport = transport or RecordingTransport()
 
         import pathlib
@@ -266,11 +271,16 @@ class EvalRun:
 
     # ---------------------------------------------------------------- transport
 
-    def resync_revision(self, server_revision: int) -> int:
+    def resync_revision(self, server_revision: int, *, drop_stale: bool = True) -> int:
         """采纳服务端的修订号（``STALE_REVISION`` 之后的必经一步）。
 
-        本地水位落后时重试同一条只会再被拒一次，所以先把水位推到服务端之上并落盘，再重放。
-        返回新的本地修订号。
+        **重放同一条记录是行不通的**：``STALE_REVISION`` 的含义是"你要写的号小于服务端水位"，
+        把水位采纳到本地之后，那条记录仍然是"更小的号"，再发一次只会再被拒一次——原地循环。
+        所以默认处置是**丢弃这条过期记录**（它的内容已被更新的修订取代），并记入
+        :attr:`stale_dropped`。
+
+        :param server_revision: 服务端当前水位（``currentRevision``）
+        :param drop_stale: 是否把队列里所有"号小于新水位"的记录清掉；关掉它只是为了排查
         """
         if server_revision < self._revisions.last_revision:
             raise ValueError(
@@ -280,7 +290,22 @@ class EvalRun:
         self._revisions.adopt(server_revision)
         self._revision_open = False
         self._current_revision = server_revision
+        if drop_stale:
+            self._drop_records_below(server_revision)
         return self._revisions.last_revision
+
+    def _drop_records_below(self, revision: int) -> int:
+        """删掉队列里修订号小于 ``revision`` 的记录（create 除外），返回删除条数。"""
+        kept = []
+        dropped = 0
+        for record in self._queue.pending():
+            if record.kind != "create" and record.revision < revision:
+                dropped += 1
+                continue
+            kept.append(record)
+        self._queue._rewrite(kept)  # noqa: SLF001 - 同一个模块的队列内务
+        self.stale_dropped += dropped
+        return dropped
 
     def reopen_revision(self) -> int:
         """为该修订已收尾的情形打开一个更高的修订，并返回它的编号。"""
