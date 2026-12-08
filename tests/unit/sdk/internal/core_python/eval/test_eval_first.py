@@ -372,3 +372,74 @@ class TestCompletedRevisionIsClosed:
         first = run.log(score=0.5)
         sample_revision = run.log_sample(sample_id="q_1", correct=True)
         assert sample_revision > first
+
+
+class TestServerRejections:
+    """三种 409 的处置完全不同，client 必须能区分而不是一律重试。
+
+    对应 House/路由约定的 `STALE_REVISION` / `REVISION_CLOSED` / `DIGEST_MISMATCH`。
+    """
+
+    def _run(self, tmp_path, transport):
+        return EvalRun(
+            run_id="run-1",
+            step=1000,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=transport,
+        )
+
+    def test_stale_revision_requires_resync_not_retry(self, tmp_path):
+        from swanlab.sdk.internal.core_python.eval import EvalErrorCode, EvalServerRejection
+
+        class Stale(RecordingTransport):
+            def create(self, payload):
+                raise EvalServerRejection(EvalErrorCode.STALE_REVISION, server_revision=7)
+
+        run = self._run(tmp_path, Stale())
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        assert excinfo.value.code is EvalErrorCode.STALE_REVISION
+        assert run.pending == 1  # 记录保留
+        # 重同步后重放同一条就能过
+        assert run.resync_revision(7) == 7
+        assert run.log(score=0.5) == 8
+
+    def test_resync_refuses_to_move_the_watermark_backwards(self, tmp_path):
+        run = self._run(tmp_path, RecordingTransport())
+        run.log(score=0.1)
+        run.log(score=0.2)
+        with pytest.raises(ValueError, match="behind the local counter"):
+            run.resync_revision(1)
+
+    def test_revision_closed_opens_a_higher_revision(self, tmp_path):
+        run = self._run(tmp_path, RecordingTransport())
+        first = run.log(score=0.5)
+        assert run.revision_open is False
+        assert run.reopen_revision() == first + 1
+
+    def test_digest_mismatch_is_terminal(self, tmp_path):
+        from swanlab.sdk.internal.core_python.eval import EvalErrorCode, EvalServerRejection
+
+        class Mismatch(RecordingTransport):
+            def create(self, payload):
+                raise EvalServerRejection(EvalErrorCode.DIGEST_MISMATCH)
+
+        run = self._run(tmp_path, Mismatch())
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        assert excinfo.value.code is EvalErrorCode.DIGEST_MISMATCH
+        assert excinfo.value.retryable is False
+        assert run.pending == 1  # 记录仍在，但重试没有意义——由调用方决定是否放弃
+
+    def test_network_error_is_still_retryable_and_quiet(self, tmp_path):
+        class Offline(RecordingTransport):
+            def create(self, payload):
+                raise ConnectionError("offline")
+
+        run = self._run(tmp_path, Offline())
+        assert run.flush() == 0  # 网络错误不算失败，记录保留
+        assert run.pending == 1
