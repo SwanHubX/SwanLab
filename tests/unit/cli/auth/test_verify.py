@@ -5,9 +5,11 @@
 @description: swanlab verify 命令的鉴权、全链路检查与输出测试
 """
 
+import builtins
 import dataclasses
 import json
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -432,13 +434,20 @@ def ctx(service) -> VerifyContext:
 
 
 class TestVerifyAuth:
-    def test_not_logged_in(self):
+    def test_not_logged_in(self, tmp_path, monkeypatch):
         # 鉴权失败后其余检查不会执行，带 --full 时同样只输出鉴权这一项的结果
-        for args in (("--local",), ("--local", "--full")):
+        # 不带 --local 时读取用户目录里的凭证，用户目录由 SWANLAB_ROOT 指定，测试不读取真实的用户目录
+        monkeypatch.setenv("SWANLAB_ROOT", str(tmp_path))
+        for args, login_command in (
+            (("--local",), "swanlab login --local"),
+            (("--local", "--full"), "swanlab login --local"),
+            ((), "swanlab login"),
+        ):
             result = invoke(*args)
 
             assert result.exit_code == 1
-            assert "You are not logged in" in result.output
+            # --local 的凭证在当前目录，提示里的登录命令也要带 --local
+            assert f"You are not logged in. Use `{login_command}` to login." in result.output
 
     def test_login_status_is_reported_without_writing(self, service, netrc):
         result = invoke("--local")
@@ -453,7 +462,7 @@ class TestVerifyAuth:
 
         assert result.exit_code == 1
         assert "HTTP 401" in result.output
-        assert "swanlab login --relogin" in result.output
+        assert "swanlab login --local --relogin" in result.output
 
     def test_unreachable_host(self, netrc):
         with responses.RequestsMock() as rsps:
@@ -499,6 +508,13 @@ class TestVerifyFull:
         # 终端日志里包含探针打印的那一行
         token = service.profile["config"]["verify_token"]["value"]
         assert f"[swanlab-verify] token={token}" in [log["message"] for log in service.logs]
+
+    def test_latency_is_right_aligned(self, service, netrc):
+        result = invoke("--local", "--full")
+
+        assert result.exit_code == 0, result.output
+        # 各项检查的耗时结束于同一列
+        assert len({line.index(" ms") for line in result.output.splitlines() if " ms" in line}) == 1
 
     def test_json_output_is_parseable(self, service, netrc):
         result = invoke("--local", "--full", "--json")
@@ -584,6 +600,59 @@ class TestVerifyFull:
         [finisher] = [thread for thread in threading.enumerate() if thread.name == "SwanLab·VerifyFinish"]
         finisher.join(timeout=60)
         assert service.run_state == "FINISHED"
+
+    def test_failed_write_with_stuck_upload_marks_crashed(self, service, netrc, tmp_path, monkeypatch):
+        # 写入阶段抛出异常，随后结束实验的上传一直失败
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        service.status["write"] = 500
+        real_print = builtins.print
+
+        def failing_print(*args, **kwargs):
+            if args and "[swanlab-verify]" in str(args[0]):
+                raise RuntimeError("simulated write failure")
+            real_print(*args, **kwargs)
+
+        monkeypatch.setattr(builtins, "print", failing_print)
+        ctx = make_ctx()
+
+        result = check_run_write(ctx, write_timeout=3)
+
+        assert (result.status, result.detail) == (CheckStatus.FAIL, "RuntimeError: simulated write failure")
+        assert ctx.run_path == ""
+        assert service.run_state == "CRASHED"
+        assert list(tmp_path.glob("swanlab-verify-*")) == []
+        service.status["write"] = 200
+        [finisher] = [thread for thread in threading.enumerate() if thread.name == "SwanLab·VerifyFinish"]
+        finisher.join(timeout=60)
+
+    def test_interrupt_while_waiting_for_upload_removes_run_dir(self, service, netrc, tmp_path, monkeypatch):
+        # 用户在等待上传完成时按下 Ctrl+C：KeyboardInterrupt 从 _finish_within 的等待处抛出
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        service.status["write"] = 500
+        real_wait = threading.Event.wait
+        waited_since = 0.0
+
+        def interrupted_wait(event, timeout=None):
+            nonlocal waited_since
+            in_finish_wait = sys._getframe(1).f_code.co_name == "_finish_within"
+            real_wait(event, timeout)
+            if not in_finish_wait:
+                return
+            # finish() 在重试上传上等待了三秒之后模拟按键
+            waited_since = waited_since or time.perf_counter()
+            if time.perf_counter() - waited_since > 3:
+                raise KeyboardInterrupt
+
+        monkeypatch.setattr(threading.Event, "wait", interrupted_wait)
+        ctx = make_ctx()
+
+        with pytest.raises(KeyboardInterrupt):
+            check_run_write(ctx, write_timeout=10)
+
+        assert list(tmp_path.glob("swanlab-verify-*")) == []
+        service.status["write"] = 200
+        [finisher] = [thread for thread in threading.enumerate() if thread.name == "SwanLab·VerifyFinish"]
+        finisher.join(timeout=60)
 
     def test_failed_run_write_skips_dependent_checks(self, service, netrc):
         service.status["experiment"] = 500

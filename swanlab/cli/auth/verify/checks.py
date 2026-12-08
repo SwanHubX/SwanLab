@@ -176,13 +176,15 @@ def _run_location(run_path: str) -> Tuple[str, str, str]:
 def check_auth(ctx: VerifyContext, local: bool) -> CheckResult:
     """读取本地保存的凭证并完成一次严格鉴权，产出的 Client 供后续检查复用。"""
     done = _done(check_auth, "Auth & Connectivity", CheckSeverity.FATAL)
+    # 带 --local 时凭证在当前目录的 .swanlab 下，提示里的登录命令也要带 --local，否则凭证写进用户目录
+    login_command = "swanlab login --local" if local else "swanlab login"
     nrc_path = sdk.cmd_utils.get_nrc_path(save="local" if local else "root")
     try:
         credentials = sdk.pkg.nrc.read(nrc_path) if nrc_path.exists() else None
     except OSError as e:
         return done(CheckStatus.FAIL, detail=str(e))
     if credentials is None:
-        return done(CheckStatus.FAIL, detail="You are not logged in. Use `swanlab login` to login.")
+        return done(CheckStatus.FAIL, detail=f"You are not logged in. Use `{login_command}` to login.")
     api_key, ctx.api_host, ctx.web_host = credentials
     try:
         # 鉴权期间的 SDK 日志降级为 debug，终端只保留当前检查项给出的归因
@@ -191,7 +193,7 @@ def check_auth(ctx: VerifyContext, local: bool) -> CheckResult:
         status = _status_of(e.__cause__)
         if status in (401, 403):
             detail = f"HTTP {status}"
-            hint = "The API key is invalid or has expired. Run `swanlab login --relogin` to sign in again."
+            hint = f"The API key is invalid or has expired. Run `{login_command} --relogin` to sign in again."
         elif status is not None:
             detail = f"HTTP {status}"
             hint = "The gateway or authentication service responded abnormally."
@@ -289,6 +291,16 @@ def _finish_within(seconds: float, **finish_kwargs: Any) -> bool:
     return True
 
 
+def _mark_crashed(ctx: VerifyContext) -> None:
+    """SDK 来不及上报终态，直接把探针实验标记为 CRASHED；依赖回读的检查随之跳过。"""
+    username, project, run_ref = _run_location(ctx.run_path)
+    ctx.run_path = ""
+    with sdk.pkg.safe.block(message="Failed to mark the probe experiment as crashed"):
+        _require_client(ctx).put(
+            f"/project/{username}/{project}/runs/{run_ref}/state", data={"state": "CRASHED"}, log_error=False
+        )
+
+
 def check_run_write(ctx: VerifyContext, write_timeout: float = WRITE_TIMEOUT) -> CheckResult:
     """经由公开 SDK 写入一次极简的真实实验，覆盖 config、标量、嵌套字典、媒体、直方图与终端日志。"""
     done = _done(check_run_write, "Run Write (SDK E2E)", CheckSeverity.REQUIRED)
@@ -305,6 +317,8 @@ def check_run_write(ctx: VerifyContext, write_timeout: float = WRITE_TIMEOUT) ->
     ctx.histogram_values = histogram.values if histogram is not None else None
     # 探针实验的运行目录放在临时目录里，验收结束后删除
     tmp_dir = tempfile.mkdtemp(prefix="swanlab-verify-")
+    # finish() 是否执行完成：没有完成时诊断日志文件仍然被 SDK 占用
+    finished = False
     try:
         run = swanlab.init(
             project=ctx.project,
@@ -349,22 +363,17 @@ def check_run_write(ctx: VerifyContext, write_timeout: float = WRITE_TIMEOUT) ->
             # 写入中途失败时也要结束 Run，释放全局实例；上传同样可能一直没有完成，所以这里也限时等待
             if swanlab.has_run():
                 with sdk.pkg.safe.block(message="Failed to finish the probe experiment"):
-                    _finish_within(
+                    finished = _finish_within(
                         write_timeout,
                         state="crashed",
                         error="swanlab verify failed to write the probe experiment",
                     )
+                if not finished:
+                    _mark_crashed(ctx)
             raise
-        if not _finish_within(write_timeout):
-            # SDK 来不及上报终态，这里直接把探针实验标记为 CRASHED；依赖回读的检查随之跳过
-            username, project, run_ref = _run_location(ctx.run_path)
-            ctx.run_path = ""
-            with sdk.pkg.safe.block(message="Failed to mark the probe experiment as crashed"):
-                _require_client(ctx).put(
-                    f"/project/{username}/{project}/runs/{run_ref}/state", data={"state": "CRASHED"}, log_error=False
-                )
-            # finish() 没有执行到收尾，诊断日志文件仍然被 SDK 占用，关闭之后才能删除运行目录
-            sdk.pkg.console.reset()
+        finished = _finish_within(write_timeout)
+        if not finished:
+            _mark_crashed(ctx)
             return done(
                 CheckStatus.FAIL,
                 detail=f"upload did not finish within {write_timeout:g} seconds",
@@ -381,6 +390,9 @@ def check_run_write(ctx: VerifyContext, write_timeout: float = WRITE_TIMEOUT) ->
             hint = "The online service did not accept the probe experiment. Check the SDK output above."
         return done(CheckStatus.FAIL, detail=f"{type(e).__name__}: {e}", hint=hint)
     finally:
+        # finish() 没有执行完成时诊断日志文件仍然被 SDK 占用，关闭之后才能删除运行目录
+        if not finished:
+            sdk.pkg.console.reset()
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return done(CheckStatus.PASS, detail=f"run_id={_run_location(ctx.run_path)[2]} (config/scalar/media)")
 
