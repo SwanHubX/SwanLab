@@ -43,6 +43,8 @@ class EvalRun:
         metric: str,
         checkpoint: Optional[str] = None,
         total_samples: Optional[int] = None,
+        dataset_key: Optional[str] = None,
+        manifest_digest: Optional[str] = None,
         eval_id: Optional[str] = None,
         state_dir: Any = None,
         transport: Optional[EvalTransport] = None,
@@ -71,6 +73,10 @@ class EvalRun:
         self.step = step
         self.checkpoint = checkpoint
         self.total_samples = total_samples
+        self.dataset_key = dataset_key
+        # manifestDigest 由打包方（SDK）给出：House 用它做 datasetVersionId（内容寻址）。
+        # v1 由调用方提供或由 dataset 打包流程产生；没有打包流程时不允许静默编造一个。
+        self.manifest_digest = manifest_digest
 
         self._state: str = RUNNING
         self._samples = SampleRegistry()
@@ -98,6 +104,9 @@ class EvalRun:
             "run_id": self.run_id,
             "step": self.step,
             "dataset": self.dataset,
+            "dataset_key": self.dataset_key,
+            "dataset_name": self.dataset,
+            "manifest_digest": self.manifest_digest,
             "dataset_version": self.dataset_version,
             "scoring_rule": self.scoring_rule,
             "metric": self.metric,
