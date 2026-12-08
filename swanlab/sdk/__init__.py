@@ -8,11 +8,11 @@
 from swanlab.sdk.internal.run.components.config import config
 
 from .cmd import utils as cmd_utils
+from .cmd.eval import create_eval
 from .cmd.init import init
 from .cmd.login import login, login_cli
 from .cmd.merge_callbacks import merge_callbacks
 from .cmd.merge_settings import merge_settings
-from .cmd.eval import create_eval
 from .cmd.require import require
 from .cmd.run import (
     async_log,
