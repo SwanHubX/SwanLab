@@ -190,6 +190,9 @@ class EvalRun:
         return revision
 
     JUDGED_VALUES = ("correct", "incorrect", "failed")
+    #: output/reason 的单字段上限（SwanArchitect 2026-12-08 定）。**超限直接拒绝，不截断**：
+    #: 截断版进库后"短了但看着正常"，日后再补完整版又会变成同一修订两行，SDK 替调用方决定不了。
+    FREE_TEXT_LIMIT = 4096
 
     def log_sample(
         self,
@@ -215,6 +218,7 @@ class EvalRun:
         """
         self._ensure_running("log_sample")
         self._validate_sample_shape(sample_id, value, judged)
+        self._validate_free_text(sample_id, output=output, reason=reason)
         self._samples.register(sample_id)
         # 逐题判分不独立成修订：它属于当前修订，直到一次 log() 把它收尾。
         revision = self._open_revision()
@@ -233,6 +237,21 @@ class EvalRun:
             },
         )
         return revision
+
+    def _validate_free_text(self, sample_id: str, *, output: Optional[str], reason: Optional[str]) -> None:
+        """超长自由文本直接拒绝，交回调用方决定（缩短、自行截断、或不传）。"""
+        for name, text in (("output", output), ("reason", reason)):
+            if text is None:
+                continue
+            if not isinstance(text, str):
+                raise TypeError(f"{name} must be str, got {type(text).__name__}")
+            if len(text) > self.FREE_TEXT_LIMIT:
+                raise ValueError(
+                    f"sample {sample_id!r}: {name} is {len(text)} chars, exceeding "
+                    f"{self.FREE_TEXT_LIMIT} (OUTPUT_TOO_LONG, maxLen={self.FREE_TEXT_LIMIT}). "
+                    "Shorten it, truncate it yourself, or omit it — SwanLab will not silently "
+                    "store a shortened version that looks complete."
+                )
 
     def _validate_sample_shape(self, sample_id: str, value: Optional[float], judged: Optional[str]) -> None:
         """拒绝两类对称的坏形状，它们会让 House 的计数口径失真。"""
