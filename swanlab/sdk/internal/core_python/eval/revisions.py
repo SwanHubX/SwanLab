@@ -9,6 +9,8 @@ PRD 要求「SDK 按同一 evalId 单调递增编修订号」且「发布指针�
 崩溃时不会留下半个 JSON。
 """
 
+from __future__ import annotations
+
 import json
 import os
 import pathlib
