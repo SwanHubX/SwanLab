@@ -76,14 +76,29 @@ class HttpEvalTransport:
             body = response.json() or {}
         except ValueError:
             body = {}
-        code = body.get("code")
         message = body.get("message") or f"HTTP {response.status_code}"
-        if response.status_code == 409 and code in {c.value for c in EvalErrorCode}:
-            raise EvalServerRejection(
-                EvalErrorCode(code),
-                server_revision=body.get("currentRevision"),
-                message=message,
-            )
+        known = {c.value for c in EvalErrorCode}
+        # 单码与多码都要认：``/samples`` 是批量端点，一条 409 可能同时命中多个样本，
+        # 服务端按 ``codes[]`` 原样透传；其余端点仍是单个 ``code``。
+        raw_codes: list[str] = []
+        if isinstance(body.get("code"), str):
+            raw_codes.append(body["code"])
+        if isinstance(body.get("codes"), list):
+            raw_codes.extend(c for c in body["codes"] if isinstance(c, str))
+        matching = [EvalErrorCode(c) for c in raw_codes if c in known]
+        if response.status_code == 409 and matching:
+            # 多个码时按"最不可恢复"的那个抛：终态优先于需要换号，换号优先于重同步。
+            for preferred in (
+                EvalErrorCode.DIGEST_MISMATCH,
+                EvalErrorCode.REVISION_CLOSED,
+                EvalErrorCode.STALE_REVISION,
+            ):
+                if preferred in matching:
+                    raise EvalServerRejection(
+                        preferred,
+                        server_revision=body.get("currentRevision"),
+                        message=message,
+                    )
         raise RuntimeError(f"eval upload failed: HTTP {response.status_code} {message}")
 
     # ------------------------------------------------------------------ actions
