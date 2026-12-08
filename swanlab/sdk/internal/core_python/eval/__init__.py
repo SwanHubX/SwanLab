@@ -4,6 +4,8 @@
 真正发 HTTP 的一层等 Server 路由定稿后填（见 :mod:`transport`）。
 """
 
+from __future__ import annotations
+
 from .ids import EVAL_ID_PATTERN, is_valid_eval_id, new_eval_id
 from .queue import EvalQueue, QueueRecord
 from .revisions import RevisionCounter, RevisionStateError

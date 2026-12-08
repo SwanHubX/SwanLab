@@ -11,6 +11,8 @@
 - ``dataset_version`` 必须已归一化，未归一化直接拒绝而不是替调用方改写。
 """
 
+from __future__ import annotations
+
 from typing import Any, Optional
 
 from .ids import is_valid_eval_id, new_eval_id

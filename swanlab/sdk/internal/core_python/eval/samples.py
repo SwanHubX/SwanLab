@@ -5,6 +5,8 @@
 而不是等 Server 登记时才发现——那时整批判分可能已经上传了一半。
 """
 
+from __future__ import annotations
+
 MAX_SAMPLE_ID_BYTES = 64
 
 
