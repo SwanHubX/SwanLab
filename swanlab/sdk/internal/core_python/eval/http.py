@@ -142,14 +142,20 @@ class HttpEvalTransport:
         self._handle(self._session.post(url, json=body, timeout=self._timeout))
 
     def log_sample(self, payload: dict[str, Any]) -> None:
-        # 服务端 samples 的 schema 只接受 sampleId/metric/value/judged（未知键会 400），
-        # 且 `metric` 是必填（House 的行键含 metric）。metric 由创建时的 metricId 带下来。
+        # samples 的 schema：`sampleId`/`metric` 必填，`value`/`judged`/`output`/`reason` 可选。
+        # 空值**不发键**（服务端对显式 null 的处理与缺省不同），`output`/`reason` 缺省即"未上报"。
         sample = {
             "sampleId": payload["sample_id"],
             "metric": payload["metric"],
-            "value": payload.get("value"),
-            "judged": payload.get("judged"),
         }
+        if payload.get("value") is not None:
+            sample["value"] = payload["value"]
+        if payload.get("judged") is not None:
+            sample["judged"] = payload["judged"]
+        if payload.get("output"):
+            sample["output"] = payload["output"]
+        if payload.get("reason"):
+            sample["reason"] = payload["reason"]
         body = {"revision": payload["revision"], "samples": [sample]}
         url = self._url(f"evals/{payload['eval_id']}/samples")
         self._handle(self._session.post(url, json=body, timeout=self._timeout))
