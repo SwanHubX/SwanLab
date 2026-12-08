@@ -5,6 +5,10 @@
 @description: 测试 SwanLab 运行时客户端会话辅助函数
 """
 
+import copy
+import http.server
+import threading
+
 import pytest
 import responses
 from requests import Request, Response
@@ -54,6 +58,88 @@ def test_session_send_success(session):
     resp = session.get("http://api.test/data")
     assert resp.status_code == 200
     assert resp.json() == {"ok": True}
+
+
+# ============================================================
+# 连接池复用测试（#1888）
+# ============================================================
+
+
+def test_copy_shares_connection_pool():
+    """
+    copy.copy 得到的 adapter 与原 adapter 共用连接池。
+
+    HTTPAdapter 实现了 __getstate__/__setstate__，copy.copy 会调用 __setstate__，
+    其中重新执行 init_poolmanager() 并清空 proxy_manager。
+    """
+    adapter = create(timeout=10).get_adapter("https://")
+
+    clone = copy.copy(adapter)
+
+    assert clone.poolmanager is adapter.poolmanager
+    assert clone.proxy_manager is adapter.proxy_manager
+    assert clone.timeout == adapter.timeout
+
+
+def test_derive_retry_adapter_shares_pool_and_isolates_max_retries():
+    """派生 adapter 共用连接池，且不改变原 adapter 的重试配置。"""
+    adapter = create(timeout=10, default_retry=5).get_adapter("http://")
+
+    no_retry = adapter._derive(0)
+    two_retry = adapter._derive(2)
+
+    assert no_retry.poolmanager is adapter.poolmanager
+    assert no_retry.max_retries.total == 0
+    assert two_retry.max_retries.total == 2
+    # 原 adapter 不受影响
+    assert adapter.max_retries.total == 5
+    # 同一 retries 复用同一实例
+    assert adapter._derive(0) is no_retry
+
+
+class _KeepAliveHandler(http.server.BaseHTTPRequestHandler):
+    """支持 keep-alive 的 HTTP/1.1 服务，按 (ip, port) 记录 TCP 连接。"""
+
+    protocol_version = "HTTP/1.1"
+    connections: set = set()
+
+    def do_POST(self):
+        self.connections.add(self.client_address)
+        self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        body = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):  # pragma: no cover
+        pass
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"retries": 0}], ids=["default", "retries=0"])
+def test_session_reuses_single_tcp_connection(kwargs):
+    """
+    同一 session 连续请求只建立 1 条 TCP 连接，与是否传 retries 无关。
+
+    回归 #1888：retries 分支复制 adapter 时丢了连接池。
+    """
+    _KeepAliveHandler.connections = set()
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _KeepAliveHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    url = f"http://127.0.0.1:{server.server_address[1]}/api/house/metrics"
+
+    try:
+        sess = create(timeout=10)
+        for _ in range(10):
+            assert sess.post(url, json={"type": "scalar"}, **kwargs).status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    assert len(_KeepAliveHandler.connections) == 1
 
 
 def test_timeout_adapter_applies_default_when_requests_passes_none(mocker):
