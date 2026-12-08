@@ -223,8 +223,11 @@ class EvalRun:
             revision,
             {
                 "sample_id": sample_id,
+                "metric": self.metric,
                 "value": value,
                 "judged": judged,
+                # output/reason 先留在本地记录里（它们对排查有用），但**当前服务端 schema 不收**：
+                # samples 只接受 sampleId/metric/value/judged，多一个键就 400。传输层因此不发送它们。
                 "output": output,
                 "reason": reason,
             },
