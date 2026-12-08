@@ -636,3 +636,45 @@ class TestSummaryClassCounts:
             run.log(score=0.5, correct=-1)
         with pytest.raises(ValueError, match="must be a non-negative int"):
             run.log(score=0.5, failed=-2)
+
+
+class TestStaleRevisionRecovery:
+    """`STALE_REVISION` 之后重放同一条会原地循环，所以默认丢弃过期记录并计数。"""
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_resync_drops_records_below_the_server_watermark(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log(score=0.1)  # revision 1
+        run.log(score=0.2)  # revision 2
+        assert len([r for r in run._queue.pending() if r.kind == "summary"]) == 2
+
+        new_watermark = run.resync_revision(7)
+
+        assert new_watermark == 7
+        assert run.stale_dropped == 2
+        # create 保留（它是幂等创建，不是过期数据）；两条过期摘要被丢弃
+        assert [r.kind for r in run._queue.pending()] == ["create"]
+
+    def test_next_revision_is_above_the_adopted_watermark(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log(score=0.1)
+        run.resync_revision(7)
+        assert run.log(score=0.3) == 8
+
+    def test_can_keep_records_for_diagnosis(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log(score=0.1)
+        run.resync_revision(7, drop_stale=False)
+        assert run.stale_dropped == 0
+        assert len([r for r in run._queue.pending() if r.kind == "summary"]) == 1
