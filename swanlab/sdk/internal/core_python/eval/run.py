@@ -287,7 +287,11 @@ class EvalRun:
                 return
             raise RuntimeError(f"evaluation already finished as {self._state}, cannot become {status}")
         self._state = status
-        revision = self._open_revision()
+        # 封口必须封**已经承载数据的那一个修订**。
+        # 曾经这里调用 `_open_revision()`：如果一次 log() 刚好收尾了上一个修订，它会另开一个新修订，
+        # 于是"样本在修订 N、封口却标记 N+1 已完成"——而 House 的读侧只认最新已完成修订，
+        # 结果是 summary 永远为空（2026-12-08 由 Cindy 在库里比对定位）。
+        revision = self._current_revision or self._open_revision()
         self._queue.enqueue("finish", revision, {"status": status, "complete": True})
         self._revision_open = False
 
