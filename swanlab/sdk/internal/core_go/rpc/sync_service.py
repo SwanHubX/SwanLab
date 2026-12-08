@@ -28,7 +28,7 @@ from swanlab.sdk.internal.core_go.config import (
 from swanlab.sdk.internal.core_go.rpc.common import call_checked
 from swanlab.sdk.typings.core_go import RpcChannelType
 
-__all__ = ["SYNC_SERVICE_PATHS", "CoreSyncRpc"]
+__all__ = ["CoreSyncRpc"]
 
 _SYNC_SERVICE_PREFIX = "/swanlab.grpc.core.v1.CoreSyncService/"
 
@@ -36,13 +36,6 @@ _DELIVER_SYNC_START_PATH = f"{_SYNC_SERVICE_PREFIX}DeliverSyncStart"
 _DELIVER_SYNC_FLUSH_PATH = f"{_SYNC_SERVICE_PREFIX}DeliverSyncFlush"
 _GET_SYNC_STATS_PATH = f"{_SYNC_SERVICE_PREFIX}GetOperationStats"
 _CONFIRM_SYNC_FINISH_PATH = f"{_SYNC_SERVICE_PREFIX}ConfirmSyncFinish"
-
-SYNC_SERVICE_PATHS = (
-    _DELIVER_SYNC_START_PATH,
-    _DELIVER_SYNC_FLUSH_PATH,
-    _GET_SYNC_STATS_PATH,
-    _CONFIRM_SYNC_FINISH_PATH,
-)
 
 
 class CoreSyncRpc:

@@ -132,11 +132,6 @@ func (s *Server) Close() error {
 	return s.httpServer.Close()
 }
 
-// Handler 返回内部 http.ServeMux，供测试直接注入或挂接 httptest。
-func (s *Server) Handler() http.Handler {
-	return s.mux
-}
-
 // RegisteredPaths 返回已注册的全部 RPC 路径（按字典序排列）。
 func (s *Server) RegisteredPaths() []string {
 	s.pathsMu.Lock()

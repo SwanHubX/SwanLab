@@ -242,7 +242,7 @@ func TestUnaryRoundTripAndKeepAliveReuse(t *testing.T) {
 	}()
 
 	client := &http.Client{
-		Transport: &http.Transport{DisableKeepAlives: false},
+		Transport: &http.Transport{},
 	}
 	t.Cleanup(func() {
 		client.CloseIdleConnections()
@@ -393,7 +393,7 @@ func TestErrorsPayloadLimitAndUnknownRoutes(t *testing.T) {
 	}
 	RegisterCoreService(srv, coreSvc)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv.mux)
 	t.Cleanup(ts.Close)
 
 	client := ts.Client()
@@ -511,7 +511,7 @@ func TestPanicRecoveryInvalidatesSessionAndDeduplicatesStack(t *testing.T) {
 	}
 	RegisterCoreService(srv, coreSvc)
 
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv.mux)
 	t.Cleanup(ts.Close)
 	client := ts.Client()
 	t.Cleanup(client.CloseIdleConnections)
@@ -713,7 +713,7 @@ func TestTimeoutBudgetSharedAcrossBodyReadAndHandler(t *testing.T) {
 
 	srv := NewServer(Config{})
 	RegisterCoreService(srv, coreSvc)
-	ts := httptest.NewServer(srv.Handler())
+	ts := httptest.NewServer(srv.mux)
 	defer ts.Close()
 
 	client := ts.Client()

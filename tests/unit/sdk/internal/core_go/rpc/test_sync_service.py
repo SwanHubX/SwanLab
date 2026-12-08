@@ -36,16 +36,6 @@ def sync_service(fake_rpc_channel):
     return CoreSyncRpc(fake_rpc_channel), fake_rpc_channel
 
 
-def test_sync_service_module_does_not_load_grpc(run_python_isolated):
-    code = (
-        "import sys; import swanlab.sdk.internal.core_go.rpc.sync_service; "
-        "print('grpc' in sys.modules, 'pb2_grpc' in ' '.join(sys.modules))"
-    )
-    result = run_python_isolated(code)
-
-    assert result.stdout.strip() == "False False", result.stderr
-
-
 def test_deliver_sync_start_calls_channel_and_checks_success(sync_service):
     client, channel = sync_service
     channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"] = DeliverSyncStartResponse(

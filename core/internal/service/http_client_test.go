@@ -40,8 +40,7 @@ func newHTTPTestClient(t *testing.T, addr string) *httpTestClient {
 		baseURL: "http://" + addr,
 	}
 	tc.transport = &http.Transport{
-		DisableKeepAlives: false,
-		MaxIdleConns:      4,
+		MaxIdleConns: 4,
 		DialContext: func(ctx context.Context, network, dialAddr string) (net.Conn, error) {
 			var d net.Dialer
 			c, err := d.DialContext(ctx, network, dialAddr)

@@ -52,7 +52,7 @@ from swanlab.sdk.internal.core_go.config import (
 from swanlab.sdk.internal.core_go.rpc.common import call_checked
 from swanlab.sdk.typings.core_go import RpcChannelType
 
-__all__ = ["CORE_SERVICE_PATHS", "CoreServiceRpc"]
+__all__ = ["CoreServiceRpc"]
 
 _CORE_SERVICE_PREFIX = "/swanlab.grpc.core.v1.CoreService/"
 
@@ -68,21 +68,6 @@ _UPSERT_SAVES_PATH = f"{_CORE_SERVICE_PREFIX}UpsertSaves"
 _DELIVER_RUN_FINISH_PATH = f"{_CORE_SERVICE_PREFIX}DeliverRunFinish"
 _GET_OPERATION_STATS_PATH = f"{_CORE_SERVICE_PREFIX}GetOperationStats"
 _CONFIRM_RUN_FINISH_PATH = f"{_CORE_SERVICE_PREFIX}ConfirmRunFinish"
-
-CORE_SERVICE_PATHS = (
-    _SPINUP_SERVICE_PATH,
-    _TEARDOWN_SERVICE_PATH,
-    _DELIVER_RUN_START_PATH,
-    _UPSERT_COLUMNS_PATH,
-    _UPSERT_SCALARS_PATH,
-    _UPSERT_MEDIA_PATH,
-    _UPSERT_HISTOGRAMS_PATH,
-    _UPSERT_LOGS_PATH,
-    _UPSERT_SAVES_PATH,
-    _DELIVER_RUN_FINISH_PATH,
-    _GET_OPERATION_STATS_PATH,
-    _CONFIRM_RUN_FINISH_PATH,
-)
 
 
 class CoreServiceRpc:

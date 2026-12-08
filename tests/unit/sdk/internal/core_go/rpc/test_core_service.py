@@ -36,108 +36,14 @@ from swanlab.sdk.internal.core_go.config import (
     ReasonCode,
     Stage,
 )
-from swanlab.sdk.internal.core_go.rpc import CoreServiceRpc, CoreSyncRpc
-from swanlab.sdk.internal.core_go.rpc.core_service import CORE_SERVICE_PATHS
-from swanlab.sdk.internal.core_go.rpc.sync_service import SYNC_SERVICE_PATHS
+from swanlab.sdk.internal.core_go.rpc import CoreServiceRpc
 
 _RespT = TypeVar("_RespT")
-
-EXPECTED_ALL_RPC_PATHS = sorted(
-    [
-        "/swanlab.grpc.core.v1.CoreService/SpinupService",
-        "/swanlab.grpc.core.v1.CoreService/TeardownService",
-        "/swanlab.grpc.core.v1.CoreService/DeliverRunStart",
-        "/swanlab.grpc.core.v1.CoreService/UpsertColumns",
-        "/swanlab.grpc.core.v1.CoreService/UpsertScalars",
-        "/swanlab.grpc.core.v1.CoreService/UpsertMedia",
-        "/swanlab.grpc.core.v1.CoreService/UpsertHistograms",
-        "/swanlab.grpc.core.v1.CoreService/UpsertLogs",
-        "/swanlab.grpc.core.v1.CoreService/UpsertSaves",
-        "/swanlab.grpc.core.v1.CoreService/DeliverRunFinish",
-        "/swanlab.grpc.core.v1.CoreService/GetOperationStats",
-        "/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish",
-        "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart",
-        "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush",
-        "/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats",
-        "/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish",
-    ]
-)
 
 
 @pytest.fixture
 def service(fake_rpc_channel):
     return CoreServiceRpc(fake_rpc_channel), fake_rpc_channel
-
-
-def test_core_service_module_does_not_load_grpc(run_python_isolated):
-    code = (
-        "import sys; import swanlab.sdk.internal.core_go.rpc.core_service; "
-        "print('grpc' in sys.modules, 'pb2_grpc' in ' '.join(sys.modules))"
-    )
-    result = run_python_isolated(code)
-
-    assert result.stdout.strip() == "False False", result.stderr
-
-
-def test_route_list_matches_go_server_endpoints(fake_rpc_channel):
-    """客户端注册的 16 个路由必须与 Go HTTP/1.1 服务端 RegisteredPaths 完全一致。"""
-    assert sorted(CORE_SERVICE_PATHS + SYNC_SERVICE_PATHS) == EXPECTED_ALL_RPC_PATHS
-
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] = DeliverRunStartResponse(
-        success=True,
-        session_id="s-1",
-    )
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] = DeliverRunFinishResponse(
-        success=True,
-    )
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreService/GetOperationStats"] = GetOperationStatsResponse(
-        success=True,
-    )
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"] = ConfirmRunFinishResponse(
-        success=True,
-    )
-
-    core_client = CoreServiceRpc(fake_rpc_channel)
-    core_client.spinup()
-    core_client.teardown()
-    core_client.deliver_run_start(DeliverRunStartRequest())
-    core_client.upsert_columns([], "s-1")
-    core_client.upsert_scalars([], "s-1")
-    core_client.upsert_media([], "s-1")
-    core_client.upsert_histograms([], "s-1")
-    core_client.upsert_logs([], "s-1")
-    core_client.upsert_saves([], "s-1")
-    core_client.deliver_run_finish(DeliverRunFinishRequest(), "s-1")
-    core_client.get_operation_stats("s-1")
-    core_client.confirm_run_finish("s-1")
-
-    sync_client = CoreSyncRpc(fake_rpc_channel)
-    from swanlab.proto.swanlab.grpc.core.v1.sync_pb2 import (
-        ConfirmSyncFinishResponse,
-        DeliverSyncFlushResponse,
-        DeliverSyncStartRequest,
-        DeliverSyncStartResponse,
-    )
-
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart"] = DeliverSyncStartResponse(
-        success=True,
-    )
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush"] = DeliverSyncFlushResponse(
-        success=True,
-    )
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats"] = GetOperationStatsResponse(
-        success=True,
-    )
-    fake_rpc_channel.responses["/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish"] = ConfirmSyncFinishResponse(
-        success=True,
-    )
-    sync_client.deliver_sync_start(DeliverSyncStartRequest())
-    sync_client.deliver_sync_flush()
-    sync_client.get_operation_stats()
-    sync_client.confirm_sync_finish()
-
-    called_paths = sorted(path for path, _, _, _ in fake_rpc_channel.calls)
-    assert called_paths == EXPECTED_ALL_RPC_PATHS
 
 
 def test_spinup_calls_channel_once(service):

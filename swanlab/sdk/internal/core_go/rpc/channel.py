@@ -122,7 +122,6 @@ def _build_connection(endpoint: Endpoint, timeout: Optional[float]) -> http.clie
     else:
         raise CoreGoError(Stage.CHANNEL, ReasonCode.RPC_LOCAL_ERROR, f"unsupported endpoint kind: {endpoint.kind}")
 
-    conn.auto_open = 0
     return conn
 
 
@@ -162,12 +161,6 @@ def _build_headers(timeout: Optional[float]) -> Dict[str, str]:
     if timeout is not None:
         headers[_HEADER_TIMEOUT_MS] = str(max(1, int(timeout * 1000)))
     return headers
-
-
-def _server_wants_close(response: http.client.HTTPResponse) -> bool:
-    raw = response.getheader("Connection") or ""
-    tokens = {part.strip().lower() for part in raw.split(",") if part.strip()}
-    return "close" in tokens
 
 
 def _map_http_error(
@@ -477,7 +470,7 @@ class Channel:
         response = conn.getresponse()
         body = response.read()
         content_type = response.getheader("Content-Type") or ""
-        closing = _server_wants_close(response) or bool(response.will_close)
+        closing = bool(response.will_close)
         return response.status, response.reason or "", content_type, body, closing
 
     def _discard_control_conn(self, conn: http.client.HTTPConnection) -> None:

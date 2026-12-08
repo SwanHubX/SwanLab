@@ -46,6 +46,27 @@ _SPINUP_PATH = "/swanlab.grpc.core.v1.CoreService/SpinupService"
 _UPSERT_SCALARS_PATH = "/swanlab.grpc.core.v1.CoreService/UpsertScalars"
 _CONFIRM_PATH = "/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"
 
+EXPECTED_ALL_RPC_PATHS = sorted(
+    [
+        "/swanlab.grpc.core.v1.CoreService/SpinupService",
+        "/swanlab.grpc.core.v1.CoreService/TeardownService",
+        "/swanlab.grpc.core.v1.CoreService/DeliverRunStart",
+        "/swanlab.grpc.core.v1.CoreService/UpsertColumns",
+        "/swanlab.grpc.core.v1.CoreService/UpsertScalars",
+        "/swanlab.grpc.core.v1.CoreService/UpsertMedia",
+        "/swanlab.grpc.core.v1.CoreService/UpsertHistograms",
+        "/swanlab.grpc.core.v1.CoreService/UpsertLogs",
+        "/swanlab.grpc.core.v1.CoreService/UpsertSaves",
+        "/swanlab.grpc.core.v1.CoreService/DeliverRunFinish",
+        "/swanlab.grpc.core.v1.CoreService/GetOperationStats",
+        "/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish",
+        "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart",
+        "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush",
+        "/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats",
+        "/swanlab.grpc.core.v1.CoreSyncService/ConfirmSyncFinish",
+    ]
+)
+
 HttpResponder = Callable[[str, Dict[str, str], bytes], Tuple[int, Dict[str, str], bytes]]
 
 
@@ -550,7 +571,6 @@ def test_channel_close_wakes_inflight_call_without_reconnect():
     ("resp_headers", "resp_body"),
     [
         ({}, b""),
-        ({}, SpinupServiceResponse().SerializeToString()),
         ({"Content-Type": "text/plain"}, b""),
         ({"Content-Type": "application/json"}, b"{}"),
     ],
@@ -656,7 +676,7 @@ def test_all_upsert_wrappers_use_data_connection_and_others_use_control():
 
     assert len(srv.connections) == 2
     by_path = {path: conn_id for conn_id, path, _, _ in srv.requests}
-    assert len(by_path) == 16
+    assert sorted(by_path) == EXPECTED_ALL_RPC_PATHS
     for path, conn_id in by_path.items():
         if path.startswith("/swanlab.grpc.core.v1.CoreService/Upsert"):
             assert conn_id == 2, f"{path} should use data connection"

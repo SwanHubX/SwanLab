@@ -39,8 +39,7 @@ func newMainHTTPClient(t *testing.T, network, addr string) *mainHTTPClient {
 	t.Helper()
 	mc := &mainHTTPClient{}
 	mc.transport = &http.Transport{
-		DisableKeepAlives: false,
-		MaxIdleConns:      4,
+		MaxIdleConns: 4,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
 			c, err := d.DialContext(ctx, network, addr)

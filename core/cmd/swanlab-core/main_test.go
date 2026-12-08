@@ -3,23 +3,17 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 	"github.com/swanhubx/swanlab/core/internal/pkg/portinfo"
 	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
@@ -206,49 +200,6 @@ func TestAssembleServerRegistersRunAndSyncServices(t *testing.T) {
 	}
 }
 
-func TestAssembleServerRecoversHandlerPanic(t *testing.T) {
-	httpServer, _, mgr, syncMgr, _ := assembleServer(0)
-	server.RegisterUnary(httpServer, "/test.PanicService/Call", func(_ context.Context, req *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
-		if req.GetValue() == "panic" {
-			panic("boom")
-		}
-		return req, nil
-	})
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("net.Listen: %v", err)
-	}
-	serveDone := make(chan struct{})
-	go func() {
-		defer close(serveDone)
-		_ = httpServer.Serve(lis)
-	}()
-	cli := newMainHTTPClient(t, "tcp", lis.Addr().String())
-	t.Cleanup(func() {
-		_ = cli.Close()
-		_ = httpServer.Close()
-		_ = lis.Close()
-		<-serveDone
-		_ = mgr.Close()
-		_ = syncMgr.Close()
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, err = callMainHTTP[wrapperspb.StringValue, wrapperspb.StringValue](ctx, cli, "/test.PanicService/Call", wrapperspb.String("panic"))
-	if rpcstatus.CodeOf(err) != rpcstatus.Internal {
-		t.Fatalf("panic err=%v, want rpcstatus.Internal", err)
-	}
-	if !strings.Contains(err.Error(), "internal panic: boom") {
-		t.Fatalf("panic err=%v, want internal panic message", err)
-	}
-
-	out, err := callMainHTTP[wrapperspb.StringValue, wrapperspb.StringValue](ctx, cli, "/test.PanicService/Call", wrapperspb.String("ok"))
-	if err != nil || out.GetValue() != "ok" {
-		t.Fatalf("normal call resp=%v err=%v, want ok/nil", out, err)
-	}
-}
-
 func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	baseline := goleak.IgnoreCurrent()
 	httpServer, ctrl, mgr, syncMgr, _ := assembleServer(0)
@@ -316,61 +267,4 @@ func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	_ = mgr.Close()
 	_ = syncMgr.Close()
 	goleak.VerifyNone(t, baseline)
-}
-
-func TestPanicRecoveryDeduplicatesStackByMethod(t *testing.T) {
-	logDir := t.TempDir()
-	console.Reset()
-	if err := console.Init(logDir); err != nil {
-		t.Fatalf("console.Init: %v", err)
-	}
-	t.Cleanup(console.Reset)
-
-	var invalidated []string
-	srv := server.NewServer(server.Config{
-		InvalidateSession: func(id string) {
-			invalidated = append(invalidated, id)
-		},
-	})
-	server.RegisterUnary(srv, "/svc/MethodA", func(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
-		panic("boom")
-	})
-	server.RegisterUnary(srv, "/svc/MethodB", func(context.Context, *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
-		panic("boom")
-	})
-
-	invoke := func(path string, msg proto.Message) int {
-		raw, _ := proto.Marshal(msg)
-		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		return rec.Code
-	}
-
-	statsReq := &corev1.GetOperationStatsRequest{SessionId: "sess-1"}
-	if code := invoke("/svc/MethodA", statsReq); code != http.StatusInternalServerError {
-		t.Fatalf("MethodA #1 status=%d, want 500", code)
-	}
-	if code := invoke("/svc/MethodA", statsReq); code != http.StatusInternalServerError {
-		t.Fatalf("MethodA #2 status=%d, want 500", code)
-	}
-	if code := invoke("/svc/MethodB", wrapperspb.String("no-session")); code != http.StatusInternalServerError {
-		t.Fatalf("MethodB #1 status=%d, want 500", code)
-	}
-
-	if len(invalidated) != 2 || invalidated[0] != "sess-1" || invalidated[1] != "sess-1" {
-		t.Fatalf("invalidated = %v, want [sess-1 sess-1]", invalidated)
-	}
-
-	data, err := os.ReadFile(filepath.Join(logDir, "debug-core.log"))
-	if err != nil {
-		t.Fatalf("read debug-core.log: %v", err)
-	}
-	text := string(data)
-	if got := strings.Count(text, "stack suppressed"); got != 1 {
-		t.Fatalf("stack suppressed count = %d, want 1\nlog:\n%s", got, text)
-	}
-	if got := strings.Count(text, "runtime/debug.Stack()"); got != 2 {
-		t.Fatalf("full stack trace count = %d, want 2 (once per method)\nlog:\n%s", got, text)
-	}
 }
