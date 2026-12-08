@@ -2,14 +2,14 @@
 @author: Nexisato
 @file: test_core_service.py
 @time: 2026/10/27
-@description: CoreServiceRpc 的请求构造、session_id 与协议错误测试。
+@description: CoreServiceRpc 的 HTTP 路由、请求构造、session_id 与协议错误测试。
 """
 
-from typing import Optional
+from typing import Any, Optional, Type, TypeVar
 
 import pytest
+from google.protobuf.empty_pb2 import Empty
 
-import swanlab.proto.swanlab.grpc.core.v1.core_pb2_grpc as core_pb2_grpc
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     ConfirmRunFinishResponse,
     DeliverRunFinishRequest,
@@ -19,6 +19,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     GetOperationStatsResponse,
     SpinupServiceRequest,
     UpsertColumnsRequest,
+    UpsertHistogramsRequest,
     UpsertLogsRequest,
     UpsertMediaRequest,
     UpsertSavesRequest,
@@ -37,56 +38,55 @@ from swanlab.sdk.internal.core_go.config import (
 )
 from swanlab.sdk.internal.core_go.rpc import CoreServiceRpc
 
+_RespT = TypeVar("_RespT")
+
 
 @pytest.fixture
-def service(monkeypatch, fake_rpc_stub, fake_rpc_channel):
-    monkeypatch.setattr(core_pb2_grpc, "CoreServiceStub", lambda raw: fake_rpc_stub)
-    return CoreServiceRpc(fake_rpc_channel), fake_rpc_stub
+def service(fake_rpc_channel):
+    return CoreServiceRpc(fake_rpc_channel), fake_rpc_channel
 
 
-def test_core_service_module_does_not_load_grpc(run_python_isolated):
-    code = (
-        "import sys; import swanlab.sdk.internal.core_go.rpc.core_service; "
-        "print('grpc' in sys.modules, 'core_pb2_grpc' in ' '.join(sys.modules))"
-    )
-    result = run_python_isolated(code)
-
-    assert result.stdout.strip() == "False False", result.stderr
-
-
-def test_spinup_calls_stub_once(service):
-    client, stub = service
+def test_spinup_calls_channel_once(service):
+    client, channel = service
 
     client.spinup()
 
-    assert [call[0] for call in stub.calls] == ["SpinupService"]
-    assert isinstance(stub.calls[0][1], SpinupServiceRequest)
+    assert [call[0] for call in channel.calls] == ["/swanlab.grpc.core.v1.CoreService/SpinupService"]
+    assert isinstance(channel.calls[0][1], SpinupServiceRequest)
+    assert channel.stages == [Stage.SPINUP]
 
 
 def test_teardown_uses_given_timeout(service):
-    client, stub = service
+    client, channel = service
 
     client.teardown(timeout=1.5)
 
-    name, request, timeout = stub.calls[0]
-    assert name == "TeardownService"
+    path, request, _, timeout = channel.calls[0]
+    assert path == "/swanlab.grpc.core.v1.CoreService/TeardownService"
     assert timeout == 1.5
     assert request is not None
+    assert channel.stages == [Stage.TEARDOWN]
 
 
 def test_deliver_run_start_returns_session(service):
-    client, stub = service
-    stub.responses["DeliverRunStart"] = DeliverRunStartResponse(success=True, session_id="s-1")
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] = DeliverRunStartResponse(
+        success=True,
+        session_id="s-1",
+    )
 
     response = client.deliver_run_start(DeliverRunStartRequest())
 
     assert response.session_id == "s-1"
-    assert [call[0] for call in stub.calls] == ["DeliverRunStart"]
+    assert [call[0] for call in channel.calls] == ["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"]
 
 
 def test_deliver_run_start_rejected(service):
-    client, stub = service
-    stub.responses["DeliverRunStart"] = DeliverRunStartResponse(success=False, message="bad run")
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] = DeliverRunStartResponse(
+        success=False,
+        message="bad run",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.deliver_run_start(DeliverRunStartRequest())
@@ -97,8 +97,11 @@ def test_deliver_run_start_rejected(service):
 
 
 def test_deliver_run_start_requires_session(service):
-    client, stub = service
-    stub.responses["DeliverRunStart"] = DeliverRunStartResponse(success=True, session_id="")
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] = DeliverRunStartResponse(
+        success=True,
+        session_id="",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.deliver_run_start(DeliverRunStartRequest())
@@ -107,30 +110,37 @@ def test_deliver_run_start_requires_session(service):
 
 
 @pytest.mark.parametrize(
-    "method_name, stub_name, request_type, field",
+    "method_name, expected_path, request_type, field",
     [
-        ("upsert_columns", "UpsertColumns", UpsertColumnsRequest, "columns"),
-        ("upsert_scalars", "UpsertScalars", UpsertScalarsRequest, "data"),
-        ("upsert_media", "UpsertMedia", UpsertMediaRequest, "data"),
-        ("upsert_logs", "UpsertLogs", UpsertLogsRequest, "logs"),
-        ("upsert_saves", "UpsertSaves", UpsertSavesRequest, "saves"),
+        ("upsert_columns", "/swanlab.grpc.core.v1.CoreService/UpsertColumns", UpsertColumnsRequest, "columns"),
+        ("upsert_scalars", "/swanlab.grpc.core.v1.CoreService/UpsertScalars", UpsertScalarsRequest, "data"),
+        ("upsert_media", "/swanlab.grpc.core.v1.CoreService/UpsertMedia", UpsertMediaRequest, "data"),
+        (
+            "upsert_histograms",
+            "/swanlab.grpc.core.v1.CoreService/UpsertHistograms",
+            UpsertHistogramsRequest,
+            "data",
+        ),
+        ("upsert_logs", "/swanlab.grpc.core.v1.CoreService/UpsertLogs", UpsertLogsRequest, "logs"),
+        ("upsert_saves", "/swanlab.grpc.core.v1.CoreService/UpsertSaves", UpsertSavesRequest, "saves"),
     ],
 )
-def test_upsert_attaches_session_id(service, method_name, stub_name, request_type, field):
-    client, stub = service
+def test_upsert_attaches_session_id(service, method_name, expected_path, request_type, field):
+    client, channel = service
 
     getattr(client, method_name)([], "s-1")
 
-    name, request, _ = stub.calls[0]
-    assert name == stub_name
+    path, request, response_type, _ = channel.calls[0]
+    assert path == expected_path
     assert isinstance(request, request_type)
+    assert response_type is Empty
     assert request.session_id == "s-1"
     assert list(getattr(request, field)) == []
 
 
 def test_deliver_run_finish_sets_session_id(service):
-    client, stub = service
-    stub.responses["DeliverRunFinish"] = DeliverRunFinishResponse(success=True)
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] = DeliverRunFinishResponse(success=True)
     request = DeliverRunFinishRequest()
 
     client.deliver_run_finish(request, "s-1")
@@ -139,8 +149,11 @@ def test_deliver_run_finish_sets_session_id(service):
 
 
 def test_deliver_run_finish_rejected(service):
-    client, stub = service
-    stub.responses["DeliverRunFinish"] = DeliverRunFinishResponse(success=False, message="still running")
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] = DeliverRunFinishResponse(
+        success=False,
+        message="still running",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.deliver_run_finish(DeliverRunFinishRequest(), "s-1")
@@ -150,8 +163,11 @@ def test_deliver_run_finish_rejected(service):
 
 
 def test_get_operation_stats_rejected(service):
-    client, stub = service
-    stub.responses["GetOperationStats"] = GetOperationStatsResponse(success=False, message="no such session")
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/GetOperationStats"] = GetOperationStatsResponse(
+        success=False,
+        message="no such session",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.get_operation_stats("s-1")
@@ -160,8 +176,11 @@ def test_get_operation_stats_rejected(service):
 
 
 def test_confirm_run_finish_rejected(service):
-    client, stub = service
-    stub.responses["ConfirmRunFinish"] = ConfirmRunFinishResponse(success=False, message="not finished")
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"] = ConfirmRunFinishResponse(
+        success=False,
+        message="not finished",
+    )
 
     with pytest.raises(CoreGoError) as caught:
         client.confirm_run_finish("s-1")
@@ -173,11 +192,14 @@ def test_confirm_run_finish_rejected(service):
 
 def test_method_timeouts_match_semantics(service):
     """start / upsert / stats / finish / confirm 各自使用语义匹配且互不相同的超时。"""
-    client, stub = service
-    stub.responses["DeliverRunStart"] = DeliverRunStartResponse(success=True, session_id="s-1")
-    stub.responses["DeliverRunFinish"] = DeliverRunFinishResponse(success=True)
-    stub.responses["GetOperationStats"] = GetOperationStatsResponse(success=True)
-    stub.responses["ConfirmRunFinish"] = ConfirmRunFinishResponse(success=True)
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] = DeliverRunStartResponse(
+        success=True,
+        session_id="s-1",
+    )
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] = DeliverRunFinishResponse(success=True)
+    channel.responses["/swanlab.grpc.core.v1.CoreService/GetOperationStats"] = GetOperationStatsResponse(success=True)
+    channel.responses["/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"] = ConfirmRunFinishResponse(success=True)
 
     client.deliver_run_start(DeliverRunStartRequest())
     client.upsert_scalars([], "s-1")
@@ -185,34 +207,39 @@ def test_method_timeouts_match_semantics(service):
     client.get_operation_stats("s-1")
     client.confirm_run_finish("s-1")
 
-    timeouts = {name: timeout for name, _, timeout in stub.calls}
-    assert timeouts["DeliverRunStart"] == RUN_START_TIMEOUT
-    assert timeouts["UpsertScalars"] == UPSERT_TIMEOUT
-    assert timeouts["DeliverRunFinish"] == RUN_FINISH_TIMEOUT
-    assert timeouts["GetOperationStats"] == STATS_TIMEOUT
-    assert timeouts["ConfirmRunFinish"] == CONFIRM_TIMEOUT
+    timeouts = {path: timeout for path, _, _, timeout in channel.calls}
+    assert timeouts["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] == RUN_START_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreService/UpsertScalars"] == UPSERT_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] == RUN_FINISH_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreService/GetOperationStats"] == STATS_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"] == CONFIRM_TIMEOUT
     assert len(set(timeouts.values())) == len(timeouts)
 
 
-def test_unimplemented_is_not_rewritten(monkeypatch, fake_rpc_stub):
+def test_unimplemented_is_not_rewritten():
     class ErrorChannel:
-        raw = object()
-
-        def call(self, method, request, timeout: Optional[float] = RPC_TIMEOUT, *, stage=Stage.RPC):
+        def call(
+            self,
+            path: str,
+            request: Any,
+            response_type: Type[_RespT],
+            timeout: Optional[float] = RPC_TIMEOUT,
+            *,
+            stage: Any = Stage.RPC,
+        ) -> _RespT:
             raise CoreGoError(
                 Stage.RPC,
                 ReasonCode.UNIMPLEMENTED,
                 "UpsertScalars is not implemented yet",
-                grpc_name="UNIMPLEMENTED",
-                grpc_code=12,
+                status_name="UNIMPLEMENTED",
+                status_code=12,
             )
 
-    monkeypatch.setattr(core_pb2_grpc, "CoreServiceStub", lambda raw: fake_rpc_stub)
     client = CoreServiceRpc(ErrorChannel())
 
     with pytest.raises(CoreGoError) as caught:
         client.upsert_scalars([], "s-1")
 
     assert caught.value.reason is ReasonCode.UNIMPLEMENTED
-    assert caught.value.grpc_name == "UNIMPLEMENTED"
-    assert caught.value.grpc_code == 12
+    assert caught.value.status_name == "UNIMPLEMENTED"
+    assert caught.value.status_code == 12

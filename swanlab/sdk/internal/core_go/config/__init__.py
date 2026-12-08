@@ -15,10 +15,10 @@ from .constants import (
     ENDPOINT_PROBE_TIMEOUT,
     EXIT_ENDPOINT_BUSY,
     EXIT_USAGE_ERROR,
-    GRPC_MAX_MESSAGE_BYTES,
     KILL_TIMEOUT,
     LOCK_FILE_MODE,
     LOCK_FILE_NAME,
+    MAX_MESSAGE_BYTES,
     MAX_UNIX_PATH_BYTES,
     PORT_FILE_EOF,
     PORT_FILE_MAX_BYTES,
@@ -40,7 +40,7 @@ from .constants import (
     UPSERT_TIMEOUT,
     WAIT_TIMEOUT,
 )
-from .errors import CoreGoError, ReasonCode, Stage, classify_start_error, reason_for_grpc
+from .errors import CoreGoError, ReasonCode, Stage, classify_start_error, reason_for_status
 
 __all__ = [
     "BINARY_NAME",
@@ -52,10 +52,10 @@ __all__ = [
     "ENDPOINT_PROBE_TIMEOUT",
     "EXIT_ENDPOINT_BUSY",
     "EXIT_USAGE_ERROR",
-    "GRPC_MAX_MESSAGE_BYTES",
     "KILL_TIMEOUT",
     "LOCK_FILE_MODE",
     "LOCK_FILE_NAME",
+    "MAX_MESSAGE_BYTES",
     "MAX_UNIX_PATH_BYTES",
     "PORT_FILE_EOF",
     "PORT_FILE_MAX_BYTES",
@@ -80,5 +80,5 @@ __all__ = [
     "ReasonCode",
     "Stage",
     "classify_start_error",
-    "reason_for_grpc",
+    "reason_for_status",
 ]

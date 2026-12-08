@@ -4,7 +4,7 @@
 @time: 2026/10/27 15:40
 @description: 结构化错误与原因码。
 
-CoreGoError 携带阶段（stage）、原因码（reason）与可选的 gRPC 状态码，
+CoreGoError 携带阶段（stage）、原因码（reason）与可选的规范 RPC 状态名/数字码，
 让上层能区分启动失败、通道超时、RPC 拒绝与 UNIMPLEMENTED。
 内部专用，不复用 swanlab/exceptions.py 中的 HTTP/DataStore 异常。
 """
@@ -20,7 +20,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
 )
 from swanlab.sdk.protocol import CoreProtocolError
 
-__all__ = ["CoreGoError", "ReasonCode", "Stage", "classify_start_error", "reason_for_grpc"]
+__all__ = ["CoreGoError", "ReasonCode", "Stage", "classify_start_error", "reason_for_status"]
 
 
 class Stage(str, Enum):
@@ -53,8 +53,8 @@ class ReasonCode(str, Enum):
     PORT_FILE_INVALID = "PORT_FILE_INVALID"
     OWNERSHIP_MISMATCH = "OWNERSHIP_MISMATCH"
     # 连接
-    GRPC_UNAVAILABLE = "GRPC_UNAVAILABLE"
-    GRPC_LOCAL_ERROR = "GRPC_LOCAL_ERROR"
+    RPC_UNAVAILABLE = "RPC_UNAVAILABLE"
+    RPC_LOCAL_ERROR = "RPC_LOCAL_ERROR"
     CHANNEL_TIMEOUT = "CHANNEL_TIMEOUT"
     # RPC
     DEADLINE_EXCEEDED = "DEADLINE_EXCEEDED"
@@ -64,7 +64,7 @@ class ReasonCode(str, Enum):
     RESOURCE_EXHAUSTED = "RESOURCE_EXHAUSTED"
     INVALID_ARGUMENT = "INVALID_ARGUMENT"
     REQUEST_TOO_LARGE = "REQUEST_TOO_LARGE"
-    GRPC_ERROR = "GRPC_ERROR"
+    RPC_ERROR = "RPC_ERROR"
     # 语义
     PROTOCOL_VIOLATION = "PROTOCOL_VIOLATION"
     RUN_START_REJECTED = "RUN_START_REJECTED"
@@ -76,10 +76,10 @@ class ReasonCode(str, Enum):
     FORK_UNSUPPORTED = "FORK_UNSUPPORTED"
 
 
-# gRPC 状态名到原因码的唯一映射，模块内不 import grpc。
-_GRPC_REASON = {
+# 规范状态名到原因码的唯一映射，纯字符串映射，不依赖传输实现。
+_STATUS_REASON = {
     "UNIMPLEMENTED": ReasonCode.UNIMPLEMENTED,
-    "UNAVAILABLE": ReasonCode.GRPC_UNAVAILABLE,
+    "UNAVAILABLE": ReasonCode.RPC_UNAVAILABLE,
     "DEADLINE_EXCEEDED": ReasonCode.DEADLINE_EXCEEDED,
     "FAILED_PRECONDITION": ReasonCode.FAILED_PRECONDITION,
     "NOT_FOUND": ReasonCode.SESSION_NOT_FOUND,
@@ -88,19 +88,16 @@ _GRPC_REASON = {
 }
 
 
-def reason_for_grpc(name: str) -> ReasonCode:
-    """把 gRPC 状态名转换为 ReasonCode；未知状态统一落到 GRPC_ERROR。
-
-    纯字符串映射，单元测试不需要安装 grpcio。
-    """
-    return _GRPC_REASON.get(str(name).strip().upper(), ReasonCode.GRPC_ERROR)
+def reason_for_status(name: str) -> ReasonCode:
+    """把规范 RPC 状态名转换为 ReasonCode；未知或其它状态统一落到 RPC_ERROR。"""
+    return _STATUS_REASON.get(str(name).strip().upper(), ReasonCode.RPC_ERROR)
 
 
 # 只有这些原因允许调用方重试同一批数据；其余都是确定性拒绝。
 _RETRYABLE_REASONS = frozenset(
     {
         ReasonCode.RESOURCE_EXHAUSTED,
-        ReasonCode.GRPC_UNAVAILABLE,
+        ReasonCode.RPC_UNAVAILABLE,
         ReasonCode.DEADLINE_EXCEEDED,
         ReasonCode.CHANNEL_TIMEOUT,
     }
@@ -114,8 +111,8 @@ class CoreGoError(CoreProtocolError):
         stage: 失败阶段。
         reason: 机器可判别的原因码。
         message: 给人看的说明。
-        grpc_name: gRPC 状态名，例如 ``"UNIMPLEMENTED"``。
-        grpc_code: gRPC 规范数字码，便于跨语言对照。
+        status_name: 规范 RPC 状态名，例如 ``"UNIMPLEMENTED"``。
+        status_code: 规范数字码，便于跨语言对照。
         detail: 有界诊断信息，例如 stderr 尾部。
         retryable: 是否允许调用方重试同一批数据；默认按 reason 判定。
     """
@@ -126,8 +123,8 @@ class CoreGoError(CoreProtocolError):
         reason: ReasonCode,
         message: str,
         *,
-        grpc_name: Optional[str] = None,
-        grpc_code: Optional[int] = None,
+        status_name: Optional[str] = None,
+        status_code: Optional[int] = None,
         detail: Optional[str] = None,
         cause: Optional[BaseException] = None,
         retryable: Optional[bool] = None,
@@ -140,16 +137,16 @@ class CoreGoError(CoreProtocolError):
         self.stage = stage
         self.reason = reason
         self.message = message
-        self.grpc_name = grpc_name
-        self.grpc_code = grpc_code
+        self.status_name = status_name
+        self.status_code = status_code
         self.detail = detail
         if cause is not None:
             self.__cause__ = cause
 
     def __str__(self) -> str:
         text = f"[{self.stage.value}/{self.reason.value}] {self.message}"
-        if self.grpc_name:
-            text += f" (grpc={self.grpc_name})"
+        if self.status_name:
+            text += f" (status={self.status_name})"
         return text
 
     def to_dict(self) -> Dict[str, Any]:
@@ -158,24 +155,24 @@ class CoreGoError(CoreProtocolError):
             "stage": self.stage.value,
             "reason": self.reason.value,
             "message": self.message,
-            "grpc_name": self.grpc_name,
-            "grpc_code": self.grpc_code,
+            "status_name": self.status_name,
+            "status_code": self.status_code,
             "detail": self.detail,
             "retryable": self.retryable,
             "too_large": self.too_large,
         }
 
 
-# 仅对 Stage.RUN_START 的 gRPC 状态码判为云端瞬态故障，避免本地阶段故障误降级。
-_TRANSIENT_START_GRPC = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
+# 仅对 Stage.RUN_START 的规范状态名判为云端瞬态故障，避免本地阶段故障误降级。
+_TRANSIENT_START_STATUS = frozenset({"UNAVAILABLE", "DEADLINE_EXCEEDED"})
 
 
 def classify_start_error(error: CoreGoError) -> CoreErrorKind:
-    """将 CoreGoError 归类为 CoreErrorKind，仅 Stage.RUN_START 按 gRPC 状态码细分。"""
+    """将 CoreGoError 归类为 CoreErrorKind，仅 Stage.RUN_START 按规范状态名细分。"""
     if error.stage is not Stage.RUN_START:
         return CORE_ERROR_KIND_OTHER
-    name = (error.grpc_name or "").strip().upper()
-    if name in _TRANSIENT_START_GRPC:
+    name = (error.status_name or "").strip().upper()
+    if name in _TRANSIENT_START_STATUS:
         return CORE_ERROR_KIND_TRANSIENT
     if name == "UNAUTHENTICATED":
         return CORE_ERROR_KIND_AUTH
