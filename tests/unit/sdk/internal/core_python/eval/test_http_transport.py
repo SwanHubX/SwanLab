@@ -23,10 +23,12 @@ class FakeResponse:
 class FakeSession:
     def __init__(self, responses=None):
         self.calls: list[tuple[str, dict]] = []
+        self.headers_seen: list[dict | None] = []
         self._responses = list(responses or [])
 
-    def post(self, url, json=None, timeout=None):  # noqa: A002 - requests 的签名
+    def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002 - requests 的签名
         self.calls.append((url, json or {}))
+        self.headers_seen.append(headers)
         return self._responses.pop(0) if self._responses else FakeResponse(200)
 
 
@@ -281,3 +283,17 @@ def test_empty_free_text_is_omitted_entirely():
     )
     assert "output" not in session.calls[0][1]["samples"][0]
     assert "reason" not in session.calls[0][1]["samples"][0]
+
+
+def test_extra_headers_are_sent_when_configured():
+    """本地无网关的 Server 用 `Payload: {"uid": N}` 表达身份；生产环境不该由客户端造这个头。"""
+    session = FakeSession()
+    t = HttpEvalTransport(
+        session,  # type: ignore[arg-type] - 假 Session 只实现 post
+        "http://127.0.0.1:8000/api",
+        username="org",
+        project="proj",
+        headers={"Payload": '{"uid":1}'},
+    )
+    t.finish({"eval_id": "3" * 32, "revision": 1, "status": "FINISHED"})
+    assert session.headers_seen[0] == {"Payload": '{"uid":1}'}
