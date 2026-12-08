@@ -1,0 +1,100 @@
+"""`swanlab.create_eval()`：创建一次评测。
+
+这一层只做三件事：参数校验、把状态目录定位到当前 run 的目录下（没有 run 时退回工作目录）、
+返回 :class:`EvalRun`。**它不发网络请求**——上报按离线队列先落盘，`flush()` 时交给传输层。
+
+路由定稿前，传输层是 :class:`UnavailableTransport`：`flush()` 会给出明确错误，而不是让调用方
+误以为已经上传。Server 路由合入后把默认传输层换掉即可，调用方代码不变。
+"""
+
+import pathlib
+from typing import Any, Optional
+
+from swanlab.sdk.internal.core_python.eval.run import FAILED, FINISHED, EvalRun
+from swanlab.sdk.internal.core_python.eval.transport import EvalTransport
+from swanlab.sdk.internal.run import get_run, has_run
+
+__all__ = ["create_eval", "UnavailableTransport"]
+
+
+class UnavailableTransport:
+    """路由未定稿时的默认传输层：明确失败，不伪装成功。"""
+
+    def _fail(self) -> None:
+        raise NotImplementedError(
+            "SwanLab eval upload routes are not available yet: this build can create an "
+            "evaluation, validate it and queue its records locally, but cannot send them. "
+            "Records stay in the local queue and will be replayed once the routes ship."
+        )
+
+    def create(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def log_summary(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def log_sample(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def finish(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+
+def create_eval(
+    *,
+    step: int,
+    dataset: str,
+    dataset_version: str,
+    scoring_rule: str,
+    metric: str,
+    checkpoint: Optional[str] = None,
+    total_samples: Optional[int] = None,
+    run: Any = None,
+    eval_id: Optional[str] = None,
+    state_dir: Any = None,
+    transport: Optional[EvalTransport] = None,
+) -> EvalRun:
+    """创建一次评测，返回可上报的句柄。
+
+    :param step: 被评的 step
+    :param dataset: 项目内数据集名
+    :param dataset_version: 不可变版本串，必须已归一化（SDK 不做静默改写）
+    :param scoring_rule: 计分规则引用，形如 ``exact_match@v1``
+    :param metric: 指标名（与 ``Series.key`` 规则一致）
+    :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
+    :param total_samples: 目标题数（可选）
+    :param run: 显式指定 run；省略时使用当前 run
+    :param eval_id: 复用既有评测时传入，默认新生成 32 位 hex
+    :param state_dir: 队列与修订号状态目录，默认在 run 目录下
+    :param transport: 传输层，默认 :class:`UnavailableTransport`
+    """
+    target_run = run
+    if target_run is None and has_run():
+        target_run = get_run()
+    if target_run is None:
+        raise RuntimeError("create_eval() needs an active run: call swanlab.init() first, or pass run=...")
+
+    run_id = getattr(target_run, "id", None) or getattr(target_run, "cuid", None)
+    if not run_id:
+        raise RuntimeError("cannot determine the run id for this evaluation")
+
+    if state_dir is None:
+        base = getattr(target_run, "dir", None)
+        state_dir = pathlib.Path(base) / "eval" if base else pathlib.Path.cwd() / ".swanlab" / "eval"
+
+    return EvalRun(
+        run_id=str(run_id),
+        step=step,
+        dataset=dataset,
+        dataset_version=dataset_version,
+        scoring_rule=scoring_rule,
+        metric=metric,
+        checkpoint=checkpoint,
+        total_samples=total_samples,
+        eval_id=eval_id,
+        state_dir=state_dir,
+        transport=transport or UnavailableTransport(),
+    )
+
+
+_ = (FINISHED, FAILED)  # re-exported for callers that need the status constants
