@@ -296,3 +296,20 @@ def test_extra_headers_are_sent_when_configured():
     )
     t.finish({"eval_id": "3" * 32, "revision": 1, "status": "FINISHED"})
     assert session.headers_seen[0] == {"Payload": '{"uid":1}'}
+
+
+def test_checkpoint_object_is_sent_inline_for_idempotent_upsert():
+    """v1 的内联形态：按 (runId, step) 幂等 upsert，回包仍是 checkpointId。"""
+    session = FakeSession()
+    transport(session).create(create_payload(checkpoint={"step": 42, "name": "ep42", "filePath": None}))
+    body = session.calls[0][1]
+    assert body["checkpoint"] == {"step": 42, "name": "ep42"}  # 空值不发键
+    assert "checkpointId" not in body
+
+
+def test_checkpoint_cuid_still_uses_checkpoint_id():
+    session = FakeSession()
+    transport(session).create(create_payload(checkpoint="c" * 24))
+    body = session.calls[0][1]
+    assert body["checkpointId"] == "c" * 24
+    assert "checkpoint" not in body
