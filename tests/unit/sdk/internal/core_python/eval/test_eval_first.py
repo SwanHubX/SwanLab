@@ -715,3 +715,37 @@ class TestFinishRevisionIsNeverBehind:
         run.finish()
         finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
         assert finish.revision > summary_revision
+
+
+class TestFreeTextLimitRejectsInsteadOfTruncating:
+    """超长 output/reason 在调用点拒绝（OUTPUT_TOO_LONG），不静默截断。
+
+    截断版进库后"短了但看着正常"，日后再补完整版会变成同一修订两行；调用方应当自己决定
+    缩短、截断还是不含。
+    """
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_output_over_the_limit_is_rejected(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="OUTPUT_TOO_LONG"):
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct", output="x" * 4097)
+
+    def test_reason_over_the_limit_is_rejected(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="OUTPUT_TOO_LONG"):
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct", reason="y" * 4097)
+
+    def test_exactly_at_the_limit_is_accepted(self, tmp_path):
+        run = self._run(tmp_path)
+        assert run.log_sample(sample_id="q_1", value=0.5, judged="correct", output="x" * 4096) == 1
