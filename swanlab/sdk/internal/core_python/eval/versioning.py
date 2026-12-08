@@ -6,6 +6,8 @@
 它就不再能当幂等键。
 """
 
+from __future__ import annotations
+
 import re
 
 _WHITESPACE = re.compile(r"\s+")

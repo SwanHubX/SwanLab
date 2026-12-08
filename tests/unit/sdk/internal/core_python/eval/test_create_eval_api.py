@@ -1,5 +1,7 @@
 """`create_eval()` 公共接口的测试：参数校验、状态目录定位、路由未定稿时的明确失败。"""
 
+from typing import Any, cast
+
 import pytest
 
 from swanlab.sdk.cmd.eval import UnavailableTransport, create_eval
@@ -7,12 +9,12 @@ from swanlab.sdk.internal.core_python.eval import RecordingTransport
 
 
 class FakeRun:
-    def __init__(self, run_id="run-abc", directory=None):
+    def __init__(self, run_id: str = "run-abc", directory: Any = None) -> None:
         self.id = run_id
         self.dir = directory
 
 
-def _kwargs(**over):
+def _kwargs(**over: Any) -> dict[str, Any]:
     base = dict(
         step=1000,
         dataset="mnist",
@@ -56,11 +58,12 @@ def test_records_survive_and_replay_later(tmp_path):
     run = FakeRun(directory=tmp_path)
     ev = create_eval(run=run, transport=RecordingTransport(), **_kwargs())
     ev.log(score=0.82, correct=82, total=100)
-    first_transport = ev._transport
+    first_transport = cast(RecordingTransport, ev._transport)
     # simulate a new process that picks the same eval back up
     again = create_eval(run=run, transport=RecordingTransport(), eval_id=ev.eval_id, **_kwargs())
     assert again.last_revision == 1
     assert again.pending == 2  # 续传：create（首次入队的那条）+ summary，不重复入队 create
+    again_transport = cast(RecordingTransport, again._transport)
     assert again.flush() == 2
-    assert [name for name, _ in again._transport.calls] == ["create", "log_summary"]
+    assert [name for name, _ in again_transport.calls] == ["create", "log_summary"]
     assert first_transport.calls == []
