@@ -4,6 +4,8 @@
 再填：接口按 PRD 第七节定形，接上时调用方代码不需要改。
 """
 
+from __future__ import annotations
+
 from typing import Any, Protocol
 
 

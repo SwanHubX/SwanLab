@@ -7,6 +7,8 @@ Server 侧对形状的校验是 `^[0-9a-f]{32}$`，这里的正则与之逐字�
 避免"各自单测都过、联调才炸"。
 """
 
+from __future__ import annotations
+
 import uuid
 
 EVAL_ID_PATTERN = r"^[0-9a-f]{32}$"

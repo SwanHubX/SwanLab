@@ -5,6 +5,7 @@
 """
 
 import json
+from typing import Any
 
 import pytest
 
@@ -151,8 +152,8 @@ class TestQueue:
 
 
 class TestEvalRun:
-    def _run(self, tmp_path, **kwargs):
-        args = dict(
+    def _run(self, tmp_path: Any, **kwargs: Any) -> EvalRun:
+        args: dict[str, Any] = dict(
             run_id="run-1",
             step=1000,
             dataset="mnist",
