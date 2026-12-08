@@ -253,3 +253,76 @@ class TestEvalRun:
         payloads = [json.loads(line) for line in lines]
         assert [p["kind"] for p in payloads] == ["create", "summary"]
         assert payloads[1]["revision"] == 1
+
+
+class TestRevisionScope:
+    """修订 = 一次完整摘要的快照；逐题判分挂在当前修订上，由 log() 收尾。
+
+    House 侧要用 revision 区分「同一修订内的真冲突」与「更高修订的合法重评」，所以 SDK 的修订
+    语义必须与之对齐：不能每条记录各占一个修订号。
+    """
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1000,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_samples_share_one_revision_until_a_summary_closes_it(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", correct=True)
+        run.log_sample(sample_id="q_2", correct=False)
+        assert run.current_revision == 1
+        assert run.revision_open is True
+        records = [r for r in run._queue.pending() if r.kind == "sample"]
+        assert {r.revision for r in records} == {1}
+
+    def test_summary_completes_the_revision_and_the_next_one_is_new(self, tmp_path):
+        run = self._run(tmp_path)
+        round1 = run.log(score=0.5, correct=5, total=10)
+        assert round1 == 1
+        assert run.revision_open is False
+        run.log_sample(sample_id="q_1", correct=True)
+        assert run.current_revision == 2
+        round2 = run.log(score=0.6, correct=6, total=10)
+        assert round2 == 2
+        assert run.revision_open is False
+
+    def test_summary_records_carry_the_completion_marker(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log(score=0.5)
+        run.finish()
+        summaries = [r for r in run._queue.pending() if r.kind == "summary"]
+        assert summaries[0].payload["complete"] is True
+
+    def test_finish_closes_the_open_revision_instead_of_opening_another(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", correct=True)
+        revision = run.current_revision
+        run.finish()
+        finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
+        assert finish.revision == revision
+        assert finish.payload["complete"] is True
+        assert run.revision_open is False
+
+    def test_revisions_never_regress_across_restart(self, tmp_path):
+        first = self._run(tmp_path)
+        first.log(score=0.5)  # revision 1, closed
+        same = EvalRun(
+            run_id="run-1",
+            step=1000,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            eval_id=first.eval_id,
+            transport=RecordingTransport(),
+        )
+        assert same.log(score=0.6) == 2
