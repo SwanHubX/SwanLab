@@ -509,3 +509,41 @@ class TestMetricAndScoringRuleRefs:
             transport=RecordingTransport(),
         )
         run.log(score=0.9, correct=900, total=900)  # 未声明目标范围时不做上限校验
+
+
+class TestTruncatedQueueFile:
+    """评审接受的隐患：写队列文件时被杀，可能留下半行。
+
+    `_rewrite` 现在在 rename 之前 fsync（与 enqueue 一致）；读取侧再容忍"最后一行被截断"，
+    因为那是没写完的记录、从未被 ack，重放时会重新产生。中间行损坏仍然抛错。
+    """
+
+    def _queue(self, tmp_path):
+        return EvalQueue(tmp_path, "3" * 32)
+
+    def test_truncated_last_line_is_ignored(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.enqueue("create", 0, {"a": 1})
+        queue.enqueue("summary", 1, {"a": 2})
+        path = queue.path
+        text = path.read_text()
+        path.write_text(text[: -len('{"kind":"summary","eval_id":"' + "3" * 32 + '","revision":1')])  # 半行
+        assert [r.revision for r in queue.pending()] == [0]
+
+    def test_last_line_without_newline_but_valid_is_kept(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.enqueue("create", 0, {"a": 1})
+        path = queue.path
+        path.write_text(path.read_text().rstrip("\n"))
+        assert [r.revision for r in queue.pending()] == [0]
+
+    def test_corrupt_middle_line_still_raises(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.enqueue("create", 0, {"a": 1})
+        queue.enqueue("summary", 1, {"a": 2})
+        path = queue.path
+        lines = path.read_text().splitlines()
+        lines[0] = "{not json"
+        path.write_text("\n".join(lines) + "\n")
+        with pytest.raises(json.JSONDecodeError):
+            queue.pending()
