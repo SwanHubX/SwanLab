@@ -326,3 +326,49 @@ class TestRevisionScope:
             transport=RecordingTransport(),
         )
         assert same.log(score=0.6) == 2
+
+
+class TestCompletedRevisionIsClosed:
+    """验收项（Cindy 第 5 条，服务端会回 409）：已完成修订之后来的样本必须进更高的修订。
+
+    SDK 不能"先发再被拒"——那会把一次 409 变成用户可见的失败。这里用队列内容做不变量断言：
+    任何 sample 记录的修订号，都不能是已经带 complete 标记的修订。
+    """
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1000,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_no_sample_shares_a_revision_with_a_completed_summary(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", correct=True)
+        run.log(score=0.5, correct=1, total=1)  # 关闭修订 1
+        run.log_sample(sample_id="q_2", correct=False)  # 必须落在修订 2
+        run.log(score=1.0, correct=1, total=1)  # 关闭修订 2
+        run.finish()
+
+        records = run._queue.pending()
+        assert any(r.kind == "sample" for r in records)
+        # 不变量：在队列顺序里，任何 sample 都不能排在同修订的收尾记录之后。
+        completed_seen: set[int] = set()
+        for record in records:
+            if record.kind in ("summary", "finish") and record.payload.get("complete"):
+                completed_seen.add(record.revision)
+            elif record.kind == "sample":
+                assert record.revision not in completed_seen, (
+                    f"sample enqueued after its revision {record.revision} was completed"
+                )
+
+    def test_sample_after_summary_gets_a_strictly_higher_revision(self, tmp_path):
+        run = self._run(tmp_path)
+        first = run.log(score=0.5)
+        sample_revision = run.log_sample(sample_id="q_1", correct=True)
+        assert sample_revision > first
