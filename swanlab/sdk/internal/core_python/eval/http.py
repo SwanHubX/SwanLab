@@ -20,7 +20,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Optional
 
 from requests import Session
 
@@ -56,12 +56,16 @@ class HttpEvalTransport:
         username: str,
         project: str,
         timeout: float = 30.0,
+        headers: Optional[dict[str, str]] = None,
     ) -> None:
         self._session = session
         self._base = base_url.rstrip("/")
         self._username = username
         self._project = project
         self._timeout = timeout
+        #: 额外的请求头。部署在网关后面时不需要；**本地无网关**的 Server 用
+        #: ``Payload: {"uid": N}`` 表达身份（生产由网关注入，客户端不该自己造这个头）。
+        self._headers = dict(headers or {})
         #: create 需要的、队列记录里没有的运行时上下文由调用方补齐
         self._created: set[str] = set()
 
@@ -69,6 +73,9 @@ class HttpEvalTransport:
 
     def _url(self, path: str) -> str:
         return f"{self._base}/{path.lstrip('/')}"
+
+    def _post(self, url: str, body: dict[str, Any]) -> Any:
+        return self._session.post(url, json=body, headers=self._headers or None, timeout=self._timeout)
 
     def _handle(self, response: Any) -> dict[str, Any]:
         """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。"""
@@ -130,7 +137,7 @@ class HttpEvalTransport:
         if payload.get("total_samples") is not None:
             body["targetSamples"] = payload["total_samples"]
         url = self._url(f"projects/{self._username}/{self._project}/evals")
-        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+        self._handle(self._post(url, body))
         self._created.add(eval_id)
 
     def log_summary(self, payload: dict[str, Any]) -> None:
@@ -144,7 +151,7 @@ class HttpEvalTransport:
             "total": payload["total"],
         }
         url = self._url(f"evals/{payload['eval_id']}/summary")
-        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+        self._handle(self._post(url, body))
 
     def log_sample(self, payload: dict[str, Any]) -> None:
         # samples 的 schema：`sampleId`/`metric` 必填，`value`/`judged`/`output`/`reason` 可选。
@@ -165,12 +172,12 @@ class HttpEvalTransport:
             sample["reason"] = payload["reason"]
         body = {"revision": payload["revision"], "samples": [sample]}
         url = self._url(f"evals/{payload['eval_id']}/samples")
-        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+        self._handle(self._post(url, body))
 
     def finish(self, payload: dict[str, Any]) -> None:
         body = {"revision": payload["revision"], "status": payload["status"]}
         url = self._url(f"evals/{payload['eval_id']}/finish")
-        self._handle(self._session.post(url, json=body, timeout=self._timeout))
+        self._handle(self._post(url, body))
 
 
 __all__ = ["HttpEvalTransport"]
