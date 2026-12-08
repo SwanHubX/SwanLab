@@ -443,3 +443,69 @@ class TestServerRejections:
         run = self._run(tmp_path, Offline())
         assert run.flush() == 0  # 网络错误不算失败，记录保留
         assert run.pending == 1
+
+
+class TestMetricAndScoringRuleRefs:
+    """两个引用字段：`metric` 必须已是规范 Series key，`scoring_rule` 形如 name@version。"""
+
+    def test_metric_accepts_canonical_key(self):
+        from swanlab.sdk.internal.core_python.eval.refs import ensure_metric_id
+
+        assert ensure_metric_id("accuracy") == "accuracy"
+        assert ensure_metric_id("eval/accuracy") == "eval/accuracy"
+
+    def test_metric_rejects_non_canonical_instead_of_rewriting(self):
+        from swanlab.sdk.internal.core_python.eval.refs import ensure_metric_id
+
+        with pytest.raises(ValueError, match="not a canonical Series key"):
+            ensure_metric_id(" accuracy ")
+        with pytest.raises(ValueError, match="must not be empty"):
+            ensure_metric_id("")
+
+    def test_metric_over_128_bytes_rejected(self):
+        from swanlab.sdk.internal.core_python.eval.refs import ensure_metric_id
+
+        with pytest.raises(ValueError, match="limit is 128"):
+            ensure_metric_id("a" * 129)
+
+    @pytest.mark.parametrize("value", ["exact_match@v1", "llm_judge@2026-12-08"])
+    def test_scoring_rule_accepts_name_at_version(self, value):
+        from swanlab.sdk.internal.core_python.eval.refs import ensure_scoring_rule_ref
+
+        assert ensure_scoring_rule_ref(value) == value
+
+    @pytest.mark.parametrize("value", ["exact_match", "@v1", "name@", "a b@v1", ""])
+    def test_scoring_rule_rejects_bad_shapes(self, value):
+        from swanlab.sdk.internal.core_python.eval.refs import ensure_scoring_rule_ref
+
+        with pytest.raises(ValueError):
+            ensure_scoring_rule_ref(value)
+
+    def test_declared_total_samples_caps_reported_total(self, tmp_path):
+        run = EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            total_samples=100,
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+        run.log(score=0.5, correct=100, total=100)  # 正好覆盖目标范围，允许
+        with pytest.raises(ValueError, match="exceeds the declared total_samples"):
+            run.log(score=0.5, correct=101, total=101)
+
+    def test_no_declared_total_means_no_cap(self, tmp_path):
+        run = EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+        run.log(score=0.9, correct=900, total=900)  # 未声明目标范围时不做上限校验
