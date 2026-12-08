@@ -73,6 +73,7 @@ def test_copy_shares_connection_pool():
     其中重新执行 init_poolmanager() 并清空 proxy_manager。
     """
     adapter = create(timeout=10).get_adapter("https://")
+    assert isinstance(adapter, TimeoutHTTPAdapter)
 
     clone = copy.copy(adapter)
 
@@ -84,6 +85,7 @@ def test_copy_shares_connection_pool():
 def test_derive_retry_adapter_shares_pool_and_isolates_max_retries():
     """派生 adapter 共用连接池，且不改变原 adapter 的重试配置。"""
     adapter = create(timeout=10, default_retry=5).get_adapter("http://")
+    assert isinstance(adapter, TimeoutHTTPAdapter)
 
     no_retry = adapter._derive(0)
     two_retry = adapter._derive(2)
@@ -113,7 +115,7 @@ class _KeepAliveHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def log_message(self, *args):  # pragma: no cover
+    def log_message(self, format: str, *args: object) -> None:  # pragma: no cover
         pass
 
 
