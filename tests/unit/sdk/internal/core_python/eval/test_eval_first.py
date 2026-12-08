@@ -175,8 +175,8 @@ class TestEvalRun:
     def test_flush_replays_in_order(self, tmp_path):
         transport = RecordingTransport()
         run = self._run(tmp_path, transport=transport)
-        run.log(score=0.82, correct=82, total=100)
-        run.log_sample(sample_id="q_042", correct=True, output="42")
+        run.log(score=0.82, correct=82, incorrect=18)
+        run.log_sample(sample_id="q_042", value=0.9, judged="correct", output="42")
         run.finish()
         assert run.flush() == 4
         assert [name for name, _ in transport.calls] == ["create", "log_summary", "log_sample", "finish"]
@@ -221,15 +221,15 @@ class TestEvalRun:
     def test_log_requires_consistent_counts(self, tmp_path):
         run = self._run(tmp_path)
         with pytest.raises(ValueError):
-            run.log(score=0.9, correct=11, total=10)
+            run.log(score=0.9, correct=11, incorrect=10, failed=-1)
         with pytest.raises(ValueError):
-            run.log(score=0.9, correct=-1, total=10)
+            run.log(score=0.9, correct=-1)
 
     def test_sample_ids_are_unique_within_eval(self, tmp_path):
         run = self._run(tmp_path)
-        run.log_sample(sample_id="q_1", correct=True)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
         with pytest.raises(ValueError, match="duplicate sample_id"):
-            run.log_sample(sample_id="q_1", correct=False)
+            run.log_sample(sample_id="q_1", value=0.5, judged="incorrect")
 
     def test_cannot_report_after_finish(self, tmp_path):
         run = self._run(tmp_path)
@@ -237,7 +237,7 @@ class TestEvalRun:
         with pytest.raises(RuntimeError):
             run.log(score=0.1)
         with pytest.raises(RuntimeError):
-            run.log_sample(sample_id="q_1", correct=True)
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct")
 
     def test_finish_twice_is_idempotent_but_cannot_change_status(self, tmp_path):
         run = self._run(tmp_path)
@@ -248,7 +248,7 @@ class TestEvalRun:
 
     def test_queue_file_is_jsonl(self, tmp_path):
         run = self._run(tmp_path)
-        run.log(score=0.7, correct=7, total=10)
+        run.log(score=0.7, correct=7, incorrect=3)
         lines = (tmp_path / "queue" / f"{run.eval_id}.jsonl").read_text().strip().splitlines()
         payloads = [json.loads(line) for line in lines]
         assert [p["kind"] for p in payloads] == ["create", "summary"]
@@ -276,8 +276,8 @@ class TestRevisionScope:
 
     def test_samples_share_one_revision_until_a_summary_closes_it(self, tmp_path):
         run = self._run(tmp_path)
-        run.log_sample(sample_id="q_1", correct=True)
-        run.log_sample(sample_id="q_2", correct=False)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
+        run.log_sample(sample_id="q_2", value=0.5, judged="incorrect")
         assert run.current_revision == 1
         assert run.revision_open is True
         records = [r for r in run._queue.pending() if r.kind == "sample"]
@@ -285,12 +285,12 @@ class TestRevisionScope:
 
     def test_summary_completes_the_revision_and_the_next_one_is_new(self, tmp_path):
         run = self._run(tmp_path)
-        round1 = run.log(score=0.5, correct=5, total=10)
+        round1 = run.log(score=0.5, correct=5, incorrect=5)
         assert round1 == 1
         assert run.revision_open is False
-        run.log_sample(sample_id="q_1", correct=True)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
         assert run.current_revision == 2
-        round2 = run.log(score=0.6, correct=6, total=10)
+        round2 = run.log(score=0.6, correct=6, incorrect=4)
         assert round2 == 2
         assert run.revision_open is False
 
@@ -303,7 +303,7 @@ class TestRevisionScope:
 
     def test_finish_closes_the_open_revision_instead_of_opening_another(self, tmp_path):
         run = self._run(tmp_path)
-        run.log_sample(sample_id="q_1", correct=True)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
         revision = run.current_revision
         run.finish()
         finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
@@ -349,10 +349,10 @@ class TestCompletedRevisionIsClosed:
 
     def test_no_sample_shares_a_revision_with_a_completed_summary(self, tmp_path):
         run = self._run(tmp_path)
-        run.log_sample(sample_id="q_1", correct=True)
-        run.log(score=0.5, correct=1, total=1)  # 关闭修订 1
-        run.log_sample(sample_id="q_2", correct=False)  # 必须落在修订 2
-        run.log(score=1.0, correct=1, total=1)  # 关闭修订 2
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
+        run.log(score=0.5, correct=1, incorrect=0)  # 关闭修订 1
+        run.log_sample(sample_id="q_2", value=0.5, judged="incorrect")  # 必须落在修订 2
+        run.log(score=1.0, correct=1, incorrect=0)  # 关闭修订 2
         run.finish()
 
         records = run._queue.pending()
@@ -370,7 +370,7 @@ class TestCompletedRevisionIsClosed:
     def test_sample_after_summary_gets_a_strictly_higher_revision(self, tmp_path):
         run = self._run(tmp_path)
         first = run.log(score=0.5)
-        sample_revision = run.log_sample(sample_id="q_1", correct=True)
+        sample_revision = run.log_sample(sample_id="q_1", value=0.5, judged="correct")
         assert sample_revision > first
 
 
@@ -493,9 +493,9 @@ class TestMetricAndScoringRuleRefs:
             state_dir=tmp_path,
             transport=RecordingTransport(),
         )
-        run.log(score=0.5, correct=100, total=100)  # 正好覆盖目标范围，允许
+        run.log(score=0.5, correct=100, incorrect=0)  # 正好覆盖目标范围，允许
         with pytest.raises(ValueError, match="exceeds the declared total_samples"):
-            run.log(score=0.5, correct=101, total=101)
+            run.log(score=0.5, correct=101, incorrect=0)
 
     def test_no_declared_total_means_no_cap(self, tmp_path):
         run = EvalRun(
@@ -508,7 +508,7 @@ class TestMetricAndScoringRuleRefs:
             state_dir=tmp_path,
             transport=RecordingTransport(),
         )
-        run.log(score=0.9, correct=900, total=900)  # 未声明目标范围时不做上限校验
+        run.log(score=0.9, correct=900, incorrect=0)  # 未声明目标范围时不做上限校验
 
 
 class TestTruncatedQueueFile:
@@ -547,3 +547,92 @@ class TestTruncatedQueueFile:
         path.write_text("\n".join(lines) + "\n")
         with pytest.raises(json.JSONDecodeError):
             queue.pending()
+
+
+class TestSampleShapeRules:
+    """两种对称坏形必须在 SDK 侧就被拒绝（Server 侧再拒一次，House 侧统计历史坏形）。"""
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_correct_and_incorrect_require_a_value(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="requires a value"):
+            run.log_sample(sample_id="q_1", judged="correct")
+        with pytest.raises(ValueError, match="requires a value"):
+            run.log_sample(sample_id="q_2", judged="incorrect")
+
+    def test_unjudged_requires_a_value(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="report a value"):
+            run.log_sample(sample_id="q_1")
+
+    def test_failed_must_not_carry_a_value(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="must not carry a value"):
+            run.log_sample(sample_id="q_1", value=0.42, judged="failed")
+
+    def test_failed_without_value_is_accepted(self, tmp_path):
+        run = self._run(tmp_path)
+        assert run.log_sample(sample_id="q_1", judged="failed") == 1
+
+    def test_unjudged_with_value_is_accepted(self, tmp_path):
+        run = self._run(tmp_path)
+        assert run.log_sample(sample_id="q_1", value=0.6) == 1
+
+    def test_rejects_unknown_judged_value(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="judged must be one of"):
+            run.log_sample(sample_id="q_1", value=0.5, judged="maybe")
+
+    def test_rejects_non_numeric_value(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(TypeError, match="value must be a number"):
+            run.log_sample(sample_id="q_1", value="0.5")  # type: ignore[arg-type]
+
+
+class TestSummaryClassCounts:
+    """log() 收分类计数，total 由 SDK 派生，reported 用于覆盖上限。"""
+
+    def _run(self, tmp_path, total_samples=None):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            total_samples=total_samples,
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_total_is_derived_from_correct_and_incorrect(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log(score=0.82, correct=78, incorrect=18, failed=3, unjudged=1)
+        summary = [r for r in run._queue.pending() if r.kind == "summary"][0]
+        assert summary.payload["total"] == 96  # 78 + 18
+        assert summary.payload["failed"] == 3
+        assert summary.payload["unjudged"] == 1
+
+    def test_reported_caps_against_declared_total_samples(self, tmp_path):
+        run = self._run(tmp_path, total_samples=100)
+        run.log(score=0.9, correct=90, incorrect=5, failed=4, unjudged=1)  # reported = 100
+        with pytest.raises(ValueError, match="exceeds the declared total_samples"):
+            run.log(score=0.9, correct=95, incorrect=5, failed=1, unjudged=0)  # 101
+
+    def test_rejects_negative_class_counts(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="must be a non-negative int"):
+            run.log(score=0.5, correct=-1)
+        with pytest.raises(ValueError, match="must be a non-negative int"):
+            run.log(score=0.5, failed=-2)

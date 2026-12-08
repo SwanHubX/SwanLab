@@ -57,7 +57,7 @@ def test_dataset_version_is_rejected_not_rewritten(tmp_path):
 def test_records_survive_and_replay_later(tmp_path):
     run = FakeRun(directory=tmp_path)
     ev = create_eval(run=run, transport=RecordingTransport(), **_kwargs())
-    ev.log(score=0.82, correct=82, total=100)
+    ev.log(score=0.82, correct=82, incorrect=18)
     first_transport = cast(RecordingTransport, ev._transport)
     # simulate a new process that picks the same eval back up
     again = create_eval(run=run, transport=RecordingTransport(), eval_id=ev.eval_id, **_kwargs())
