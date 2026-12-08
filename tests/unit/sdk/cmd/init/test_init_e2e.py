@@ -12,6 +12,7 @@
   - TestInitSettingsPriority : 配置优先级（全局 < 自定义 < 传参）
   - TestInitResumeValidation : resume/id 校验逻辑
   - TestInitOnlineMode       : online 模式，依赖本文件内的 HTTP mock fixtures
+  - TestInitOnlineSkipStore  : online + core.skip_store，本地不产生任何文件
   - TestOnlineMultipleInit   : online 模式多次 init/finish，验证 finish 后 client 重置与重新认证
   - TestInitFactoryDispatch  : 验证 factory 模式按模式分派组件类型
   - TestRunSave              : run.save() 各 policy / 各模式的端到端行为
@@ -25,20 +26,32 @@ from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
+import requests
 import responses as responses_lib
 import yaml
 
+from swanlab.exceptions import AuthenticationError
 from swanlab.sdk.cmd.init import init
 from swanlab.sdk.cmd.login import login_cli
 from swanlab.sdk.cmd.merge_settings import merge_settings
-from swanlab.sdk.internal.bus import MetricLogEvent, RunEmitter
-from swanlab.sdk.internal.core_python import client
-from swanlab.sdk.internal.pkg import console, fork
+from swanlab.sdk.internal.bus import FileSaveEvent, MetricLogEvent, RunEmitter
+from swanlab.sdk.internal.core_python import CorePython, client
+from swanlab.sdk.internal.core_python.watcher import NullFileWatcher
+from swanlab.sdk.internal.pkg import console, fork, helper
+from swanlab.sdk.internal.probe_python import ProbePython
 from swanlab.sdk.internal.run import Run, get_run, has_run
 from swanlab.sdk.internal.run.components import BackgroundConsumer, NullConsumer, NullEmitter
 from swanlab.sdk.internal.run.components.config import config as global_config
 from swanlab.sdk.internal.settings import Settings, create_settings
+from swanlab.sdk.protocol import CoreEnum
 from swanlab.sdk.typings.run import ModeType
+
+
+@pytest.fixture(autouse=True)
+def _use_python_core():
+    """本文件基于 responses HTTP mock 验证内置 CorePython 链路。"""
+    helper.set_core_impl(CoreEnum.CORE_PYTHON)
+
 
 # ============================================================
 # Online 模式测试常量
@@ -273,6 +286,36 @@ def logged_in_client(mock_login_api, mock_online_settings):
     yield
 
 
+@pytest.fixture
+def offline_warnings(monkeypatch):
+    """捕获降级告警，便于断言只告警一次。"""
+    messages = []
+    original = console.warning
+
+    def _warning(*args, **kwargs):
+        messages.append(" ".join(str(arg) for arg in args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("swanlab.sdk.cmd.init.console.warning", _warning)
+    return messages
+
+
+@pytest.fixture
+def offline_errors(monkeypatch):
+    """捕获上游错误的打印，验证错误在发生处就已被记录。"""
+    messages = []
+    original = console.error
+
+    def _error(*args, **kwargs):
+        # console.trace 通过 console_args 传入终端文案
+        console_args = kwargs.get("console_args") or args
+        messages.append(" ".join(str(arg) for arg in console_args))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("swanlab.sdk.cmd.init.console.error", _error)
+    return messages
+
+
 # ============================================================
 # TestInitDisabledMode
 # ============================================================
@@ -285,6 +328,13 @@ class TestInitDisabledMode:
 
         assert isinstance(run, Run)
         assert has_run()
+
+    def test_init_on_online_error_is_merged_into_settings(self):
+        """init 参数应写入本次 run 的 settings，供后续降级策略使用"""
+        run = init(mode="disabled", on_online_error="raise")
+
+        assert run._ctx.config.settings.on_online_error == "raise"
+        run.finish()
 
     def test_init_does_not_create_log_dir(self):
         """disabled 模式不得创建日志目录"""
@@ -375,10 +425,10 @@ class TestInitLocalMode:
         log_dir = tmp_path / "root-owned-log-dir"
         log_dir.mkdir()
 
-        def deny_tempfile(*args, **kwargs):
+        def deny_mkstemp(*args, **kwargs):
             raise PermissionError(errno.EACCES, "Permission denied")
 
-        monkeypatch.setattr("swanlab.sdk.internal.pkg.fs.dir.tempfile.TemporaryFile", deny_tempfile)
+        monkeypatch.setattr("swanlab.sdk.internal.pkg.fs.dir.tempfile.mkstemp", deny_mkstemp)
 
         with pytest.raises(PermissionError, match="Directory .* is not writable"):
             init(mode="local", log_dir=str(log_dir))
@@ -695,6 +745,472 @@ class TestInitOnlineMode:
         payload = json.loads(cast(bytes, experiment_calls[0].request.body))
         assert payload["name"] == "test-save-exp"
         assert run._ctx.config.settings.experiment.name == "test-save-exp"
+
+
+# ============================================================
+# TestInitOnlineStartFallback
+# ============================================================
+
+
+class TestInitOnlineStartFallback:
+    PROJECT_URL = f"{API_HOST}/api/project/{USERNAME}/{PROJECT}"
+
+    @staticmethod
+    def _assert_offline_run(run: Run, warnings: list[str]) -> None:
+        assert run.mode == "offline"
+        assert run._ctx.config.settings.mode == "offline"
+        assert run.dir.exists()
+        assert len([m for m in warnings if "falling back to offline mode" in m]) == 1
+        with pytest.raises(ValueError):
+            _ = run.url
+        with pytest.raises(ValueError):
+            _ = run.path
+
+    def test_project_503_degrades_to_offline(self, logged_in_client, rsps, offline_warnings, offline_errors):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        # 上游错误在 Core 内打印，降级告警只负责通知策略
+        assert any("Failed to start run" in message for message in offline_errors)
+        assert not client.exists()
+        run.log({"loss": 1.0})
+        run.finish()
+        assert (run.dir / f"run-{run.id}.swanlab").exists()
+
+    def test_project_malformed_response_degrades_to_offline(self, logged_in_client, rsps, offline_warnings):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, body="<html>bad gateway</html>", status=200)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+
+    def test_project_503_with_raise_policy(self, logged_in_client, rsps):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+
+        with pytest.raises(RuntimeError):
+            init(mode="online", project=PROJECT, on_online_error="raise")
+
+    def test_project_forbidden_degrades_to_offline(self, logged_in_client, rsps, offline_warnings, offline_errors):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, json={"message": "forbidden"}, status=403)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        assert any("Authentication with SwanLab online service failed" in message for message in offline_warnings)
+        run.log({"loss": 1.0})
+        run.finish()
+        assert any("Authentication with SwanLab online service failed" in message for message in offline_errors)
+        assert (run.dir / f"run-{run.id}.swanlab").exists()
+
+    def test_project_forbidden_with_raise_policy(self, logged_in_client, rsps):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, json={"message": "forbidden"}, status=403)
+
+        with pytest.raises(AuthenticationError):
+            init(mode="online", project=PROJECT, on_online_error="raise")
+
+    def test_resume_must_degrades_with_warning(self, logged_in_client, rsps, offline_warnings):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+
+        run = init(mode="online", project=PROJECT, id=RUN_ID, resume="must")
+
+        self._assert_offline_run(run, offline_warnings)
+        assert any('resume="must"' in message for message in offline_warnings)
+
+    def test_project_503_with_skip_store_keeps_local_data(self, logged_in_client, rsps, offline_warnings):
+        merge_settings({"core": {"skip_store": True}})
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        assert run._ctx.config.settings.core.skip_store is False
+        run.log({"loss": 2.0})
+        run.finish()
+        assert (run.dir / f"run-{run.id}.swanlab").exists()
+
+    def test_fallback_start_failure_raises(self, logged_in_client, rsps, offline_warnings, monkeypatch):
+        """降级后的 Core 再次启动失败时，应把错误抛给调用方，而不是继续静默降级。"""
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import DeliverRunStartResponse
+        from swanlab.sdk.cmd import init as init_module
+
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+        fallback_core = MagicMock()
+        fallback_core.deliver_run_start.return_value = DeliverRunStartResponse(
+            success=False, message="fallback start failed"
+        )
+        monkeypatch.setattr(init_module, "create_core", MagicMock(return_value=fallback_core))
+        monkeypatch.setattr(init_module, "create_probe", MagicMock(return_value=MagicMock()))
+
+        with pytest.raises(RuntimeError, match="fallback start failed"):
+            init(mode="online", project=PROJECT)
+
+    @staticmethod
+    def _assert_disabled_run(run: Run, warnings: list[str]) -> None:
+        assert run.mode == "disabled"
+        assert run._ctx.config.settings.mode == "disabled"
+        assert run._ctx.config.settings.core.skip_store is False
+        # disabled 降级必须重建为不做任何上报的 probe，避免退化成 online probe
+        assert run._ctx.probe._disabled is True
+        assert len([m for m in warnings if "falling back to disabled mode" in m]) == 1
+        with pytest.raises(ValueError):
+            _ = run.url
+        with pytest.raises(ValueError):
+            _ = run.path
+
+    def test_project_503_degrades_to_disabled(self, logged_in_client, rsps, offline_warnings):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+
+        run = init(mode="online", project=PROJECT, on_online_error="disabled")
+
+        self._assert_disabled_run(run, offline_warnings)
+        assert not client.exists()
+        run.log({"loss": 1.0})
+        run.finish()
+        assert not (run.dir / f"run-{run.id}.swanlab").exists()
+
+    def test_resume_must_degrades_to_disabled_with_warning(self, logged_in_client, rsps, offline_warnings):
+        rsps.add(responses_lib.GET, self.PROJECT_URL, status=503)
+
+        run = init(mode="online", project=PROJECT, id=RUN_ID, resume="must", on_online_error="disabled")
+
+        self._assert_disabled_run(run, offline_warnings)
+        assert any("no data will be recorded" in message for message in offline_warnings)
+        run.finish()
+
+
+def test_login_error_classification_excludes_config_errors():
+    """URL / 协议配置错误不应被判定为可降级的连接错误。"""
+    from requests.exceptions import InvalidURL
+
+    from swanlab.sdk.internal.pkg.client import is_transient_login_error
+
+    assert is_transient_login_error(requests.ConnectionError("boom"))
+    assert not is_transient_login_error(InvalidURL("bad url"))
+    assert not is_transient_login_error(AuthenticationError("bad key"))
+
+
+# ============================================================
+# TestInitOnlineLoginFallback
+# ============================================================
+
+
+class TestInitOnlineLoginFallback:
+    LOGIN_URL = f"{API_HOST}/api/login/api_key"
+
+    @pytest.fixture(autouse=True)
+    def _api_key(self):
+        merge_settings({"api_key": API_KEY})
+
+    @staticmethod
+    def _assert_offline_run(run: Run, warnings: list[str]) -> None:
+        assert run.mode == "offline"
+        assert run._ctx.config.settings.mode == "offline"
+        assert run.dir.exists()
+        assert len([m for m in warnings if "falling back to offline mode" in m]) == 1
+
+    def test_login_connection_error_degrades_to_offline(
+        self, rsps, mock_online_settings, offline_warnings, offline_errors
+    ):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, body=requests.ConnectionError("boom"))
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        # 连接不可达时不再刷 ERROR / retry，只保留带 🚨 的降级 warning
+        assert offline_errors == []
+        assert any("🚨" in message for message in offline_warnings)
+        assert not client.exists()
+        run.log({"loss": 1.0})
+        run.finish()
+        assert (run.dir / f"run-{run.id}.swanlab").exists()
+
+    def test_login_connection_error_degrades_to_disabled(self, rsps, mock_online_settings, offline_warnings):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, body=requests.ConnectionError("boom"))
+
+        run = init(mode="online", project=PROJECT, on_online_error="disabled")
+
+        assert run.mode == "disabled"
+        assert len([m for m in offline_warnings if "falling back to disabled mode" in m]) == 1
+        assert not client.exists()
+        run.log({"loss": 1.0})
+        run.finish()
+
+    def test_login_503_degrades_to_offline(self, rsps, mock_online_settings, offline_warnings):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, status=503)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        run.finish()
+
+    def test_login_malformed_response_degrades_to_offline(self, rsps, mock_online_settings, offline_warnings):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, json={}, status=200)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        run.finish()
+
+    def test_login_connection_error_with_raise_policy(self, rsps, mock_online_settings):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, body=requests.ConnectionError("boom"))
+
+        with pytest.raises(AuthenticationError) as exc:
+            init(mode="online", project=PROJECT, on_online_error="raise")
+
+        assert isinstance(exc.value.__cause__, requests.ConnectionError)
+
+    def test_login_unauthorized_degrades_to_offline(self, rsps, mock_online_settings, offline_warnings, offline_errors):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, json={"message": "unauthorized"}, status=401)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        assert any("🚨 Authentication with SwanLab online service failed" in message for message in offline_warnings)
+        assert any("[HTTP] POST" in message and "-> 401" in message for message in offline_errors)
+        assert not client.exists()
+        run.log({"loss": 1.0})
+        run.finish()
+        assert any("Authentication with SwanLab online service failed" in message for message in offline_errors)
+        assert (run.dir / f"run-{run.id}.swanlab").exists()
+
+    def test_login_unauthorized_with_raise_policy(self, rsps, mock_online_settings):
+        rsps.add(responses_lib.POST, self.LOGIN_URL, json={"message": "unauthorized"}, status=401)
+
+        with pytest.raises(AuthenticationError):
+            init(mode="online", project=PROJECT, on_online_error="raise")
+
+
+# ============================================================
+# TestInitOnlineSkipStore
+# ============================================================
+
+
+class TestInitOnlineSkipStore:
+    """core.skip_store=true：online run 全程不产生任何本地文件。
+
+    skip 下内部 save 以 payload 内联，由 sender 解析后上传 profile。
+    """
+
+    @staticmethod
+    def _capture_probe_settings(monkeypatch, *, skip_store: bool):
+        """init 并捕获 probe 收到的 ProbeSettings。"""
+        captured = {}
+        original = ProbePython._start_when_enabled
+
+        def _capture(self, start_request):
+            captured["probe_settings"] = start_request.probe_settings
+            return original(self, start_request)
+
+        monkeypatch.setattr(ProbePython, "_start_when_enabled", _capture)
+        settings = Settings(core=Settings.Core(skip_store=True)) if skip_store else None
+        init(project=PROJECT, settings=settings)
+        return captured["probe_settings"]
+
+    def test_skip_store_creates_no_local_dirs(self, logged_in_client, mock_online_init_apis):
+        """整个 log_dir（含 run/media/files/debug 子目录）都不落盘"""
+        run = init(project=PROJECT, settings=Settings(core=Settings.Core(skip_store=True)))
+        log_dir = run._ctx.config.settings.log_dir
+
+        assert isinstance(run, Run)
+        assert run._ctx.config.settings.core.skip_store is True
+
+        run.log({"loss": 0.5})
+        run.finish()
+
+        assert not log_dir.exists()
+        assert not run._ctx.run_dir.exists()
+
+    def test_interactive_downgrade_disables_skip_store(self, monkeypatch, tmp_path):
+        """online 交互式降级到 offline 时，skip_store 被显式关闭而非抛裸 ValidationError。"""
+        monkeypatch.setenv("SWANLAB_CORE_SKIP_STORE", "true")
+        monkeypatch.setattr("swanlab.sdk.cmd.init.prompt_init_mode", lambda _: "offline")
+
+        run = init(mode="online", log_dir=str(tmp_path / "swanlog"))
+
+        assert run.mode == "offline"
+        assert run._ctx.config.settings.core.skip_store is False
+        assert run._ctx.config_file.exists()
+        run.finish()
+
+    def test_skip_store_probe_has_no_run_dir(
+        self,
+        monkeypatch,
+        logged_in_client,
+        mock_project_get_api,
+        mock_experiment_create_api,
+        mock_experiment_stop_api,
+        mock_profile_api,
+        mock_heartbeat_api,
+        mock_metrics_api,
+    ):
+        """skip_store 下 probe settings 显式携带 skip_store 且不携带 run_dir。"""
+        probe_settings = self._capture_probe_settings(monkeypatch, skip_store=True)
+
+        assert probe_settings.skip_store is True
+        assert probe_settings.HasField("run_dir") is False
+
+    def test_default_probe_has_run_dir(
+        self,
+        monkeypatch,
+        logged_in_client,
+        mock_project_get_api,
+        mock_experiment_create_api,
+        mock_experiment_stop_api,
+        mock_profile_api,
+        mock_heartbeat_api,
+        mock_metrics_api,
+    ):
+        """默认模式回归：probe settings 携带 run_dir 且 skip_store 为 False。"""
+        probe_settings = self._capture_probe_settings(monkeypatch, skip_store=False)
+
+        assert probe_settings.HasField("run_dir") is True
+        assert probe_settings.skip_store is False
+
+    @pytest.mark.parametrize("skip_store", [False, True])
+    def test_config_updates_upload_final_content(
+        self,
+        skip_store,
+        logged_in_client,
+        mock_project_get_api,
+        mock_experiment_create_api,
+        mock_experiment_stop_api,
+        mock_profile_api,
+        mock_heartbeat_api,
+        mock_metrics_api,
+        rsps,
+    ):
+        """config 新增、覆盖和删除后上传最终内容，skip_store 下不落盘。"""
+        global_config["lr"] = 0.01
+        global_config["removed"] = "initial"
+        run = init(
+            project=PROJECT,
+            settings=Settings(core=Settings.Core(skip_store=skip_store, record_interval=3600)),
+        )
+
+        assert run._ctx.config_file.exists() is not skip_store
+
+        run.config["epochs"] = 5
+        run.config["lr"] = 0.02
+        del run.config["removed"]
+
+        assert run._ctx.config_file.exists() is not skip_store
+
+        run.finish()
+        profile_bodies = [
+            json.loads(cast(bytes, call.request.body)) for call in rsps.calls if call.request.url.endswith("/profile")
+        ]
+        uploaded_configs = [body["config"] for body in profile_bodies if "config" in body]
+        assert len(uploaded_configs) == 1
+        assert uploaded_configs[-1] == {
+            "lr": {"value": 0.02, "desc": "", "sort": 0},
+            "epochs": {"value": 5, "desc": "", "sort": 2},
+        }
+
+    @pytest.mark.parametrize("record_batch", [1, 10000])
+    def test_skip_store_uploads_full_run_to_cloud(
+        self,
+        logged_in_client,
+        mock_online_skip_store_apis,
+        tmp_path,
+        rsps,
+        record_batch,
+    ):
+        """record 全部上云，本地零文件"""
+        import numpy as np
+
+        global_config["lr"] = 0.01
+        run = init(project=PROJECT, settings=Settings(core=Settings.Core(skip_store=True, record_batch=record_batch)))
+        checkpoint = tmp_path / "model.pt"
+        checkpoint.write_text("weights", encoding="utf-8")
+
+        run.log({"loss": 0.5})
+        run.log_image(key="img", data=np.zeros((10, 10, 3), dtype=np.uint8))
+        for policy in ("now", "end", "live"):
+            run.save("model.pt", base_path=str(tmp_path), policy=policy)
+
+        log_dir = run._ctx.config.settings.log_dir
+        run.finish()
+
+        # 本地零文件
+        assert not log_dir.exists()
+
+        # 标量 / 日志 / 媒体元数据经 /house/metrics 上传，列经 /series 上传
+        metric_bodies = [
+            json.loads(cast(bytes, c.request.body)) for c in rsps.calls if c.request.url.endswith("/house/metrics")
+        ]
+        assert {body["type"] for body in metric_bodies} >= {"scalar", "media", "log"}
+        assert any(c.request.url.endswith("/series") for c in rsps.calls)
+
+        # 媒体内容经预签名 URL 直传对象存储
+        assert len([c for c in rsps.calls if c.request.url == MEDIA_UPLOAD_URL]) == 1
+        presigned = [
+            json.loads(cast(bytes, c.request.body))
+            for c in rsps.calls
+            if c.request.url.endswith("/resources/presigned/put")
+        ]
+        assert any(body["paths"][0].startswith("media/image/") for body in presigned)
+
+        # 内部 save（config / metadata / requirements）经 profile 上传
+        profile_bodies = [
+            json.loads(cast(bytes, c.request.body)) for c in rsps.calls if c.request.url.endswith("/profile")
+        ]
+        assert any("config" in body for body in profile_bodies)
+        assert any("metadata" in body for body in profile_bodies)
+        assert any("requirements" in body for body in profile_bodies)
+
+        # custom save：prepare → 对象存储 PUT → complete
+        save_urls = [c.request.url for c in rsps.calls]
+        assert any("files/prepare" in url for url in save_urls)
+        assert sum(1 for url in save_urls if url in SKIP_STORE_SAVE_URLS) == 3
+        assert any("files/complete" in url for url in save_urls)
+
+    def test_skip_store_save_policy_normalization(self, logged_in_client, mock_online_init_apis, tmp_path, monkeypatch):
+        """skip_store 下 save 策略归一化：live（默认值与显式）→ now，now/end 原样；告警每 Run 一次。"""
+        emitted = []
+        original_emit = RunEmitter.emit
+
+        def _capture_emit(self, event):
+            if isinstance(event, FileSaveEvent):
+                emitted.append(event)
+                return None
+            return original_emit(self, event)
+
+        monkeypatch.setattr(RunEmitter, "emit", _capture_emit)
+        warnings: list = []
+        monkeypatch.setattr(console, "warning", lambda *args, **kwargs: warnings.append(args))
+
+        run = init(project=PROJECT, settings=Settings(core=Settings.Core(skip_store=True)))
+        assert isinstance(cast(CorePython, run._core)._watcher, NullFileWatcher)
+
+        checkpoint = tmp_path / "model.pt"
+        checkpoint.write_text("weights", encoding="utf-8")
+        run.log({"loss": 0.5})
+        run.save("model.pt", base_path=str(tmp_path))  # 默认 policy=live → 降级
+        run.save("model.pt", base_path=str(tmp_path), policy="live")  # 显式 live → 降级
+        run.save("model.pt", base_path=str(tmp_path), policy="now")
+        run.save("model.pt", base_path=str(tmp_path), policy="end")
+        run.finish()
+
+        assert [e.policy for e in emitted] == ["now", "now", "now", "end"]
+        downgrade_warnings = [w for w in warnings if "core.skip_store=True" in str(w)]
+        assert len(downgrade_warnings) == 1
+
+    def test_default_creates_datastore(
+        self,
+        logged_in_client,
+        mock_project_get_api,
+        mock_experiment_create_api,
+        mock_experiment_stop_api,
+        mock_profile_api,
+        mock_heartbeat_api,
+        mock_metrics_api,
+    ):
+        run = init(mode="online", project=PROJECT)
+
+        assert run._ctx.config.settings.core.skip_store is False
+        assert list(run._ctx.run_dir.glob("run-*.swanlab"))
 
 
 # ============================================================
@@ -1162,6 +1678,88 @@ def mock_online_init_only(
 
 
 # ============================================================
+# Media / skip_store 全量 run Mock Fixtures
+# ============================================================
+
+MEDIA_UPLOAD_URL = "https://storage.fake.swanlab.cn/media/0"
+SKIP_STORE_SAVE_URLS = [f"https://storage.fake.swanlab.cn/save/{i}" for i in range(3)]
+
+
+def make_media_presigned_resp(**overrides) -> dict:
+    """POST /api/resources/presigned/put 响应体"""
+    return {"urls": [MEDIA_UPLOAD_URL], **overrides}
+
+
+@pytest.fixture
+def mock_media_presigned_api(rsps):
+    """注册 POST /api/resources/presigned/put 端点（媒体上传凭据）"""
+    rsps.add(
+        responses_lib.POST,
+        f"{API_HOST}/api/resources/presigned/put",
+        json=make_media_presigned_resp(),
+        status=200,
+    )
+    return rsps
+
+
+@pytest.fixture
+def mock_media_upload_api(rsps):
+    """注册 PUT 媒体预签名 URL 端点（媒体内容直传对象存储）"""
+    rsps.add(responses_lib.PUT, MEDIA_UPLOAD_URL, body="", status=200)
+    return rsps
+
+
+@pytest.fixture
+def mock_save_prepare_multi_api(rsps):
+    """注册 POST files/prepare 端点，返回与待上传文件数一致的预签名 URL"""
+    next_index = 0
+
+    def prepare(request):
+        nonlocal next_index
+        files = json.loads(request.body)["files"]
+        urls = SKIP_STORE_SAVE_URLS[next_index : next_index + len(files)]
+        assert len(urls) == len(files)
+        next_index += len(files)
+        return 200, {"Content-Type": "application/json"}, json.dumps({"urls": urls})
+
+    rsps.add_callback(
+        responses_lib.POST,
+        f"{API_HOST}/api/experiment/{EXPERIMENT_CUID}/files/prepare",
+        callback=prepare,
+    )
+    return rsps
+
+
+@pytest.fixture
+def mock_save_upload_multi_api(rsps):
+    """注册多个 save 预签名 URL 的 PUT 端点"""
+    for url in SKIP_STORE_SAVE_URLS:
+        rsps.add(responses_lib.PUT, url, body="", status=200)
+    return rsps
+
+
+@pytest.fixture
+def mock_online_skip_store_apis(
+    mock_online_settings,
+    mock_login_api,
+    mock_project_get_api,
+    mock_experiment_create_api,
+    mock_experiment_stop_api,
+    mock_profile_api,
+    mock_heartbeat_api,
+    mock_metrics_api,
+    mock_columns_api,
+    mock_media_presigned_api,
+    mock_media_upload_api,
+    mock_save_prepare_multi_api,
+    mock_save_complete_api,
+    mock_save_upload_multi_api,
+):
+    """组合 fixture：skip_store 全量 run（指标 + 媒体 + 三类 save）所需端点。"""
+    pass
+
+
+# ============================================================
 # TestRunSave
 # ============================================================
 
@@ -1313,3 +1911,372 @@ class TestRunSave:
             c.request.url for c in rsps.calls if "files/prepare" in c.request.url or "files/complete" in c.request.url
         ]
         assert len(save_calls) >= 2, f"Expected prepare + complete calls for live policy, got: {save_calls}"
+
+
+class TestInitOnlineRecoveryWithGoCore:
+    """Go Core 后端在 init 遇到临时连接/服务端故障时保持 online 并切入后台恢复。"""
+
+    _NO_PROBE = {
+        "hardware": False,
+        "requirements": False,
+        "conda": False,
+        "git": False,
+        "swanlab": False,
+        "monitor": False,
+    }
+
+    @staticmethod
+    def _install_fake_go_core(
+        monkeypatch,
+        *,
+        start_outcomes: list,
+        stats_fn=None,
+    ):
+        import swanlab.sdk.cmd.init as init_module
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
+            ConfirmRunFinishResponse,
+            DeliverRunFinishResponse,
+            DeliverRunStartRequest,
+            DeliverRunStartResponse,
+            GetOperationStatsResponse,
+        )
+        from swanlab.proto.swanlab.operation.v1.operation_pb2 import CoreState, OperationStats
+        from swanlab.sdk.protocol.core import NullCoreProtocol
+
+        started_requests = []
+        created_cores = []
+
+        class _FakeGoCore(NullCoreProtocol):
+            confirm_after_deliver_failure = True
+
+            def __init__(self, mode, outcome):
+                super().__init__(mode)
+                self._outcome = outcome
+                self.aborted = 0
+                self.closed = 0
+
+            def _start_any(self, req: DeliverRunStartRequest) -> DeliverRunStartResponse:
+                started_requests.append(req)
+                res = self._outcome(req) if callable(self._outcome) else self._outcome
+                return cast(DeliverRunStartResponse, res)
+
+            def _start_when_online(self, start_request: DeliverRunStartRequest) -> DeliverRunStartResponse:
+                return self._start_any(start_request)
+
+            def _start_when_offline(self, start_request: DeliverRunStartRequest) -> DeliverRunStartResponse:
+                return self._start_any(start_request)
+
+            def _start_when_local(self, start_request: DeliverRunStartRequest) -> DeliverRunStartResponse:
+                return self._start_any(start_request)
+
+            def _finish_when_online(self, finish_request):
+                return DeliverRunFinishResponse(success=True, message="OK")
+
+            def _finish_when_offline(self, finish_request):
+                return DeliverRunFinishResponse(success=True, message="OK")
+
+            def _get_operation_when_online(self):
+                if stats_fn is not None:
+                    return stats_fn()
+                return GetOperationStatsResponse(
+                    success=True,
+                    stats=OperationStats(state=CoreState.CORE_STATE_FINISHED),
+                )
+
+            def _confirm_finish_when_enabled(self):
+                return ConfirmRunFinishResponse(success=True, message="OK")
+
+            def abort(self, cause=None):
+                self.aborted += 1
+
+            def close(self):
+                self.closed += 1
+
+            def fork(self):
+                return self
+
+        outcomes = list(start_outcomes)
+
+        def fake_resolve(_mode):
+            return init_module.CoreBackend("go", binary=init_module.Path("/fake/swanlab-core"))
+
+        def fake_create_core(ctx, backend=None):
+            if backend is not None:
+                assert backend.impl == "go"
+            outcome = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
+            core = _FakeGoCore(ctx.config.settings.mode, outcome)
+            created_cores.append(core)
+            return core
+
+        monkeypatch.setattr(init_module, "resolve_core_backend", fake_resolve)
+        monkeypatch.setattr(init_module, "create_core", fake_create_core)
+        monkeypatch.setattr("swanlab.sdk.internal.context.create_core", fake_create_core)
+        return started_requests, created_cores, DeliverRunStartResponse
+
+    def test_transient_login_error_enters_recover_online_single_start(self, monkeypatch, tmp_path):
+        """登录遇临时网络故障时保持 online、关闭 skip_store，并只启动一次 Go Core。"""
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
+            DeliverRunStartResponse,
+            GetOperationStatsResponse,
+        )
+        from swanlab.proto.swanlab.operation.v1.operation_pb2 import (
+            CLOUD_STATE_ATTACHED,
+            CLOUD_STATE_PENDING,
+            CloudStatus,
+            CoreState,
+            OperationStats,
+        )
+
+        if client.exists():
+            client.reset()
+        monkeypatch.setattr("swanlab.sdk.internal.run.progress._POLL_INTERVAL", 0)
+        stats_calls = 0
+
+        def fake_stats():
+            nonlocal stats_calls
+            stats_calls += 1
+            # 第 1 次：run.path 读取；第 2 次：goodbye 前同步；第 3 次：进度条初始检查（触发进入轮询）
+            if stats_calls <= 3:
+                return GetOperationStatsResponse(
+                    success=True,
+                    stats=OperationStats(
+                        state=CoreState.CORE_STATE_RUNNING,
+                        cloud=CloudStatus(state=CLOUD_STATE_PENDING, error="cloud down"),
+                    ),
+                )
+            return GetOperationStatsResponse(
+                success=True,
+                stats=OperationStats(
+                    state=CoreState.CORE_STATE_FINISHED,
+                    cloud=CloudStatus(state=CLOUD_STATE_ATTACHED, path="/alice/proj/run-recovered"),
+                ),
+            )
+
+        started_requests, created_cores, _ = self._install_fake_go_core(
+            monkeypatch,
+            start_outcomes=[DeliverRunStartResponse(success=True, path="", new_experiment=True)],
+            stats_fn=fake_stats,
+        )
+        monkeypatch.setattr(
+            "swanlab.sdk.cmd.init.login_raw",
+            MagicMock(side_effect=requests.exceptions.ConnectionError("dns failed")),
+        )
+
+        run = init(
+            mode="online",
+            on_online_error="offline",
+            project="proj",
+            log_dir=str(tmp_path),
+            settings=Settings.model_validate(
+                {"api_key": "test-api-key", "core": {"skip_store": True}, "probe": self._NO_PROBE}
+            ),
+        )
+        try:
+            assert len(created_cores) == 1
+            assert len(started_requests) == 1
+            req = started_requests[0]
+            assert req.core_settings.recover_online is True
+            assert req.core_settings.skip_store is False
+            assert run.mode == "online"
+            assert run.dir.is_dir()
+            # 新运行应在 StartRecord 补齐默认名称与颜色，便于后续挂载云端使用
+            assert req.start_record.name
+            assert req.start_record.color
+            # 第 1 次轮询仍为 pending 时读取 run.path 应明确报错
+            with pytest.raises(ValueError, match="has not connected to SwanLab online service yet"):
+                _ = run.path
+        finally:
+            run.finish()
+
+        # finish 阶段从最终 stats 同步到真实云端路径
+        assert run.path == "/alice/proj/run-recovered"
+
+    def test_invalid_login_response_falls_back_to_offline(self, monkeypatch, tmp_path):
+        """2xx 响应缺少必需字段时不进入后台恢复，按 on_online_error 降级为 offline。"""
+        from swanlab.exceptions import ApiError
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import DeliverRunStartResponse
+
+        if client.exists():
+            client.reset()
+        started_requests, created_cores, _ = self._install_fake_go_core(
+            monkeypatch,
+            start_outcomes=[DeliverRunStartResponse(success=True)],
+        )
+        cause = ApiError(
+            None,
+            method="POST",
+            code="invalid_login_response",
+            message="Invalid login response: 'sid'",
+            retryable=True,
+        )
+        wrapped = AuthenticationError("Failed to initialize the SwanLab client")
+        wrapped.__cause__ = cause
+        monkeypatch.setattr("swanlab.sdk.cmd.init.login_raw", MagicMock(side_effect=wrapped))
+
+        run = init(
+            mode="online",
+            on_online_error="offline",
+            project="proj",
+            log_dir=str(tmp_path),
+            settings=Settings.model_validate({"api_key": "test-api-key", "probe": self._NO_PROBE}),
+        )
+        try:
+            assert run.mode == "offline"
+            assert len(started_requests) == 1
+            req = started_requests[0]
+            assert req.core_settings.recover_online is False
+            assert req.core_settings.skip_store is False
+        finally:
+            run.finish()
+
+        assert len(created_cores) == 2
+        assert created_cores[0].aborted == 1
+        assert created_cores[1].aborted == 0
+
+    def test_transient_start_error_restarts_with_recover_online(self, monkeypatch, logged_in_client, tmp_path):
+        """deliver_run_start 返回临时错误时先中止首次 Core，再携带 recover_online=True 重启。"""
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
+            CORE_ERROR_KIND_TRANSIENT,
+            DeliverRunStartResponse,
+        )
+
+        started_requests, created_cores, _ = self._install_fake_go_core(
+            monkeypatch,
+            start_outcomes=[
+                DeliverRunStartResponse(
+                    success=False,
+                    error_kind=CORE_ERROR_KIND_TRANSIENT,
+                    message="service unavailable",
+                ),
+                DeliverRunStartResponse(success=True, path="", new_experiment=True),
+            ],
+        )
+
+        run = init(
+            mode="online",
+            on_online_error="offline",
+            project="proj",
+            log_dir=str(tmp_path),
+            settings=Settings.model_validate({"api_key": "test-api-key", "probe": self._NO_PROBE}),
+        )
+        try:
+            assert len(created_cores) == 2
+            assert created_cores[0].aborted == 1
+            assert len(started_requests) == 2
+            assert started_requests[0].core_settings.recover_online is False
+            assert started_requests[1].core_settings.recover_online is True
+            assert run.mode == "online"
+        finally:
+            run.finish()
+
+    def test_transient_start_error_reuses_existing_local_identity_on_resume(
+        self, monkeypatch, logged_in_client, tmp_path
+    ):
+        """resume 目录下已有非空 run-*.swanlab 时应进入恢复，且不覆盖原有名称与颜色。"""
+        import swanlab.sdk.cmd.init as init_module
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
+            CORE_ERROR_KIND_TRANSIENT,
+            DeliverRunStartResponse,
+        )
+
+        run_dir = tmp_path / "resume-run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "run-resume123.swanlab").write_bytes(b"existing-local-run")
+        monkeypatch.setattr(init_module, "_validate_existing_run_dir", MagicMock())
+
+        started_requests, _, _ = self._install_fake_go_core(
+            monkeypatch,
+            start_outcomes=[
+                DeliverRunStartResponse(
+                    success=False,
+                    error_kind=CORE_ERROR_KIND_TRANSIENT,
+                    message="service unavailable",
+                ),
+                DeliverRunStartResponse(success=True, path=""),
+            ],
+        )
+
+        run = init(
+            mode="online",
+            on_online_error="offline",
+            resume="allow",
+            id="resume123",
+            project="proj",
+            log_dir=str(tmp_path),
+            settings=Settings.model_validate(
+                {"api_key": "test-api-key", "run": {"dir": "resume-run"}, "probe": self._NO_PROBE}
+            ),
+        )
+        try:
+            assert len(started_requests) == 2
+            assert started_requests[1].core_settings.recover_online is True
+            # 复用本地 run 文件时不主动伪造覆盖 name / color
+            assert started_requests[1].start_record.name == ""
+            assert started_requests[1].start_record.color == ""
+        finally:
+            run.finish()
+
+    def test_auth_start_error_degrades_to_offline_without_recover(self, monkeypatch, logged_in_client, tmp_path):
+        """认证错误不进入后台恢复，直接按 on_online_error 降级到本地记录并保留错误摘要。"""
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
+            CORE_ERROR_KIND_AUTH,
+            DeliverRunStartResponse,
+        )
+
+        started_requests, created_cores, _ = self._install_fake_go_core(
+            monkeypatch,
+            start_outcomes=[
+                DeliverRunStartResponse(
+                    success=False,
+                    error_kind=CORE_ERROR_KIND_AUTH,
+                    message="invalid api key",
+                ),
+                DeliverRunStartResponse(success=True, path="", new_experiment=False),
+            ],
+        )
+
+        run = init(
+            mode="online",
+            on_online_error="offline",
+            project="proj",
+            log_dir=str(tmp_path),
+            settings=Settings.model_validate({"api_key": "test-api-key", "probe": self._NO_PROBE}),
+        )
+        try:
+            assert run.mode == "offline"
+            assert len(created_cores) == 2
+            assert created_cores[0].aborted == 1
+            assert len(started_requests) == 2
+            assert started_requests[1].core_settings.recover_online is False
+            assert run._fallback_error == "invalid api key"
+        finally:
+            run.finish()
+
+    def test_auth_start_error_with_raise_policy(self, monkeypatch, logged_in_client, tmp_path):
+        """on_online_error="raise" 时，认证错误直接抛 AuthenticationError。"""
+        from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
+            CORE_ERROR_KIND_AUTH,
+            DeliverRunStartResponse,
+        )
+
+        started_requests, created_cores, _ = self._install_fake_go_core(
+            monkeypatch,
+            start_outcomes=[
+                DeliverRunStartResponse(
+                    success=False,
+                    error_kind=CORE_ERROR_KIND_AUTH,
+                    message="invalid api key",
+                ),
+            ],
+        )
+
+        with pytest.raises(AuthenticationError, match="invalid api key"):
+            init(
+                mode="online",
+                on_online_error="raise",
+                project="proj",
+                log_dir=str(tmp_path),
+                settings=Settings.model_validate({"api_key": "test-api-key", "probe": self._NO_PROBE}),
+            )
+        assert len(started_requests) == 1
+        assert created_cores[0].aborted >= 1

@@ -9,13 +9,14 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Optional, cast
 
 import pytest
 from pydantic import ValidationError
 from pydantic_settings import SettingsConfigDict
 
 from swanlab.sdk.internal.settings import Settings, resolve_hosts
+from swanlab.sdk.typings.run import ModeType
 
 
 @pytest.fixture(autouse=True)
@@ -400,6 +401,172 @@ def test_core_section_rule_env_overrides_legacy(monkeypatch):
     settings = Settings()
 
     assert settings.core.section_rule == -1
+
+
+class TestSkipStore:
+    """core.skip_store 校验矩阵：仅 online 模式合法"""
+
+    def test_default_false(self):
+        assert Settings().core.skip_store is False
+
+    def test_online_true_passes(self):
+        settings = Settings(mode="online", core=Settings.Core(skip_store=True))
+        assert settings.core.skip_store is True
+
+    def test_legacy_cloud_alias_with_true_passes(self):
+        """历史 mode="cloud" 先归一化为 online，skip_store 校验必须兼容。"""
+        settings = Settings(mode="cloud", core=Settings.Core(skip_store=True))  # type: ignore
+        assert settings.mode == "online"
+        assert settings.core.skip_store is True
+
+    @pytest.mark.parametrize("mode", ["local", "offline", "disabled"])
+    def test_non_online_true_raises(self, mode):
+        with pytest.raises(ValidationError):
+            Settings(mode=mode, core=Settings.Core(skip_store=True))
+
+    def test_env_var_enables(self, monkeypatch):
+        monkeypatch.setenv("SWANLAB_CORE_SKIP_STORE", "true")
+        assert Settings().core.skip_store is True
+
+    def test_global_env_with_offline_raises(self, monkeypatch):
+        """全局设 True 后 init(mode="offline") 的最终组合仍被拦截。"""
+        monkeypatch.setenv("SWANLAB_CORE_SKIP_STORE", "true")
+        with pytest.raises(ValidationError):
+            Settings(mode="offline")
+
+    def test_merge_downgrade_raises(self):
+        """merge_settings 重建实例会重跑校验，交互降级路径被拦截。"""
+        settings = Settings(mode="online", core=Settings.Core(skip_store=True))
+        with pytest.raises(ValidationError):
+            settings.merge_settings({"mode": "offline"})
+
+    def test_to_core_proto_passthrough(self, tmp_path):
+        settings = Settings(
+            mode="online",
+            core=Settings.Core(skip_store=True),
+            api_key="secret",
+            api_host="https://api.example.com",
+            web_host="https://example.com",
+        )
+        proto = settings.to_core_proto(run_id="r1", run_dir=tmp_path)
+        assert proto.skip_store is True
+        assert proto.api_key == "secret"
+        assert proto.api_host == "https://api.example.com"
+        assert proto.web_host == "https://example.com"
+
+    def test_to_core_proto_maps_mode(self, tmp_path):
+        from swanlab.proto.swanlab.settings.core.v1.core_pb2 import CoreMode
+
+        cases = {
+            "online": CoreMode.CORE_MODE_ONLINE,
+            "local": CoreMode.CORE_MODE_LOCAL,
+            "offline": CoreMode.CORE_MODE_OFFLINE,
+            "disabled": CoreMode.CORE_MODE_DISABLED,
+        }
+        for mode, expected in cases.items():
+            proto = Settings(mode=cast(ModeType, mode)).to_core_proto(run_id="r1", run_dir=tmp_path)
+            assert proto.mode == expected
+
+    def test_to_core_proto_core_tuning(self, tmp_path):
+        settings = Settings(
+            mode="online",
+            core=Settings.Core(
+                upload_budget_records=50,
+                upload_budget_bytes=1024,
+                health_probe_interval=1.5,
+                health_probe_timeout=0.75,
+                health_degrade_threshold=5,
+                health_recover_threshold=4,
+            ),
+        )
+        proto = settings.to_core_proto(run_id="r1", run_dir=tmp_path)
+        assert proto.upload_budget_records == 50
+        assert proto.upload_budget_bytes == 1024
+        assert proto.health_probe_interval == 1.5
+        assert proto.health_probe_timeout == 0.75
+        assert proto.health_degrade_threshold == 5
+        assert proto.health_recover_threshold == 4
+
+    def test_to_core_proto_health_defaults(self, tmp_path):
+        proto = Settings(mode="online").to_core_proto(run_id="r1", run_dir=tmp_path)
+        assert proto.upload_budget_records == 50_000
+        assert proto.upload_budget_bytes == 128 * 1024 * 1024
+        assert proto.health_probe_interval == 5.0
+        assert proto.health_probe_timeout == 2.0
+        assert proto.health_degrade_threshold == 3
+        assert proto.health_recover_threshold == 2
+
+        unlimited = Settings(
+            mode="online",
+            core=Settings.Core(upload_budget_records=0, upload_budget_bytes=0),
+        ).to_core_proto(run_id="r1", run_dir=tmp_path)
+        assert unlimited.upload_budget_records == 0
+        assert unlimited.upload_budget_bytes == 0
+
+    def test_to_core_proto_recover_online(self, tmp_path):
+        assert "recover_online" not in Settings.Core.model_fields
+
+        default_proto = Settings(mode="online").to_core_proto(run_id="r1", run_dir=tmp_path)
+        assert default_proto.recover_online is False
+
+        online_recover = Settings(mode="online").to_core_proto(run_id="r1", run_dir=tmp_path, recover_online=True)
+        assert online_recover.recover_online is True
+
+        for non_online in ("offline", "local", "disabled"):
+            proto = Settings(mode=cast(ModeType, non_online)).to_core_proto(
+                run_id="r1", run_dir=tmp_path, recover_online=True
+            )
+            assert proto.recover_online is False
+
+    def test_core_detach_and_idle_timeout_defaults_and_env(self, monkeypatch):
+        default_settings = Settings(mode="online")
+        # detach=None 表示未显式设置，交由 run.parallel 决定；idle_timeout 默认 30.0s
+        assert default_settings.core.detach is None
+        assert default_settings.core.idle_timeout == 30.0
+
+        monkeypatch.setenv("SWANLAB_CORE_DETACH", "true")
+        monkeypatch.setenv("SWANLAB_CORE_IDLE_TIMEOUT", "2.5")
+        env_settings = Settings(mode="online")
+        assert env_settings.core.detach is True
+        assert env_settings.core.idle_timeout == 2.5
+
+        monkeypatch.setenv("SWANLAB_CORE_IDLE_TIMEOUT", "0")
+        assert Settings(mode="online").core.idle_timeout == 0.0
+
+        monkeypatch.setenv("SWANLAB_CORE_DETACH", "false")
+        assert Settings(mode="online").core.detach is False
+
+        with pytest.raises(ValidationError):
+            Settings(mode="online", core=Settings.Core(idle_timeout=-1.0))
+
+    def test_parallel_shared_does_not_force_detach_setting(self):
+        """parallel 只提供 detach 的默认选择，不写回 settings，便于显式覆盖。"""
+        settings = Settings(mode="online")
+        settings.merge_settings({"run": {"parallel": "shared"}})
+        assert settings.core.detach is None
+        assert settings.core.idle_timeout == 30.0
+
+
+class TestMediaMaxSize:
+    """core.media_max_size 默认 50 MiB，可配 10–500 MiB"""
+
+    MIB = 1024**2
+
+    def test_default(self):
+        assert Settings().core.media_max_size == 50 * self.MIB
+
+    @pytest.mark.parametrize("size", [10 * 1024**2, 500 * 1024**2])
+    def test_bounds_inclusive(self, size):
+        assert Settings(core=Settings.Core(media_max_size=size)).core.media_max_size == size
+
+    @pytest.mark.parametrize("size", [10 * 1024**2 - 1, 500 * 1024**2 + 1])
+    def test_out_of_range_raises(self, size):
+        with pytest.raises(ValidationError):
+            Settings(core=Settings.Core(media_max_size=size))
+
+    def test_env_var_override(self, monkeypatch):
+        monkeypatch.setenv("SWANLAB_CORE_MEDIA_MAX_SIZE", str(20 * 1024**2))
+        assert Settings().core.media_max_size == 20 * 1024**2
 
 
 @pytest.fixture
@@ -937,3 +1104,24 @@ class TestDeferredSettingsLoading:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "INIT_OK" in result.stdout
         assert "RAISED=" not in result.stdout
+
+
+def test_on_online_error_defaults_to_offline(monkeypatch):
+    monkeypatch.delenv("SWANLAB_ON_ONLINE_ERROR", raising=False)
+    assert Settings().on_online_error == "offline"
+
+
+def test_on_online_error_reads_env(monkeypatch):
+    monkeypatch.setenv("SWANLAB_ON_ONLINE_ERROR", "raise")
+    assert Settings().on_online_error == "raise"
+
+
+def test_on_online_error_accepts_disabled(monkeypatch):
+    monkeypatch.setenv("SWANLAB_ON_ONLINE_ERROR", "disabled")
+    assert Settings().on_online_error == "disabled"
+
+
+def test_on_online_error_rejects_invalid_value(monkeypatch):
+    monkeypatch.setenv("SWANLAB_ON_ONLINE_ERROR", "invalid")
+    with pytest.raises(ValidationError):
+        Settings()

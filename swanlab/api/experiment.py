@@ -38,7 +38,7 @@ from swanlab.api.typings.experiment import (
 )
 from swanlab.api.typings.user import ApiUserType
 from swanlab.sdk.internal.pkg import console
-from swanlab.utils.time import parse_timestamp_s
+from swanlab.utils.time import parse_resp_timestamp_s
 
 if TYPE_CHECKING:
     from swanlab.api.series import Series
@@ -180,7 +180,7 @@ class Experiment(BaseEntity):
         if self._load_error is not None:
             raise ValueError(f"Failed to load experiment '{self._proj_path}/{self._run_slug}': {self._load_error}")
         try:
-            return parse_timestamp_s(data.get("createdAt", ""))
+            return parse_resp_timestamp_s(data.get("createdAt", ""))
         except ValueError as e:
             raise ValueError(
                 f"Failed to parse createdAt of experiment '{self._proj_path}/{self._run_slug}': {e}"
@@ -421,6 +421,49 @@ class Experiment(BaseEntity):
             created_at=self.created_at_ts,
         ).json()
 
+    def histograms(
+        self,
+        keys: List[str],
+        sample: int = 1500,
+        step_range: Optional[Union[Dict[str, Any], RangeQuery]] = None,
+        ignore_timestamp: bool = False,
+    ) -> Dict[str, Any]:
+        """
+        Fetch histogram metrics (parameter distribution snapshots over steps).
+
+        Each point is a snapshot ``{step, timestamp, values, bins}`` where ``values``
+        holds per-bin counts and ``bins`` the N+1 bin edges; the x axis is always
+        ``step``. Data is downsampled server-side (frame-picking), up to ``sample``
+        snapshots per key — no full-resolution mode and no aggregate statistics.
+
+        :param keys: Histogram metric keys to fetch
+        :param sample: Max snapshots per key (default 1500, max 1500)
+        :param step_range: Step window — a ``RangeQuery`` (or equivalent dict) with only
+            ``start`` / ``end`` used; ``None`` on either side means unbounded. ``type`` must
+            be ``"step"``; ``last`` / ``head`` / ``tail`` are not supported.
+        :param ignore_timestamp: If True, omit timestamp fields from the response
+        """
+        run_id = self.run_id
+        project_id = self.project_id
+        from swanlab.api.metric import Metrics
+
+        if isinstance(step_range, dict):
+            step_range = RangeQuery(**step_range)
+
+        return Metrics(
+            ctx=self._ctx,
+            project_id=project_id,
+            run_id=run_id,
+            keys=keys,
+            sample=sample,
+            metric_type="HISTOGRAM",
+            step_range=step_range,
+            ignore_timestamp=ignore_timestamp,
+            root_pro_id=self.root_pro_id,
+            root_exp_id=self.root_exp_id,
+            created_at=self.created_at_ts,
+        ).json()
+
     def logs(
         self,
         offset: Optional[int] = 0,
@@ -520,7 +563,7 @@ class Experiment(BaseEntity):
         """
         List all metric keys for this experiment.
 
-        :param metric_type: ``"SCALAR"`` (default) or ``"MEDIA"``.
+        :param metric_type: ``"SCALAR"`` (default), ``"MEDIA"`` or ``"HISTOGRAM"``.
         :param metric_class: ``"CUSTOM"`` (default) or ``"SYSTEM"`` — filter keys by class.
         :param search: Fuzzy search filter — case-insensitive substring match on key names.
         :returns: :class:`Series`

@@ -6,42 +6,59 @@
 """
 
 from functools import singledispatchmethod
+from pathlib import Path
 from typing import Optional
 
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnType
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import MediaRecord
 from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord, SaveType
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogRecord
 from swanlab.sdk.internal.bus.events import ConfigEvent, FileSaveEvent, LogEvent, ParseResult
 from swanlab.sdk.internal.context import RunContext, TransformMedia
 from swanlab.sdk.internal.pkg import adapter, console, fs
-from swanlab.sdk.internal.run.transforms import ECharts, Scalar, echarts
+from swanlab.sdk.internal.run.components.config.writer import dump_config
+from swanlab.sdk.internal.run.transforms import ECharts, Histogram, Scalar, echarts
+from swanlab.sdk.protocol.core import MAX_MESSAGE_BYTES
 
 _EchartsType = (echarts.Base, echarts.Table)
 
 # 会被 build_scalar_or_media 处理为媒体（非标量）的类型
-_NON_SCALAR_TYPES = (list, TransformMedia, *_EchartsType)
+_NON_SCALAR_TYPES = (list, TransformMedia, Histogram, *_EchartsType)
 
 
 def is_scalar_value(value: object) -> bool:
     """判断是否会被 build_scalar_or_media 处理为标量
 
     在不触发 media transform 落盘的前提下决定是否预 transform。
-    判定必须与 build_scalar_or_media 的 dispatch 结果一致：显式注册类型走媒体
-    分支，默认分支中的 echarts 类型会被包装为 ECharts 媒体，其余按标量处理。
+    判定必须与 build_scalar_or_media 的 dispatch 结果一致：显式注册类型（TransformMedia
+    各媒体类与 Histogram 直方图）走非标量分支，默认分支中的 echarts 类型会被包装为
+    ECharts 媒体，其余按标量处理。
     """
     return not isinstance(value, _NON_SCALAR_TYPES)
 
 
 class RecordBuilder:
-    _MEDIA_MAX_SIZE = 10 * 1024**2  # 10 MB
     _MEDIA_MAX_LENGTH = 108
 
     def __init__(self, ctx: RunContext):
         self._ctx = ctx
-        # 由 BackgroundConsumer 单线程调用，无需锁
-        self._num: int = 0
+        # 所有媒体类型共用同一单文件上限，由 settings 统一配置
+        self._media_max_size: int = ctx.config.settings.core.media_max_size
+        # skip_store 下媒体字节内联在消息里，还要额外受传输上限约束
+        self._skip_store: bool = bool(getattr(ctx.config.settings.core, "skip_store", False))
+
+    def _resolve_media_dir(self, column_type: ColumnType) -> Optional[Path]:
+        """解析媒体存储目录。
+
+        skip_store 下返回 None：不创建 media 目录，由 transform 将内容写入 MediaItem.payload。
+        """
+        if self._skip_store:
+            return None
+        path = self._ctx.media_dir / adapter.medium[column_type]
+        fs.safe_mkdir(path)
+        return path
 
     def _ensure_media_size(self, record: MediaRecord) -> Optional[MediaRecord]:
         """
@@ -51,11 +68,20 @@ class RecordBuilder:
         items = list(record.value.items)
         # 1. 过滤掉超过单条大小限制的项
         valid_items = []
+        limit = self._media_max_size
         for item in items:
-            if item.size > self._MEDIA_MAX_SIZE:
+            if item.size > limit:
                 console.warning(
                     f"Media '{item.filename}' in key '{record.key}' step {record.step} "
-                    f"exceeds size limit ({item.size} > {self._MEDIA_MAX_SIZE} bytes), dropped"
+                    f"exceeds size limit ({item.size} > {limit} bytes), dropped"
+                )
+                continue
+            # skip_store 下这一项会被内联进请求；此处仅按 payload 裸大小做快速初筛，
+            # 含 protobuf 信封后的整包大小由发送期校验与二分兜底最终保证。
+            if self._skip_store and item.size > MAX_MESSAGE_BYTES:
+                console.warning(
+                    f"Media '{item.filename}' in key '{record.key}' step {record.step} is {item.size} bytes, "
+                    f"exceeding the {MAX_MESSAGE_BYTES}-byte transport limit under skip_store, dropped"
                 )
                 continue
             valid_items.append(item)
@@ -109,8 +135,7 @@ class RecordBuilder:
         if not all(isinstance(item, cls) for item in value):
             raise TypeError(f"All items in the list must be of the same type {cls.__name__}, got mixed types.")
         # 3. 构建媒体记录
-        path = self._ctx.media_dir / adapter.medium[cls.column_type()]
-        fs.safe_mkdir(path)
+        path = self._resolve_media_dir(cls.column_type())
         items = [item.transform(step=step, path=path) for item in value]
         media_record = self._ensure_media_size(
             cls.build_data_record(key=key, step=step, timestamp=timestamp, data=items)
@@ -121,18 +146,35 @@ class RecordBuilder:
     def _(self, value: TransformMedia, key: str, timestamp: Timestamp, step: int) -> ParseResult:
         """将单个 TransformMediaType 转换为 MediaRecord"""
         cls = value.__class__
-        path = self._ctx.media_dir / adapter.medium[cls.column_type()]
-        fs.safe_mkdir(path)
+        path = self._resolve_media_dir(cls.column_type())
         values = [value.transform(step=step, path=path)]
         media_record = self._ensure_media_size(
             cls.build_data_record(key=key, step=step, timestamp=timestamp, data=values)
         )
         return media_record, cls
 
+    @build_scalar_or_media.register(Histogram)
+    def _(self, value: Histogram, key: str, timestamp: Timestamp, step: int) -> ParseResult:
+        """将 Histogram 对象转换为 HistogramRecord"""
+        # 类型/形状校验失败已在构造时记录日志，这里直接跳过该 key
+        if not value.is_valid:
+            return None, Histogram
+        data_record = Histogram.build_data_record(key=key, step=step, timestamp=timestamp, data=value.transform())
+        return data_record, Histogram
+
     # ── 系统元数据 ──
-    @staticmethod
-    def build_config(event: ConfigEvent) -> SaveRecord:
-        """构建 Config Save envelope"""
+    def build_config(self, event: ConfigEvent) -> SaveRecord:
+        """构建 Config Save envelope。
+
+        skip_store 下 config 不落盘，内容按落盘同款 YAML 编码填入 payload；
+        未启用时 payload 为 None，Core 按 source_path 读取 config.yaml。
+        """
+        if self._skip_store:
+            return SaveRecord(
+                name="config",
+                type=SaveType.SAVE_TYPE_CONFIG,
+                payload=dump_config(event.content).encode("utf-8"),
+            )
         return SaveRecord(name="config", source_path=event.path.absolute().as_posix(), type=SaveType.SAVE_TYPE_CONFIG)
 
     @staticmethod

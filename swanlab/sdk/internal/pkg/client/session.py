@@ -20,32 +20,40 @@ from swanlab.sdk.internal.pkg import console, helper
 
 from .utils import decode_error_response
 
-__all__ = ["create", "TimeoutHTTPAdapter", "SessionWithRetry", "request_retries_ctx"]
+__all__ = ["create", "TimeoutHTTPAdapter", "SessionWithRetry", "request_retries_ctx", "STARTUP_RETRIES"]
 VERSION_HEADER = "X-SwanLab-SDK-Version"
 TRACE_ID = "swanlab.client"
+# 启动期间的重试次数：登录握手与项目/实验初始化共用。
+# 保留 2 次重试（最多 3 次请求）覆盖瞬时抖动，仍低于会话默认的 5 次，避免 Cloud 不可用时 init 阻塞过久。
+# 注意：启动业务请求仍使用会话默认 timeout（见 #1795），连接黑洞时最坏耗时会随重试次数放大。
+STARTUP_RETRIES = 2
 # 用于存储当前请求的重试次数，避免在请求中传递 retries 参数
 request_retries_ctx: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("request_retries", default=None)
 request_log_error_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("request_log_error", default=True)
+# 临时网络/5xx 日志降级为 debug：重试与最终错误共用同一个开关，避免调用方传两个参数。
+request_quiet_transient_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "request_quiet_transient", default=False
+)
 
 
 class WarningRetry(Retry):
     """
-    在每次触发重试时打印 warning 日志。
+    在每次触发重试时打印 warning 日志；允许在可后台恢复的启动探测中降级为 debug。
     """
 
-    def increment(self, *args, **kwargs):
-        new_retry = super().increment(*args, **kwargs)
-
-        method = kwargs.get("method")
-        url = kwargs.get("url")
-        response = kwargs.get("response")
-        error = kwargs.get("error")
+    def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
+        # urllib3 以位置参数传入 method/url，必须显式声明形参，否则日志里拿不到请求信息
+        new_retry = super().increment(method, url, response=response, error=error, _pool=_pool, _stacktrace=_stacktrace)
 
         status = getattr(response, "status", None) if response is not None else None
         reason = f"status={status}" if status is not None else f"error={error!r}"
         retry_count = len(new_retry.history)
+        msg = f"[HTTP] retry #{retry_count} {method or 'UNKNOWN'} {url or ''} because {reason}"
 
-        console.warning(f"[HTTP] retry #{retry_count} {method or 'UNKNOWN'} {url or ''} because {reason}")
+        if request_quiet_transient_ctx.get():
+            console.debug(msg)
+        else:
+            console.warning(msg)
 
         return new_retry
 
@@ -85,13 +93,16 @@ class SessionWithRetry(Session):
     def request(self, method, url, *args, **kwargs):
         retries = kwargs.pop("retries", None)
         log_error = kwargs.pop("log_error", True)
+        quiet_transient = kwargs.pop("quiet_transient", False)
 
         retries_token = request_retries_ctx.set(retries) if retries is not None else None
         log_error_token = request_log_error_ctx.set(log_error)
+        quiet_token = request_quiet_transient_ctx.set(quiet_transient)
         try:
             return super().request(method, url, *args, **kwargs)
         finally:
             # 请求结束后清理上下文，避免影响复用该线程的其他请求。
+            request_quiet_transient_ctx.reset(quiet_token)
             request_log_error_ctx.reset(log_error_token)
             if retries_token is not None:
                 request_retries_ctx.reset(retries_token)
@@ -126,12 +137,17 @@ class SessionWithRetry(Session):
         if decoded is not None:
             error_code, error_message = decoded
 
-        # 4. 记录错误日志
+        # 4. 记录错误日志（可后台恢复的临时 HTTP 状态支持按调用方开关降级为 debug）
         if request_log_error_ctx.get():
-            console.error(
+            log_msg = (
                 f"[HTTP] {method} {request.url} -> {response.status_code} ({elapsed_ms:.0f}ms) trace:{trace_id}"
                 f" | [ERR] code={error_code} message={error_message}"
             )
+            is_transient_status = response.status_code in (408, 429) or response.status_code >= 500
+            if is_transient_status and request_quiet_transient_ctx.get():
+                console.debug(log_msg)
+            else:
+                console.error(log_msg)
         # 5. 抛出友好的自定义 ApiError
         raise ApiError(response, method=method, trace_id=trace_id, code=error_code, message=error_message)
 
@@ -159,10 +175,11 @@ class SessionWithRetry(Session):
         return self.request("DELETE", url, retries=retries, **kwargs)
 
 
-def create(timeout: int = 60, default_retry: int = 5) -> SessionWithRetry:
+def create(timeout: int = 60, default_retry: Optional[int] = None) -> SessionWithRetry:
     """
     创建一个挂载了超时和重试机制的会话实例。
     """
+    default_retry = default_retry if default_retry is not None else 5
     session = SessionWithRetry()
 
     retry_strategy = WarningRetry(

@@ -2,11 +2,13 @@
 @author: cunyue
 @file: test_datastore.py
 @time: 2026/3/13
-@description: 测试 DataStoreWriter / DataStoreReader（LevelDB log 格式）的读写行为
+@description: 测试 DataStoreWriter / NullDataStoreWriter / DataStoreReader（LevelDB log 格式）的读写行为
 """
 
 import struct
+import threading
 from pathlib import Path
+from typing import IO, Any, cast
 
 import pytest
 
@@ -20,6 +22,7 @@ from swanlab.sdk.internal.core_python.store import (
     DataStoreError,
     DataStoreReader,
     DataStoreWriter,
+    NullDataStoreWriter,
 )
 
 # ---------------------------------------------------------------------------
@@ -120,6 +123,100 @@ class TestMultiBlockWrite:
         results = read_all(p)
         assert results[0] == b"a" * first_len
         assert results[1] == second
+
+
+# ---------------------------------------------------------------------------
+# 并发写入
+# ---------------------------------------------------------------------------
+
+
+class _PausingFile:
+    """在「记录头已写出、记录数据未写出」处暂停，稳定复现两线程交错写入。"""
+
+    def __init__(self, fp):
+        self._fp = fp
+        self._writes = 0
+        self.header_written = threading.Event()
+        self.resume = threading.Event()
+
+    def write(self, data):
+        self._writes += 1
+        # 第 1 次是 chunk 头，第 2 次是 chunk 数据；在第 2 次之前留出窗口给另一个线程
+        if self._writes == 2:
+            self.header_written.set()
+            self.resume.wait(timeout=0.3)
+        return self._fp.write(data)
+
+    def flush(self):
+        return self._fp.flush()
+
+    def close(self):
+        return self._fp.close()
+
+
+class TestConcurrentWrite:
+    def test_record_is_not_interleaved_by_other_thread(self, tmp_path: Path):
+        """一条记录会被另一线程从「头」与「数据」之间插入时，写入必须串行化。"""
+        p = tmp_path / "concurrent.swanlab"
+        first, second = b"training metric", b"system metric"
+        w = DataStoreWriter()
+        w.open(str(p))
+        proxy = _PausingFile(w._fp)
+        # 用代理包住文件句柄，以便在「记录头」与「记录数据」之间插入另一个线程的写入
+        w._fp = cast(IO[Any], proxy)
+        errors: list[BaseException] = []
+
+        def write_first():
+            try:
+                w.write(first)
+            except BaseException as e:  # pragma: no cover - 失败时由断言暴露
+                errors.append(e)
+
+        def write_second():
+            assert proxy.header_written.wait(5)
+            try:
+                w.write(second)
+            finally:
+                # 无论是否拿到锁都要放行第一个线程，避免用例卡死
+                proxy.resume.set()
+
+        t = threading.Thread(target=write_first)
+        t.start()
+        write_second()
+        t.join(timeout=5)
+        w.close()
+
+        assert not errors
+        assert read_all(p) == [first, second]
+
+    def test_multithreaded_writes_are_all_readable(self, tmp_path: Path):
+        """多线程并发写入后，所有记录都能被完整读出。"""
+        p = tmp_path / "concurrent.swanlab"
+        w = DataStoreWriter()
+        w.open(str(p))
+        expected: list[bytes] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker(k: int):
+            try:
+                for i in range(200):
+                    payload = f"{k}-{i}".encode().ljust(64, b"x")
+                    with lock:
+                        expected.append(payload)
+                    w.write(payload)
+            except BaseException as e:  # pragma: no cover - 失败时由断言暴露
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        w.close()
+
+        assert not errors
+        assert sorted(read_all(p)) == sorted(expected)
 
 
 # ---------------------------------------------------------------------------
@@ -239,6 +336,38 @@ class TestFileHandling:
         w = DataStoreWriter()
         with pytest.raises(FileExistsError):
             w.open(str(p))
+        assert w._fp is None
+
+    def test_header_write_failure_cleans_up(self, tmp_path: Path, monkeypatch):
+        """header 写入失败时应关闭句柄并删除未初始化完成的文件。"""
+        p = tmp_path / "test.swanlab"
+        real_open = open
+        closed = []
+
+        class BrokenFile:
+            def __init__(self, fp):
+                self._fp = fp
+
+            def write(self, data):
+                raise OSError("disk full")
+
+            def close(self):
+                closed.append(True)
+                self._fp.close()
+
+        def broken_open(filename, mode="r", *args, **kwargs):
+            return BrokenFile(real_open(filename, mode, *args, **kwargs))
+
+        monkeypatch.setattr("builtins.open", broken_open)
+
+        w = DataStoreWriter()
+        with pytest.raises(OSError, match="disk full"):
+            w.open(str(p))
+
+        assert w._fp is None
+        assert w._index == 0
+        assert closed == [True]
+        assert not p.exists()
 
     def test_data_readable_after_close(self, tmp_path: Path):
         """close() 后数据应已落盘，可被 reader 完整读取。"""
@@ -253,8 +382,56 @@ class TestFileHandling:
         with pytest.raises(AssertionError):
             w.write(b"data")
 
+    def test_close_before_open_is_noop(self):
+        """未 open 直接 close 应为空操作，便于失败路径统一清理。"""
+        w = DataStoreWriter()
+        w.close()
+        assert w._fp is None
+
     def test_scan_before_open_raises(self):
         """未 open 直接 scan 应抛出 AssertionError。"""
         r = DataStoreReader()
         with pytest.raises(AssertionError):
             r.scan()
+
+
+# ---------------------------------------------------------------------------
+# skip_store（NullDataStoreWriter 空写入器，仅 online 模式合法）
+# ---------------------------------------------------------------------------
+
+
+class TestSkipMode:
+    def test_open_does_not_create_file(self, tmp_path: Path):
+        """open() 不创建文件。"""
+        p = tmp_path / "skip.swanlab"
+        w = NullDataStoreWriter()
+        w.open(str(p))
+        assert not p.exists()
+
+    def test_write_is_noop(self, tmp_path: Path):
+        """空写入器丢弃写入：不抛错、不落盘。"""
+        p = tmp_path / "skip.swanlab"
+        w = NullDataStoreWriter()
+        w.open(str(p))
+        w.write(b"record_1")
+        w.close()
+        assert not p.exists()
+
+    def test_open_twice_is_noop(self, tmp_path: Path):
+        """未启用 skip 时重复 open 抛 FileExistsError；启用后始终无副作用。"""
+        p = tmp_path / "skip.swanlab"
+        w = NullDataStoreWriter()
+        w.open(str(p))
+        w.open(str(p))
+        assert not p.exists()
+        w.close()
+
+    def test_default_writer_still_persists(self, tmp_path: Path):
+        """默认 skip=False 行为不变：文件照常创建、写入、可读回。"""
+        p = tmp_path / "keep.swanlab"
+        w = DataStoreWriter()
+        w.open(str(p))
+        w.write(b"persist me")
+        w.close()
+        assert p.exists()
+        assert read_all(p) == [b"persist me"]

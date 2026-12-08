@@ -32,14 +32,17 @@ class PrepareExperimentStartResult:
     color: str
 
 
-def prepare_experiment_start(record: StartRecord) -> PrepareExperimentStartResult:
+def prepare_experiment_start(record: StartRecord, *, retries: Optional[int] = None) -> PrepareExperimentStartResult:
     """
     创建或恢复运行对应的项目和实验
+
+    :param retries: 覆盖项目/实验请求的会话默认重试次数；None 使用会话默认值
     """
     project_data = get_or_create_project(
         username=record.workspace,
         name=record.project,
         public=record.public,
+        retries=retries,
     )
     username, project = project_data["group"]["username"], project_data["name"]
     history_experiment_count = project_data["_count"]["experiments"]
@@ -59,6 +62,7 @@ def prepare_experiment_start(record: StartRecord) -> PrepareExperimentStartResul
         group=record.group,
         tags=list(record.tags),
         created_at=record.started_at,
+        retries=retries,
     )
     assert experiment.get("name"), "create_or_resume_experiment() returned an experiment without a name."
 
@@ -85,15 +89,20 @@ def get_buffer_size(buffer: Any) -> int:
     """获取文件类对象的字节大小，支持 str/Path（文件路径）、BytesIO、文件句柄等。
 
     对于有 fileno 的真实文件优先走 fstat（无副作用）；
-    对于内存 buffer 走 getbuffer / getvalue / __len__；
+    对于 BytesIO 走 seek/tell（零拷贝，并恢复游标），其余内存 buffer 走 getvalue / __len__；
     最后用 seek+tell 回退方案。无法确定大小时抛 TypeError。
     """
     # 文件路径：直接 stat，不打开文件
     if isinstance(buffer, (str, Path)):
         return os.path.getsize(buffer)
-    # BytesIO / StringIO
+    # BytesIO：getbuffer 会导致共享缓冲区整段复制，改用 seek/tell 取长度并恢复游标
     if hasattr(buffer, "getbuffer"):
-        return buffer.getbuffer().nbytes
+        curr = buffer.tell()
+        try:
+            buffer.seek(0, os.SEEK_END)
+            return buffer.tell()
+        finally:
+            buffer.seek(curr)
     if hasattr(buffer, "getvalue"):
         return len(buffer.getvalue())
     # 通用有 __len__ 的对象

@@ -13,6 +13,7 @@ import sys
 from pathlib import Path
 from typing import Optional, Tuple
 
+from requests.exceptions import RequestException
 from rich.text import Text
 
 from swanlab.exceptions import AuthenticationError
@@ -20,6 +21,7 @@ from swanlab.sdk.cmd import utils
 from swanlab.sdk.cmd.guard import with_cmd_lock, without_run
 from swanlab.sdk.internal.core_python import client
 from swanlab.sdk.internal.pkg import console, helper, nrc, safe, scope
+from swanlab.sdk.internal.pkg.client import is_login_auth_error, is_transient_login_error
 from swanlab.sdk.internal.settings import Settings, create_settings, resolve_hosts, set_global_settings
 from swanlab.sdk.typings.cmd import LoginType
 from swanlab.sdk.typings.pkg.client.bootstrap import LoginResponse
@@ -36,7 +38,7 @@ def login(
     save: LoginType = False,
     timeout: int = 10,
 ) -> bool:
-    """Authenticate with SwanLab Cloud.
+    """Authenticate with SwanLab online service.
 
     This function authenticates your environment with SwanLab. If already logged in
     and `relogin` is False, this function does nothing. Call this before `swanlab.init()`
@@ -46,12 +48,14 @@ def login(
         environment or prompt for input.
     :param relogin: If True, forces re-authentication and overwrites existing credentials.
         Defaults to False.
-    :param host: Custom API host URL. If not provided, uses the default SwanLab cloud host.
+    :param host: Custom API host URL. If not provided, uses the default SwanLab online service host.
     :param save: Whether to save the API key locally for future sessions. Defaults to False.
     :param timeout: Network request timeout in seconds. Defaults to 10.
-    :return: True if login was successful, False otherwise.
+    :return: True if login succeeded, False if deferred because the SwanLab online service
+        failed to authenticate or is temporarily unreachable.
     :raises RuntimeError: If called while a run is active.
-    :raises AuthenticationError: If login fails due to invalid credentials or network issues.
+    :raises AuthenticationError: If login fails due to local configuration errors (such as
+        missing credentials or mismatched host).
 
     Examples:
 
@@ -72,6 +76,8 @@ def login(
         host=host,
         save=save,
         timeout=timeout,
+        raise_on_failure=False,
+        quiet_transient=True,
     )
 
 
@@ -83,6 +89,8 @@ def login_raw(
     timeout: int = 10,
     animation: bool = True,
     print_welcome: bool = True,
+    raise_on_failure: bool = True,
+    quiet_transient: bool = False,
 ) -> bool:
     # 1. 判断是否允许重新登录
     # 如果已经登录且不需要重新登录，则直接返回
@@ -123,7 +131,28 @@ def login_raw(
     # 3. 进入登录流程
     with scope.Scope() as s:
         f = utils.with_loading_animation("Waiting for response...")(create_client) if animation else create_client
-        f(api_key=api_key, api_host=api_host, timeout=timeout)
+        try:
+            f(api_key=api_key, api_host=api_host, timeout=timeout, quiet_transient=quiet_transient)
+        except Exception as e:
+            if raise_on_failure or not (is_transient_login_error(e) or is_login_auth_error(e)):
+                raise
+            # 保留本次会话传入的凭证与 host 配置，避免后续 init 丢失目标环境；未验证成功前不写入 .netrc
+            current_settings.merge_settings(login_settings)
+            set_global_settings(current_settings)
+            if is_login_auth_error(e):
+                console.error(
+                    "🚨 Authentication failed with SwanLab online service during login, records will be saved locally."
+                )
+            else:
+                if helper.get_core_impl() == "go":
+                    console.warning(
+                        "🚨 SwanLab online service is unreachable during login; connection will be retried in background."
+                    )
+                else:
+                    console.warning(
+                        "🚨 SwanLab online service is unreachable during login; records will be saved locally."
+                    )
+            return False
         login_resp: Optional[LoginResponse] = s.get("login_resp", None)
         if print_welcome:
             welcome(api_host, login_resp)
@@ -136,8 +165,8 @@ def login_raw(
         return True
 
 
-def create_client(api_key: str, api_host: str, timeout: int = 10):
-    return client.new(api_key, api_host, timeout=timeout)
+def create_client(api_key: str, api_host: str, timeout: int = 10, *, quiet_transient: bool = False):
+    return client.new(api_key, api_host, timeout=timeout, quiet_transient=quiet_transient)
 
 
 def login_cli(
@@ -150,7 +179,9 @@ def login_cli(
     """
     带循环输入容错的交互式登录接口。
     主要为 CLI 环境或需要极高容错的终端调用设计。
-    当捕获到 AuthenticationError 时，如果环境允许交互，则会无限循环提示用户重新输入 API Key。
+    当捕获到 AuthenticationError 时，如果环境允许交互，则会无限循环提示用户重新输入 API Key；
+    无法通过重新输入 API Key 解决的错误（网络 / 配置 / 服务端 / 解析）会向上抛出，
+    由调用方决定是否终止进程（CLI 命令）或按 ``on_online_error`` 降级（``swanlab.init``）。
     """
     assert save is not False, "login_cli must save credentials locally to support CLI usage"
     # CLI 每次是新进程，需要检查本地凭证判断是否已登录
@@ -188,11 +219,21 @@ def login_cli(
             nrc.write(nrc_path, api_host=api_host, web_host=web_host, api_key=api_key)
             return True
         except AuthenticationError as e:
+            # 有底层 cause 且不是 401/403：网络、配置、服务端或解析错误，重新输入 API Key 没有意义
+            if e.__cause__ is not None and not is_login_auth_error(e):
+                console.error(f"Failed to login to {api_host}: {e}")
+                console.error("Please check the API host and your network connection, then try again.")
+                raise
+            console.error(str(e))
             # 如果全局配置禁用了交互模式，直接抛出异常
             if not interactive:
-                raise e
-            console.error(str(e))
+                raise
             api_key = None
+        except RequestException as e:
+            # 兜底：未经 Client 包装的底层请求异常统一为认证失败，由调用方决定终止进程或降级
+            console.error(f"Failed to connect to {api_host}: {e}")
+            console.error("Please check your network connection and try again.")
+            raise AuthenticationError(f"Failed to connect to {api_host}: {e}") from e
         except (KeyboardInterrupt, EOFError):
             console.info("\nLogin cancelled by user.")
             return False

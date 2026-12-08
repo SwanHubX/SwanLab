@@ -29,7 +29,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     GetOperationStatsResponse,
 )
 from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnClass, ColumnRecord, ColumnType
-from swanlab.proto.swanlab.metric.data.v1.data_pb2 import MediaRecord, ScalarRecord
+from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, MediaRecord, ScalarRecord
 from swanlab.proto.swanlab.operation.v1.operation_pb2 import CoreState
 from swanlab.proto.swanlab.record.v1.record_pb2 import Record
 from swanlab.proto.swanlab.run.v1.run_pb2 import FinishRecord, RunState, StartRecord
@@ -39,21 +39,30 @@ from swanlab.sdk.internal.core_python.api.experiment import (
     get_experiment_summary,
     stop_experiment,
 )
+from swanlab.sdk.internal.core_python.client import STARTUP_RETRIES
 from swanlab.sdk.internal.core_python.context import CoreContext
 from swanlab.sdk.internal.core_python.heartbeat import Heartbeat
 from swanlab.sdk.internal.core_python.metrics import RunMetrics
-from swanlab.sdk.internal.core_python.pkg import builder, counter
-from swanlab.sdk.internal.core_python.store import DataStoreWriter
+from swanlab.sdk.internal.core_python.pkg import builder, counter, errors
+from swanlab.sdk.internal.core_python.store import DataStoreWriter, DataStoreWriterProtocol, NullDataStoreWriter
 from swanlab.sdk.internal.core_python.transport import Transport
 from swanlab.sdk.internal.core_python.transport.tracker import UploadTracker
 from swanlab.sdk.internal.core_python.utils import generate_run_online_path, prepare_experiment_start
-from swanlab.sdk.internal.core_python.watcher import FileWatcher, create_save_links
+from swanlab.sdk.internal.core_python.watcher import (
+    FileWatcher,
+    FileWatcherProtocol,
+    NullFileWatcher,
+    create_save_links,
+)
 from swanlab.sdk.internal.pkg import adapter, console, safe
 from swanlab.sdk.protocol import CoreProtocol
 from swanlab.sdk.typings.core_python.api.experiment import ResumeExperimentSummaryType
 from swanlab.sdk.typings.run import ModeType
 
 __all__ = ["CorePython"]
+
+# 清理路径等待 Transport 排空的上限；超时后中止后台线程。
+_CLEANUP_JOIN_TIMEOUT = 5.0
 
 
 class CorePython(CoreProtocol):
@@ -65,7 +74,7 @@ class CorePython(CoreProtocol):
     def __init__(self, mode: ModeType):
         super().__init__(mode)
         self._run_ctx: Optional[CoreContext] = None
-        self._store: Optional[DataStoreWriter] = None
+        self._store: Optional[DataStoreWriterProtocol] = None
         self._transport: Optional[Transport] = None
         # 标记core是否激活，未激活时拒绝接受上报数据，表达一个完整的生命周期状态：
         # initialized but not started -> active -> finished
@@ -83,7 +92,7 @@ class CorePython(CoreProtocol):
         # finish 时暂存的记录，等待 confirm_run_finish 时上报，用于online模式的两阶段 finish 设计
         self._pending_online_finish_record: Optional[FinishRecord] = None
         # save 相关
-        self._watcher = FileWatcher(on_change=self._on_file_changed)
+        self._watcher: Optional[FileWatcherProtocol] = None
         self._pending_end_saves: List[Record] = []
 
     @property
@@ -101,14 +110,22 @@ class CorePython(CoreProtocol):
         if self._active:
             return DeliverRunStartResponse(success=False, message="Run has already been active.")
         resp = super().deliver_run_start(start_request)
+        # 启动失败统一在这里清理，与具体的模式实现解耦
+        if not resp.success:
+            self._cleanup_failed_start()
         self._active = resp.success
         return resp
 
     def _start_store(self, resp: DeliverRunStartResponse):
-        self._store = DataStoreWriter()
+        # skip_store 模式下使用空写入器与空监听器，跳过本地存储和文件监听
+        if self._ctx.config.skip_store:
+            self._store = NullDataStoreWriter()
+            self._watcher = NullFileWatcher()
+        else:
+            self._store = DataStoreWriter()
+            self._watcher = FileWatcher(on_change=self._on_file_changed)
         self._store.open(str(self._ctx.run_file))
-        record = builder.build_start_record(resp.run)
-        self._store.write(record.SerializeToString())
+        self._store_records([builder.build_start_record(resp.run)])
 
     def _start_without_online(self, start_request: DeliverRunStartRequest, message: str) -> DeliverRunStartResponse:
         self._ctx = CoreContext.from_proto(start_request.core_settings)
@@ -133,7 +150,18 @@ class CorePython(CoreProtocol):
 
     def _start_when_online(self, start_request: DeliverRunStartRequest) -> DeliverRunStartResponse:
         self._ctx = CoreContext.from_proto(start_request.core_settings)
-        resp = self._report_run_start(start_request.start_record)
+        # 模式降级，只有请求后端创建/恢复项目与实验的失败参与降级分类；
+        # 本地资源启动失败由协议层统一返回 OTHER，不参与降级。
+        start_errors: list[BaseException] = []
+        resp: Optional[DeliverRunStartResponse] = None
+        # safe.block 负责打印错误调用链；是否降级由 SDK 根据 error_kind 决定
+        with safe.block(message="Failed to start run", on_error=start_errors.append):
+            resp = self._report_run_start(start_request.start_record)
+        if start_errors:
+            return self._start_failure(start_errors[0], errors.classify_start_error(start_errors[0]))
+        assert resp is not None
+
+        # 启动阶段只写本地 start record；Transport 在握手成功后才创建，启动路径不得调用 _transport_put
         self._start_store(resp)
         self._tracker = UploadTracker()
         self._tracker.set_state(CoreState.CORE_STATE_RUNNING)
@@ -142,13 +170,34 @@ class CorePython(CoreProtocol):
         self._heartbeat.start()
         return resp
 
+    def _cleanup_failed_start(self) -> None:
+        """启动失败后由 Core 自行释放已创建的资源，不删除 run file。"""
+        self._tracker = None
+        self._metrics = None
+        if self._heartbeat is not None:
+            with safe.block(message="Failed to stop heartbeat after start failure"):
+                self._heartbeat.stop()
+            self._heartbeat = None
+        if self._transport is not None:
+            with safe.block(message="Failed to stop transport after start failure"):
+                # 启动阶段只允许写本地 start record；若缓冲非空说明约束被破坏，
+                # 记录错误后仍然要保证线程退出。
+                if self._transport.pending_records():
+                    console.error("transport received records before run start completed")
+                self._transport.request_finish()
+                self._transport.join(timeout=1.0)
+            self._transport = None
+        with safe.block(message="Failed to release local storage after start failure"):
+            self._release_local_storage()
+        self._run_ctx = None
+
     def _report_run_start(self, record: StartRecord) -> DeliverRunStartResponse:
         """
         运行开始
         :param record: 运行开始记录
         :return: 运行开始响应
         """
-        run_info = prepare_experiment_start(record)
+        run_info = prepare_experiment_start(record, retries=STARTUP_RETRIES)
         # 3. 记录必要字段
         self._ctx.set_online_params(
             username=run_info.username,
@@ -164,6 +213,7 @@ class CorePython(CoreProtocol):
                 self._ctx.project_id,
                 self._ctx.experiment_id,
                 created_at=run_info.experiment["createdAt"],
+                retries=STARTUP_RETRIES,
             )
         self._metrics, console_epoch, global_step, global_system_step = RunMetrics.new(summary, ctx=self._ctx)
         self._epoch.reset(console_epoch)
@@ -189,13 +239,21 @@ class CorePython(CoreProtocol):
     # ---------------------------------- 数据上报 ----------------------------------
 
     def _store_records(self, records: List[Record]) -> None:
-        """将一组 Record 写入本地存储"""
+        """将一组 Record 写入本地存储。"""
         assert self._store is not None, "store must be initialized before upsert"
+        if self._ctx.config.skip_store:
+            # skip_store：跳过本地序列化与写入
+            return
         for record in records:
             self._store.write(record.SerializeToString())
 
     def _transport_put(self, records: List[Record]) -> None:
-        """将一组 Record 推送到上传队列"""
+        """
+        将一组 Record 推送到上传队列。
+
+        启动阶段只允许直接写本地 start record：Transport 要等 _report_run_start
+        成功后才创建，启动路径不得调用本方法。
+        """
         assert self._transport is not None, "transport must be initialized before upsert"
         self._transport.put(records)
 
@@ -219,6 +277,8 @@ class CorePython(CoreProtocol):
             # 2. 否则定义指标，根据类型不同，定义不同的指标
             if column.column_type == ColumnType.COLUMN_TYPE_SCALAR:
                 self._metrics.define_scalar(key=column.column_key, column=column)
+            elif column.column_type == ColumnType.COLUMN_TYPE_HISTOGRAM:
+                self._metrics.define_histogram(key=column.column_key, column=column)
             else:
                 self._metrics.define_media(
                     key=column.column_key, column=column, path=adapter.medium[column.column_type]
@@ -326,6 +386,52 @@ class CorePython(CoreProtocol):
         records = self._upsert_media_to_metrics(media)
         self._transport_put(records)
 
+    # ---- upsert_histograms ----
+
+    def upsert_histograms(self, histograms: List[HistogramRecord]) -> None:
+        if not self._active:
+            console.warning("Core is not active, refusing to upsert histograms")
+            return
+        return super().upsert_histograms(histograms)
+
+    def _upsert_histograms_to_metrics(self, histograms: List[HistogramRecord]) -> List[Record]:
+        """
+        将一组 HistogramRecord 转换为一组 Record，并更新指标上下文
+        """
+        assert self._metrics is not None, "metrics must be initialized before upsert histograms"
+        records: List[Record] = []
+        for histogram in histograms:
+            with safe.block(message="Failed to upsert histogram metric ctx"):
+                # 1. 如果指标未定义，则定义此指标
+                metric = self._metrics.get(histogram.key)
+                if not metric:
+                    column_record = builder.build_auto_column(self._ctx, histogram)
+                    metric = self._metrics.define_histogram(key=histogram.key, column=column_record)
+                    records.append(builder.build_column_record(self._counter, column_record))
+                # 2. 检查类型是否匹配，判断指定的step是否允许写入
+                metric.ensure_type_match(histogram.type)
+                if metric.try_accept_step(histogram.step):
+                    metric.update(histogram)
+                    records.append(builder.build_histogram_record(self._counter, histogram))
+                else:
+                    console.debug(
+                        f"Metric '{histogram.key}' at step {histogram.step} was skipped "
+                        "because it is duplicate or too old."
+                    )
+        # 持久化存储record
+        self._store_records(records)
+        return records
+
+    def _upsert_histograms_when_local(self, histograms: List[HistogramRecord]) -> None:
+        self._upsert_histograms_to_metrics(histograms)
+
+    def _upsert_histograms_when_offline(self, histograms: List[HistogramRecord]) -> None:
+        self._upsert_histograms_to_metrics(histograms)
+
+    def _upsert_histograms_when_online(self, histograms: List[HistogramRecord]) -> None:
+        records = self._upsert_histograms_to_metrics(histograms)
+        self._transport_put(records)
+
     # ---- upsert_logs ----
 
     def upsert_logs(self, logs: List[LogRecord]) -> None:
@@ -346,8 +452,9 @@ class CorePython(CoreProtocol):
         records = [builder.build_log_record(self._counter, self._epoch, c) for c in logs]
         self._store_records(records)
         if records:
+            action = "Skipped storing" if self._ctx.config.skip_store else "Stored"
             console.debug(
-                f"Stored log records locally: count={len(records)}, nums={records[0].num}..{records[-1].num}",
+                f"{action} log records locally: count={len(records)}, nums={records[0].num}..{records[-1].num}",
                 write_to_tty=False,
             )
         self._transport_put(records)
@@ -392,14 +499,17 @@ class CorePython(CoreProtocol):
                 self._upsert_saves_when_online(custom_saves)
 
     def _handle_custom_save(self, saves: List[SaveRecord]) -> List[Record]:
-        linked = create_save_links(saves, self._ctx.files_dir)
-        if linked > 0:
-            console.info(
-                f"Symlinked {linked} files into the SwanLab run directory; call swanlab.save again to sync new files."
-            )
+        # skip_store：不创建本地镜像软链接（不触碰 files_dir、不填 target_path），无文件监听
+        if not self._ctx.config.skip_store:
+            assert self._watcher is not None, "watcher must be initialized before upsert"
+            linked = create_save_links(saves, self._ctx.files_dir)
+            if linked > 0:
+                console.info(
+                    f"Symlinked {linked} files into the SwanLab run directory; call swanlab.save again to sync new files."
+                )
+            self._watcher.register_live_watches(saves, self._ctx.files_dir)
         records = [builder.build_save_record(self._counter, s) for s in saves]
         self._store_records(records)
-        self._watcher.register_live_watches(saves, self._ctx.files_dir)
         return records
 
     def _upsert_saves_when_local(self, saves: List[SaveRecord]) -> None:
@@ -467,11 +577,23 @@ class CorePython(CoreProtocol):
             # 不将 log_record 写入 store 中，一方面具体的报错信息存储在 finish_record 中
             # 另一方面因为这个 record 也是为了适应后端“报错信息写在CH”的设计
         # 2. 关闭存储、文件监视器等本地资源，停止接受新的记录
-        self._store.write(record.SerializeToString())
-        self._store.close()
-        self._store = None
-        self._watcher.stop()
+        self._store_records([record])
+        self._release_local_storage()
         return log_record
+
+    def _release_local_storage(self) -> None:
+        """关闭本地存储与文件监听；两者独立释放，失败时抛出首个异常。"""
+        store, self._store = self._store, None
+        watcher, self._watcher = self._watcher, None
+        errors: List[BaseException] = []
+        if store is not None:
+            with safe.block(message="Failed to close local storage", on_error=errors.append):
+                store.close()
+        if watcher is not None:
+            with safe.block(message="Failed to stop file watcher", on_error=errors.append):
+                watcher.stop()
+        if errors:
+            raise errors[0]
 
     def _finish_when_local(self, finish_request: DeliverRunFinishRequest) -> DeliverRunFinishResponse:
         self._store_finish(finish_request.finish_record)
@@ -519,9 +641,7 @@ class CorePython(CoreProtocol):
             return ConfirmRunFinishResponse(success=False, message="Run is still active, cannot confirm finish.")
 
         # 1. 等待 transport 排空
-        if self._transport is not None:
-            if not self._transport.finish(timeout=None):
-                return ConfirmRunFinishResponse(success=False, message="Transport is still running.")
+        if self._transport is not None and self._transport.finish(timeout=None):
             self._transport = None
         # 2. 停止心跳和上传跟踪器，释放资源
         if self._tracker is not None:
@@ -529,6 +649,8 @@ class CorePython(CoreProtocol):
         if self._heartbeat is not None:
             self._heartbeat.stop()
             self._heartbeat = None
+        if self._transport is not None:
+            return ConfirmRunFinishResponse(success=False, message=self._transport.finish_summary())
         # 3. 上报最终的 finish_record 给后端，完成实验结束流程
         # 约定仅 online 模式暂存 finish_record，offline/local 模式在 deliver_run_finish 时就完成了全部流程，因此这里无需上报
         if self._mode != "online":
@@ -548,5 +670,47 @@ class CorePython(CoreProtocol):
             )
             self._pending_online_finish_record = None
             return ConfirmRunFinishResponse(success=True, message="OK")
-        # 虽然本地已经完成了全部流程，但由于网络等原因导致无法通知后端，因此返回失败状态，但是影响不大
-        return ConfirmRunFinishResponse(success=False, message="Failed to finish run, but it has been saved locally.")
+        # 虽然本地已经完成了全部流程，但由于网络等原因导致无法通知后端，因此返回失败状态，但是影响不大。
+        # skip_store 下没有本地副本，提示语不能暗示数据仍可从本地恢复
+        if self._ctx.config.skip_store:
+            message = (
+                "Failed to finish run, and no local copy was kept (skip_store); "
+                "the run state on the cloud is unconfirmed."
+            )
+        else:
+            message = "Failed to finish run, but it has been saved locally."
+        return ConfirmRunFinishResponse(success=False, message=message)
+
+    # ---------------------------------- 生命周期回收 ----------------------------------
+
+    def _reclaim(self) -> None:
+        """停止后台组件并关闭本地资源；可重复调用，不抛出，不重复上报终态。"""
+        self._active = False
+        heartbeat, self._heartbeat = self._heartbeat, None
+        with safe.block(level="debug", message="heartbeat stop failed during core reclaim"):
+            if heartbeat is not None:
+                heartbeat.stop()
+        watcher, self._watcher = self._watcher, None
+        with safe.block(level="debug", message="watcher stop failed during core reclaim"):
+            if watcher is not None:
+                watcher.stop()
+        store, self._store = self._store, None
+        with safe.block(level="debug", message="store close failed during core reclaim"):
+            if store is not None:
+                store.close()
+        transport, self._transport = self._transport, None
+        with safe.block(level="debug", message="transport stop failed during core reclaim"):
+            if transport is not None:
+                if not transport.finish(timeout=_CLEANUP_JOIN_TIMEOUT):
+                    transport.stop()
+                    transport.join(timeout=_CLEANUP_JOIN_TIMEOUT)
+        if self._tracker is not None:
+            self._tracker.set_state(CoreState.CORE_STATE_FINISHED)
+        self._pending_online_finish_record = None
+        self._pending_end_saves.clear()
+
+    def close(self) -> None:
+        self._reclaim()
+
+    def abort(self, cause: Optional[BaseException] = None) -> None:
+        self._reclaim()

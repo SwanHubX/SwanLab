@@ -16,6 +16,7 @@ from .sdk import (
     Audio,
     Callback,
     ECharts,
+    Histogram,
     Html,
     Image,
     Molecule,
@@ -31,16 +32,25 @@ from .sdk import (
 )
 from .sdk.typings.cmd import ConfigLike, LoginType
 from .sdk.typings.context import CallbacksType
-from .sdk.typings.run import AsyncLogType, FinishType, ModeType, ParallelType, ResumeType, SaveType
+from .sdk.typings.run import (
+    AsyncLogType,
+    FinishType,
+    ModeType,
+    OnlineErrorPolicy,
+    ParallelType,
+    ResumeType,
+    SaveType,
+)
 from .sdk.typings.run.transforms import CaptionsType
 from .sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
 from .sdk.typings.run.transforms.echarts import EChartsDatasType
+from .sdk.typings.run.transforms.histogram import HistogramBins, HistogramInput
 from .sdk.typings.run.transforms.html import HtmlDatasType
 from .sdk.typings.run.transforms.image import ImageDatasType, ImageFilesType, ImageModesType, ImageSizesType
 from .sdk.typings.run.transforms.molecule import MoleculeDatasType
 from .sdk.typings.run.transforms.object3d import Object3DDatasType
 from .sdk.typings.run.transforms.text import TextDatasType
-from .sdk.typings.run.transforms.video import VideoDatasType
+from .sdk.typings.run.transforms.video import VideoDatasType, VideoFormat
 
 __version__: str
 
@@ -59,6 +69,7 @@ __all__ = [
     "log_video",
     "log_echarts",
     "log_html",
+    "log_histogram",
     "log_object3d",
     "log_molecule",
     "define_metric",
@@ -76,6 +87,7 @@ __all__ = [
     "Text",
     "Audio",
     "ECharts",
+    "Histogram",
     "Html",
     "Image",
     "Video",
@@ -103,6 +115,7 @@ def init(
     reinit: Optional[bool] = None,
     log_dir: Optional[str] = None,
     mode: Optional[ModeType] = None,
+    on_online_error: Optional[OnlineErrorPolicy] = None,
     workspace: Optional[str] = None,
     project: Optional[str] = None,
     public: Optional[bool] = None,
@@ -130,6 +143,12 @@ def init(
     :param log_dir: Directory to store logs. Defaults to "./swanlog".
     :param mode: Run mode. Options: "online" (sync to cloud), "local" (local only),
         "offline" (save locally for later sync), "disabled" (no logging). Defaults to "online".
+    :param on_online_error: Behavior when SwanLab online service fails to connect or authenticate
+        in online mode. Transient connection/server failures and authentication errors (401/403)
+        are handled according to this policy; configuration errors still raise. Options: "offline"
+        (keep online mode and save locally while retrying the connection on transient outages, or
+        fall back to offline mode on auth/unrecoverable errors), "disabled" (no logging), "raise".
+        Defaults to "offline".
     :param workspace: Workspace or organization name. Defaults to current user.
     :param project: Project name. Defaults to current directory name.
     :param public: Make project publicly visible (online mode only). Defaults to False.
@@ -139,22 +158,36 @@ def init(
     :param job_type: Job type label (e.g., "train", "eval").
     :param group: Group name for organizing related experiments.
     :param tags: List of tags for categorizing experiments.
-    :param id: Run ID for resuming a previous run (online mode only).
-    :param resume: Resume behavior. Options: "must" (must resume), "allow" (resume if exists),
-        "never" (always create new). Defaults to "never".
+    :param id: Run ID for identifying this run (used for cloud resume in online mode and
+        local run identity verification when reusing ``run.dir``).
+    :param resume: Cloud resume behavior. Options: "must" (must resume), "allow" (resume if exists),
+        "never" (always create new). Defaults to "never". Only governs cloud experiment reuse;
+        to resume a local run directory after a crash, explicitly set ``run.dir`` or ``SWANLAB_RUN_DIR``
+        (requires the Go core, e.g. ``SWANLAB_REQUIRE=core``).
     :param parallel: Parallel execution policy. Options: "none", "shared".
+        ``"shared"`` lets several processes write one experiment: it forces ``resume="allow"``,
+        suffixes the run directory with hostname + pid, and (unless ``core.detach`` is set
+        explicitly) makes all ranks share one detached ``swanlab-core`` process.
     :param config: Experiment configuration dict or path to config file (JSON/YAML).
     :param settings: Custom Settings object for advanced configuration.
     :param callbacks: List of callback functions triggered on run events.
+
     :return: The initialized Run object.
-    :raises RuntimeError: If a run is already active and reinit=False.
+
+    :raises RuntimeError: If a run is already active and reinit=False, or if an online
+        startup fails and is not degraded (a non-transient error, or a transient error
+        when ``on_online_error="raise"``).
+    :raises AuthenticationError: If ``on_online_error="raise"`` and SwanLab online service
+        rejects the API key or login fails (wrapping the original exception in ``__cause__``),
+        or if initial login fails with a non-recoverable non-auth error. Under the default
+        ``on_online_error`` policies, 401/403 authentication errors degrade instead of raising.
 
     Examples:
 
         Basic local run:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local", project="my_project")
+        >>> swanlab.init(mode="offline", project="my_project")
         >>> swanlab.log({"loss": 0.5})
         >>> swanlab.finish()
 
@@ -194,14 +227,14 @@ def finish(
         Finish a successful run:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log({"loss": 0.5})
         >>> swanlab.finish()
 
         Mark run as crashed with error message:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> try:
         ...     raise ValueError("Training failed")
         ... except Exception as e:
@@ -216,7 +249,7 @@ def login(
     save: LoginType = False,
     timeout: int = 10,
 ) -> bool:
-    """Authenticate with SwanLab Cloud.
+    """Authenticate with SwanLab online service.
 
     This function authenticates your environment with SwanLab. If already logged in
     and `relogin` is False, this function does nothing. Call this before `swanlab.init()`
@@ -226,12 +259,14 @@ def login(
         environment or prompt for input.
     :param relogin: If True, forces re-authentication and overwrites existing credentials.
         Defaults to False.
-    :param host: Custom API host URL. If not provided, uses the default SwanLab cloud host.
+    :param host: Custom API host URL. If not provided, uses the default SwanLab online service host.
     :param save: Whether to save the API key locally for future sessions. Defaults to False.
     :param timeout: Network request timeout in seconds. Defaults to 10.
-    :return: True if login was successful, False otherwise.
+    :return: True if login succeeded, False if deferred because the SwanLab online service
+        failed to authenticate or is temporarily unreachable.
     :raises RuntimeError: If called while a run is active.
-    :raises AuthenticationError: If login fails due to invalid credentials or network issues.
+    :raises AuthenticationError: If login fails due to local configuration errors (such as
+        missing credentials or mismatched host).
 
     Examples:
 
@@ -290,35 +325,36 @@ def merge_callbacks(callbacks: CallbacksType) -> None:
     ...
 
 def require(*requirements: str) -> List[str]:
-    """Enable a transitional SwanLab runtime backend (process-global).
+    """Select a SwanLab runtime backend (process-global).
 
-    Must be called before ``swanlab.init()``. Currently supported requirements:
+    Must be called before ``swanlab.init()``. By default, SwanLab uses the built-in
+    Python core (``CorePython``). Supported requirements:
 
-    - ``"core"``: switch to the SwanLab Go core runtime (swanlab-core).
+    - ``"core"``: switch to the SwanLab Go core runtime (falling back to the Python core if the binary is unavailable).
+    - ``"core_python"``: explicitly use the built-in Python core (default).
     - ``"probe"``: switch to the SwanLab Rust probe runtime.
-    - ``"core_python"``: explicitly use the built-in Python core.
     - ``"probe_python"``: explicitly use the built-in Python probe.
 
     Equivalent to setting the ``SWANLAB_REQUIRE`` environment variable (comma-separated).
-    Idempotent; unknown tokens raise ``ValueError``. This is a transitional API:
-    once the new backends become the default, it will degrade to a no-op or be deprecated.
+    This is a transitional API: once all new backends become stable defaults,
+    it will degrade to a no-op or be deprecated.
 
-    :param requirements: One or more requirement tokens, e.g. ``"core"``, ``"probe"``.
+    :param requirements: One or more requirement tokens, e.g. ``"core"``, ``"core_python"``.
     :return: The list of activated requirement tokens.
     :raises ValueError: If a requirement token is unknown.
     :raises RuntimeError: If called while a run is active.
 
     Examples:
 
-        Switch to the Go core for a single run:
+        Switch to the SwanLab Go core:
 
         >>> import swanlab
         >>> swanlab.require("core")
         >>> swanlab.init()
 
-        Enable both core and probe via the environment variable instead:
+        Configure via environment variable instead:
 
-        >>> # SWANLAB_REQUIRE=core,probe python train.py
+        >>> # SWANLAB_REQUIRE=core python train.py
     """
     ...
 
@@ -351,7 +387,7 @@ def get_run() -> Run:
     Examples:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> run = swanlab.get_run()
         >>> print(run.id)
         >>> swanlab.finish()
@@ -372,14 +408,14 @@ def log(data: Mapping[str, Any], step: Optional[int] = None) -> None:
         Log multiple metrics:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log({"loss": 0.5, "accuracy": 0.95})
         >>> swanlab.finish()
 
         Log with explicit step:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log({"loss": 0.5}, step=10)
         >>> swanlab.finish()
     """
@@ -405,14 +441,14 @@ def log_text(
         Log simple text:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log_text(key="output", data="Training started")
         >>> swanlab.finish()
 
         Log text with caption:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log_text(key="prediction", data="cat", caption="Model output")
         >>> swanlab.finish()
     """
@@ -442,7 +478,7 @@ def log_image(
     Examples:
 
         >>> import swanlab, numpy as np
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> img = np.zeros((64, 64, 3), dtype=np.uint8)
         >>> swanlab.log_image(key="sample", data=img, caption="blank image")
         >>> swanlab.finish()
@@ -469,7 +505,7 @@ def log_audio(
     Examples:
 
         >>> import swanlab, numpy as np
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> audio = np.zeros((1, 44100), dtype=np.float32)
         >>> swanlab.log_audio(key="sound", data=audio, sample_rate=44100)
         >>> swanlab.finish()
@@ -482,21 +518,31 @@ def log_video(
     data: VideoDatasType,
     caption: CaptionsType = None,
     step: Optional[int] = None,
+    fps: Optional[int] = None,
+    format: Optional[VideoFormat] = None,
 ) -> None:
     """A syntactic sugar for logging video data.
 
-    Currently supported formats: GIF.
+    Supports GIF, MP4, WebM, and OGG files or encoded bytes, TCHW/BTCHW arrays,
+    and objects exposing numpy(). Arrays require format and default to 4 fps.
+    Encoded arrays are tiled into a canvas capped at 4096 pixels per side;
+    videos larger than ``core.media_max_size`` (50 MiB by default) are dropped
+    with a warning.
 
     :param key: The key for the video data.
     :param data: The video data itself or a Video object.
     :param caption: Optional caption for the video data.
     :param step: Optional step number. If not provided, auto-increments.
+    :param fps: Positive integer frame rate used when encoding arrays; ignored for
+        existing videos.
+    :param format: One of 'gif', 'mp4', 'webm', 'ogg'. Required when encoding arrays
+        or logging non-GIF bytes; ignored for files.
     :raises RuntimeError: If called without an active run.
 
     Examples:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> with open("animation.gif", "rb") as f:
         ...     swanlab.log_video(key="rollout", data=f.read())
         >>> swanlab.finish()
@@ -521,7 +567,7 @@ def log_echarts(
     Examples:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> chart = swanlab.echarts.Bar().add_xaxis(["a", "b"]).add_yaxis("series", [1, 2])
         >>> swanlab.log_echarts(key="chart", data=chart)
         >>> swanlab.finish()
@@ -548,21 +594,21 @@ def log_html(
         Log raw HTML string:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log_html(key="report", data="<h1>Hello World</h1>")
         >>> swanlab.finish()
 
         Log HTML from a file path:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log_html(key="page", data="./report.html", caption="My Report")
         >>> swanlab.finish()
 
         Log an Html object:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> html = swanlab.Html("<p>Styled content</p>", caption="styled")
         >>> swanlab.log_html(key="styled_page", data=html)
         >>> swanlab.finish()
@@ -587,7 +633,7 @@ def log_object3d(
     Examples:
 
         >>> import swanlab, numpy as np
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> points = np.random.rand(100, 3)
         >>> swanlab.log_object3d(key="point_cloud", data=points, caption="random points")
         >>> swanlab.finish()
@@ -612,8 +658,34 @@ def log_molecule(
     Examples:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> swanlab.log_molecule(key="molecule", data="CCO", caption="Ethanol")
+        >>> swanlab.finish()
+    """
+    ...
+
+def log_histogram(
+    *,
+    key: str,
+    data: HistogramInput,
+    bins: Optional[HistogramBins] = None,
+    step: Optional[int] = None,
+    **kwargs: Any,
+) -> None:
+    """A syntactic sugar for logging histogram data.
+
+    :param key: The key for the histogram data.
+    :param data: The histogram data (sequence, numpy array, or Histogram object).
+    :param bins: Number of buckets or explicit bucket edges.
+    :param num_bins: wandb-compatible bucket count, accepted via ``**kwargs``; used when bins is None.
+    :param step: Optional step number. If not provided, auto-increments.
+    :raises RuntimeError: If called without an active run.
+
+    Examples:
+
+        >>> import swanlab
+        >>> swanlab.init(mode="offline")
+        >>> swanlab.log_histogram(key="weights", data=[0.1, 0.2, 0.3], bins=16)
         >>> swanlab.finish()
     """
     ...
@@ -729,7 +801,7 @@ def define_metric(
         Custom X-axis with separate logging:
 
         >>> import swanlab
-        >>> swanlab.init(mode="local")
+        >>> swanlab.init(mode="offline")
         >>> run = swanlab.get_run()
         >>> run.define_metric("train/loss", x_axis="train/epoch")
         >>> swanlab.log({"train/epoch": 1})    # step=1
@@ -755,6 +827,8 @@ def save(
         - ``"now"`` — upload matched files immediately.
         - ``"end"`` — defer upload until the run finishes.
         - ``"live"`` — watch for file changes and re-upload automatically.
+          Unavailable with ``core.skip_store=True``: downgraded to ``"now"``
+          with a warning, so later file changes are not uploaded.
 
     :return: List of matched file paths (relative to base_path).
     """
@@ -784,7 +858,7 @@ def sync_wandb(
 
     Examples::
 
-        Mirror wandb logs to SwanLab Cloud:
+        Mirror wandb logs to SwanLab online service:
 
         >>> import swanlab
         >>> swanlab.sync_wandb()

@@ -17,7 +17,13 @@ from swanlab.sdk.internal.run.components.config import (
     create_unbound_run_config,
     deactivate_run_config,
 )
-from swanlab.sdk.internal.run.components.consumer import BackgroundConsumer, ConsumerProtocol
+from swanlab.sdk.internal.run.components.consumer import (
+    DEFAULT_RECORD_BATCH,
+    DEFAULT_RPC_BATCH,
+    DEFAULT_STOP_FLUSH_TIMEOUT,
+    BackgroundConsumer,
+    ConsumerProtocol,
+)
 from swanlab.sdk.internal.run.components.null import NullConsumer, NullEmitter, NullTerminalProxy
 from swanlab.sdk.internal.run.components.terminal import TerminalProxy, TerminalProxyProtocol
 
@@ -133,13 +139,25 @@ def _factory_consumer(
 ) -> ConsumerProtocol:
     if ctx.config.settings.mode == "disabled":
         return NullConsumer(ctx, e.queue)
-    return BackgroundConsumer(ctx, e.queue)
+    record_batch = ctx.config.settings.core.record_batch
+    batch_size = min(DEFAULT_RECORD_BATCH, record_batch)
+    rpc_batch_size = min(DEFAULT_RPC_BATCH, record_batch)
+    consumer = BackgroundConsumer(
+        ctx,
+        e.queue,
+        batch_size=batch_size,
+        rpc_batch_size=rpc_batch_size,
+        stop_timeout=DEFAULT_STOP_FLUSH_TIMEOUT,
+    )
+    if isinstance(e, RunEmitter):
+        e.set_consumer_guard(lambda: consumer.accepting_events)
+    return consumer
 
 
 def _factory_config(ctx: RunContext, e: EmitterProtocol) -> Config:
     if ctx.config.settings.mode == "disabled":
         return create_unbound_run_config()
-    return create_run_config(ctx.config_file, e.emit)
+    return create_run_config(ctx.config_file, e.emit, skip_store=ctx.config.settings.core.skip_store)
 
 
 def _factory_terminal(ctx: RunContext, e: EmitterProtocol, init_pid: int) -> TerminalProxyProtocol:
