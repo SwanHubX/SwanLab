@@ -26,6 +26,21 @@ from requests import Session
 
 from .errors import EvalErrorCode, EvalServerRejection
 
+#: ``output``/``reason`` 的单字段上限（SwanArchitect 2026-12-08 定，Server 侧 Joi ``max(4096)``）。
+#: 超限**截断后发送**，而不是丢弃整条样本——诊断文本被截断仍然有用，而丢掉一条样本会丢分数。
+FREE_TEXT_LIMIT = 4096
+
+
+def _clip_free_text(value: str | None) -> str | None:
+    """把自由文本裁到上限内。None 原样返回（"未上报"与"空字符串"是两件事）。"""
+    if value is None:
+        return None
+    # Joi 按 UTF-16 码元计长度，Python 按码点；BMP 之外的字符（emoji）在两边口径不同，
+    # 所以留 2 个字符余量，宁可早截一点也不让整条请求 400。
+    limit = FREE_TEXT_LIMIT - 2
+    return value if len(value) <= limit else value[:limit]
+
+
 # 队列里的 kind → 端点后缀（create 例外，它带项目路径）
 _ENDPOINT_SUFFIX = {
     "summary": "summary",
@@ -152,10 +167,12 @@ class HttpEvalTransport:
             sample["value"] = payload["value"]
         if payload.get("judged") is not None:
             sample["judged"] = payload["judged"]
-        if payload.get("output"):
-            sample["output"] = payload["output"]
-        if payload.get("reason"):
-            sample["reason"] = payload["reason"]
+        output = _clip_free_text(payload.get("output"))
+        reason = _clip_free_text(payload.get("reason"))
+        if output:
+            sample["output"] = output
+        if reason:
+            sample["reason"] = reason
         body = {"revision": payload["revision"], "samples": [sample]}
         url = self._url(f"evals/{payload['eval_id']}/samples")
         self._handle(self._session.post(url, json=body, timeout=self._timeout))
