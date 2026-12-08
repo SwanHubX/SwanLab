@@ -109,13 +109,17 @@ class HttpEvalTransport:
             "evalId": eval_id,
             "runId": payload["run_id"],
             "step": payload["step"],
-            "datasetKey": payload.get("dataset_key"),
-            "datasetName": payload.get("dataset_name"),
             "datasetVersion": payload["dataset_version"],
             "manifestDigest": payload["manifest_digest"],
             "scoringRuleRef": payload["scoring_rule"],
             "metricId": payload["metric"],
         }
+        # 空值**不发**而不是发 null：服务端用 Joi，`J.string()` 收到显式 null 会 400
+        # （"datasetKey must be a string"），而缺省键才是"没给"。
+        if payload.get("dataset_key"):
+            body["datasetKey"] = payload["dataset_key"]
+        if payload.get("dataset_name"):
+            body["datasetName"] = payload["dataset_name"]
         if payload.get("checkpoint") is not None:
             body["checkpointId"] = payload["checkpoint"]
         if payload.get("total_samples") is not None:
@@ -138,12 +142,13 @@ class HttpEvalTransport:
         self._handle(self._session.post(url, json=body, timeout=self._timeout))
 
     def log_sample(self, payload: dict[str, Any]) -> None:
+        # 服务端 samples 的 schema 只接受 sampleId/metric/value/judged（未知键会 400），
+        # 且 `metric` 是必填（House 的行键含 metric）。metric 由创建时的 metricId 带下来。
         sample = {
             "sampleId": payload["sample_id"],
+            "metric": payload["metric"],
             "value": payload.get("value"),
             "judged": payload.get("judged"),
-            "output": payload.get("output"),
-            "reason": payload.get("reason"),
         }
         body = {"revision": payload["revision"], "samples": [sample]}
         url = self._url(f"evals/{payload['eval_id']}/samples")
