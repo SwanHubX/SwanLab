@@ -65,6 +65,16 @@ class RevisionCounter:
             os.fsync(handle.fileno())
         os.replace(tmp, self._path)
 
+    def adopt(self, revision: int) -> None:
+        """采纳一个更高的修订号（服务端水位领先时使用），并落盘。
+
+        只允许向前：往回推会让已经发出的号被复用，那正是 ``STALE_REVISION`` 要防的事。
+        """
+        if revision <= self.last_revision:
+            return
+        self._save(revision)
+        self._last = revision
+
     def next(self) -> int:
         """分配并持久化下一个修订号。"""
         revision = self.last_revision + 1
