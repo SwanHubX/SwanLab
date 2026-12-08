@@ -93,7 +93,9 @@ class EvalQueue:
                     {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
                 )
             )
-        records.sort(key=lambda r: (r.revision, KINDS.index(r.kind)))
+        # 只按修订号做**稳定**排序：同一修订内必须保持写入顺序——样本先写、收尾它的摘要后写，
+        # 若在修订内再按 kind 排一次，summary 会跑到 sample 前面，"修订已完成"就不再是后缀事实。
+        records.sort(key=lambda r: r.revision)
         return records
 
     def drain(self, send: Callable[[QueueRecord], bool]) -> Iterator[QueueRecord]:
