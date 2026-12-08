@@ -18,6 +18,7 @@ from typing import Any, Optional
 from .errors import EvalServerRejection
 from .ids import is_valid_eval_id, new_eval_id
 from .queue import EvalQueue
+from .refs import ensure_metric_id, ensure_scoring_rule_ref
 from .revisions import RevisionCounter
 from .samples import SampleRegistry
 from .transport import EvalTransport, RecordingTransport
@@ -50,10 +51,8 @@ class EvalRun:
             raise ValueError(f"step must be a non-negative int, got {step!r}")
         if not dataset:
             raise ValueError("dataset must not be empty")
-        if not metric:
-            raise ValueError("metric must not be empty")
-        if not scoring_rule:
-            raise ValueError("scoring_rule must not be empty")
+        ensure_metric_id(metric)
+        ensure_scoring_rule_ref(scoring_rule)
         if total_samples is not None and (not isinstance(total_samples, int) or total_samples < 0):
             raise ValueError(f"total_samples must be a non-negative int, got {total_samples!r}")
 
@@ -132,6 +131,11 @@ class EvalRun:
                 raise ValueError(f"correct/total must be non-negative, got {correct}/{total}")
             if correct > total:
                 raise ValueError(f"correct ({correct}) cannot exceed total ({total})")
+        if self.total_samples is not None and total is not None and total > self.total_samples:
+            raise ValueError(
+                f"total ({total}) exceeds the declared total_samples ({self.total_samples}); "
+                "an evaluation cannot cover more samples than its version declared"
+            )
         revision = self._open_revision()
         self._queue.enqueue(
             "summary",
