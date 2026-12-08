@@ -140,8 +140,12 @@ class HttpEvalTransport:
             body["datasetKey"] = payload["dataset_key"]
         if payload.get("dataset_name"):
             body["datasetName"] = payload["dataset_name"]
-        if payload.get("checkpoint") is not None:
-            body["checkpointId"] = payload["checkpoint"]
+        checkpoint = payload.get("checkpoint")
+        if isinstance(checkpoint, dict):
+            # v1 的内联形态：按 (runId, step) 幂等 upsert，缺 step 时服务端取 body.step。
+            body["checkpoint"] = {k: v for k, v in checkpoint.items() if v is not None}
+        elif checkpoint is not None:
+            body["checkpointId"] = checkpoint
         if payload.get("total_samples") is not None:
             body["targetSamples"] = payload["total_samples"]
         url = self._url(f"projects/{self._username}/{self._project}/evals")
