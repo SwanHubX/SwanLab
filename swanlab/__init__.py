@@ -52,6 +52,7 @@ __version__ = pkg.helper.get_swanlab_version()
 
 __all__ = [
     # cmd
+    "create_eval",
     "merge_callbacks",
     "merge_settings",
     "require",
