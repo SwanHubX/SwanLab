@@ -678,3 +678,40 @@ class TestStaleRevisionRecovery:
         run.resync_revision(7, drop_stale=False)
         assert run.stale_dropped == 0
         assert len([r for r in run._queue.pending() if r.kind == "summary"]) == 1
+
+
+class TestFinishRevisionIsNeverBehind:
+    """三个写端点共享同一个水位：finish 的 revision 必须 ≥ 已发过的最大值，否则 409。"""
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_finish_is_never_below_the_largest_revision_sent(self, tmp_path):
+        """服务端的规则是 `>=`（同号重发 finish 幂等），不是 `>`，所以 finish 复用当前修订是合法的；
+        而"样本先于封口"由队列顺序保证（同修订内按写入顺序重放）。"""
+        run = self._run(tmp_path)
+        run.log(score=0.5, correct=1, incorrect=0)  # 修订 1，已收尾
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")  # 修订 2（未收尾）
+        run.finish()
+        records = run._queue.pending()
+        finish = [r for r in records if r.kind == "finish"][0]
+        assert finish.revision >= max(r.revision for r in records if r.kind != "finish")
+        # 同一修订内：样本必须排在封口之前，否则 House 会先封口再收样本
+        same_rev = [r for r in records if r.revision == finish.revision]
+        assert [r.kind for r in same_rev][-1] == "finish"
+
+    def test_finish_right_after_a_summary_still_advances(self, tmp_path):
+        run = self._run(tmp_path)
+        summary_revision = run.log(score=0.5, correct=1, incorrect=0)
+        run.finish()
+        finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
+        assert finish.revision > summary_revision
