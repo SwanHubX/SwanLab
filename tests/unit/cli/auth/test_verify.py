@@ -84,7 +84,10 @@ class FakeService:
         self.status: Dict[str, int] = defaultdict(lambda: 200)
         # 新建实验成功时服务端返回 201
         self.status["experiment"] = 201
+        # 登录接口依次返回的状态码，用完之后返回 status["login"]
+        self.login_statuses: List[int] = []
         self.run_state = "RUNNING"
+        self.run_cuid: Optional[str] = RUN_CUID
         self.keep_running = False
         self.license_expired = False
         # 为 True 时，健康接口与直方图接口的 404 正文换成网关把请求转给其他服务时的 JSON 错误体
@@ -102,6 +105,8 @@ class FakeService:
         self.summary_values: Optional[Dict[str, Any]] = None
         self.csv_override: Optional[str] = None
         self.large_posts: List[Dict[str, Any]] = []
+        # 空操作请求得到的响应体
+        self.large_post_response: Dict[str, Any] = {"message": "ok"}
         self.cors_headers = {"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET, PUT, HEAD"}
         self.preflight_origins: List[Optional[str]] = []
         routes = [
@@ -152,8 +157,9 @@ class FakeService:
     # ----------------------------------
 
     def login(self, request):
+        status = self.login_statuses.pop(0) if self.login_statuses else self.status["login"]
         return self.json(
-            self.status["login"],
+            status,
             {
                 "sid": "fake-sid",
                 "expiredAt": "2099-12-31T23:59:59.000Z",
@@ -208,7 +214,7 @@ class FakeService:
         body = json.loads(request.body)
         if "padding" in body:
             self.large_posts.append(body)
-            return self.json(self.status["large_post"], {"message": "ok"})
+            return self.json(self.status["large_post"], self.large_post_response)
         self.metric_types.append(body["type"])
         for metric in body["metrics"]:
             if body["type"] == "scalar":
@@ -240,7 +246,7 @@ class FakeService:
         return self.json(
             200,
             {
-                "cuid": RUN_CUID,
+                "cuid": self.run_cuid,
                 "name": "verify-080000",
                 "state": self.run_state,
                 "createdAt": CREATED_AT,
@@ -666,6 +672,26 @@ class TestVerifyFull:
         for check_id in CHECK_IDS[4:]:
             assert checks[check_id]["status"] == "skip", check_id
 
+    def test_sign_in_failure_during_write_skips_dependent_checks(self, service, netrc, tmp_path, monkeypatch):
+        # 鉴权通过之后，探针实验初始化时的登录被拒绝
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        service.login_statuses = [200, 401]
+        result = invoke("--local", "--full", "--json")
+
+        assert result.exit_code == 1
+        checks = {check["id"]: check for check in json.loads(result.stdout)["checks"]}
+        assert checks["run_write"]["status"] == "fail"
+        assert "AuthenticationError" in checks["run_write"]["detail"]
+        assert checks["run_write"]["hint"] == (
+            "The probe experiment was rejected while signing in. "
+            "Run `swanlab login --local --relogin` to sign in again."
+        )
+        for check_id in CHECK_IDS[4:]:
+            assert checks[check_id]["status"] == "skip", check_id
+        # finish() 没有执行，探针实验的运行目录同样被删除，SDK 没有遗留的全局实例
+        assert not has_run()
+        assert list(tmp_path.glob("swanlab-verify-*")) == []
+
     def test_metrics_service_down_only_warns(self, service, netrc):
         service.status["health"] = 503
         report = run_verify(local=True, full=True, timeout=5, poll_interval=0.05)
@@ -702,6 +728,15 @@ class TestVerifyFull:
         assert (health.status, health.detail) == (CheckStatus.WARN, "HTTP 404")
         assert report.ok is True
 
+    def test_metrics_service_redirect_without_location_only_warns(self, service, netrc):
+        # 小于 400 的响应不会抛出异常；重定向响应没有 Location 时请求不会被跟随，最终状态是 3xx，同样只给出告警
+        service.status["health"] = 302
+        report = run_verify(local=True, full=True, timeout=5, poll_interval=0.05)
+
+        health = by_id(report)["metrics_health"]
+        assert (health.status, health.detail) == (CheckStatus.WARN, "HTTP 302")
+        assert report.ok is True
+
 
 # ============================================================
 # 回读检查
@@ -723,12 +758,21 @@ class TestReadbackChecks:
         assert "nested is missing" in result.detail
         assert result.hint == "Experiment metadata read/write failed or the config was not uploaded."
 
+    def test_run_without_cuid_fails_metadata(self, service):
+        seed_written(service)
+        service.run_cuid = None
+
+        result = check_metadata_config(make_ctx(), 0.3, 0.05)
+
+        assert (result.status, result.detail) == (CheckStatus.FAIL, "cuid is missing")
+
     def test_scalar_points_are_compared_one_by_one(self, ctx, service):
         service.scalars["loss"][2]["data"] = 0.2
 
         result = check_scalar_summary(ctx, 1, 0.05)
 
         assert (result.status, result.detail) == (CheckStatus.FAIL, "loss points are [(0, 0.9), (1, 0.5), (2, 0.2)]")
+        assert result.hint.startswith("Metrics were not readable within the timeout.")
 
     def test_missing_scalar_point_is_reported(self, ctx, service):
         service.scalars["verify/val1"].pop()
@@ -745,6 +789,10 @@ class TestReadbackChecks:
 
         assert result.status == CheckStatus.FAIL
         assert "summary is {'loss': 0.5," in result.detail
+        assert result.hint == (
+            "Every scalar point was readable, but the summary differs from the last step. "
+            "Check how the service computes summaries."
+        )
 
     def test_terminal_log_without_probe_line(self, ctx, service):
         service.logs = [{"level": "INFO", "epoch": 1, "message": "another line"}]
@@ -752,6 +800,14 @@ class TestReadbackChecks:
         result = check_terminal_log(ctx, 0.3, 0.05)
 
         assert (result.status, result.detail) == (CheckStatus.FAIL, "probe line not found in 1 log line(s)")
+
+    def test_terminal_log_query_error(self, ctx, service):
+        service.status["log"] = 500
+
+        result = check_terminal_log(ctx, 1, 0.05)
+
+        assert (result.status, result.detail) == (CheckStatus.FAIL, "HTTP 500")
+        assert result.hint == "Terminal log write or query is broken."
 
     def test_object_storage_rejects_download(self, ctx, service):
         service.status["object"] = 403
@@ -830,6 +886,13 @@ class TestReadbackChecks:
 
         assert (result.status, result.detail) == (CheckStatus.FAIL, "bin counts differ from what was written")
 
+    def test_histogram_must_be_written_at_step_zero(self, ctx, service):
+        service.histograms["verify_histogram"] = (1, {"values": HISTOGRAM_VALUES, "bins": [0.1, 0.9]})
+
+        result = check_histogram(ctx, 1, 0.05)
+
+        assert (result.status, result.detail) == (CheckStatus.FAIL, "step is 1")
+
 
 # ============================================================
 # 对象存储与网关
@@ -893,7 +956,11 @@ class TestStorageChecks:
 
         result = check_https_mixed_content(insecure)
 
-        assert (result.status, result.detail, result.severity) == (CheckStatus.WARN, "plain http", "advisory")
+        assert (result.status, result.detail, result.severity) == (
+            CheckStatus.WARN,
+            "plain http",
+            CheckSeverity.REQUIRED,
+        )
 
     def test_https_everywhere(self, ctx):
         result = check_https_mixed_content(dataclasses.replace(ctx, download_urls=[f"{STORAGE_HOST}/a"]))
@@ -927,3 +994,15 @@ class TestStorageChecks:
         assert (result.status, result.detail) == (CheckStatus.FAIL, "HTTP 504")
         assert result.hint == "The gateway timed out or the server request buffer is misconfigured."
         assert result.severity == CheckSeverity.REQUIRED
+
+    def test_large_post_rejected_by_server(self, ctx, service):
+        service.status["large_post"] = 422
+        service.large_post_response = {"code": "InvalidArgument", "message": "metrics must not be empty"}
+
+        result = check_large_post(ctx)
+
+        assert (result.status, result.detail) == (
+            CheckStatus.FAIL,
+            "HTTP 422 [InvalidArgument] metrics must not be empty",
+        )
+        assert result.hint == "The server rejected the request. Check the code and message reported by the server."

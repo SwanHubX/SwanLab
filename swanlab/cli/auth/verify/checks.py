@@ -176,15 +176,14 @@ def _run_location(run_path: str) -> Tuple[str, str, str]:
 def check_auth(ctx: VerifyContext, local: bool) -> CheckResult:
     """读取本地保存的凭证并完成一次严格鉴权，产出的 Client 供后续检查复用。"""
     done = _done(check_auth, "Auth & Connectivity", CheckSeverity.FATAL)
-    # 带 --local 时凭证在当前目录的 .swanlab 下，提示里的登录命令也要带 --local，否则凭证写进用户目录
-    login_command = "swanlab login --local" if local else "swanlab login"
+    ctx.login_command = "swanlab login --local" if local else "swanlab login"
     nrc_path = sdk.cmd_utils.get_nrc_path(save="local" if local else "root")
     try:
         credentials = sdk.pkg.nrc.read(nrc_path) if nrc_path.exists() else None
     except OSError as e:
         return done(CheckStatus.FAIL, detail=str(e))
     if credentials is None:
-        return done(CheckStatus.FAIL, detail=f"You are not logged in. Use `{login_command}` to login.")
+        return done(CheckStatus.FAIL, detail=f"You are not logged in. Use `{ctx.login_command}` to login.")
     api_key, ctx.api_host, ctx.web_host = credentials
     try:
         # 鉴权期间的 SDK 日志降级为 debug，终端只保留当前检查项给出的归因
@@ -193,7 +192,7 @@ def check_auth(ctx: VerifyContext, local: bool) -> CheckResult:
         status = _status_of(e.__cause__)
         if status in (401, 403):
             detail = f"HTTP {status}"
-            hint = f"The API key is invalid or has expired. Run `{login_command} --relogin` to sign in again."
+            hint = f"The API key is invalid or has expired. Run `{ctx.login_command} --relogin` to sign in again."
         elif status is not None:
             detail = f"HTTP {status}"
             hint = "The gateway or authentication service responded abnormally."
@@ -220,14 +219,14 @@ def check_metrics_health(ctx: VerifyContext) -> CheckResult:
     hint = "The metrics service health check failed. Check the server side before writing experiments."
     try:
         with sdk.pkg.client.session.create(timeout=3, default_retry=0) as session:
-            status: Optional[int] = session.get(f"{ctx.api_host}/api/house/health", log_error=False).status_code
+            status: int = session.get(f"{ctx.api_host}/api/house/health", log_error=False).status_code
     except ApiError as e:
         if _is_legacy_not_found(e):
             return done(CheckStatus.SKIP, detail="HTTP 404, not supported by this server")
-        status = _status_of(e)
+        return done(CheckStatus.WARN, detail=f"HTTP {_status_of(e)}", hint=hint)
     except requests.RequestException as e:
         return done(CheckStatus.WARN, detail=_describe(e), hint=hint)
-    if status is not None and 200 <= status < 300:
+    if 200 <= status < 300:
         return done(CheckStatus.PASS, detail="OK")
     return done(CheckStatus.WARN, detail=f"HTTP {status}", hint=hint)
 
@@ -385,7 +384,10 @@ def check_run_write(ctx: VerifyContext, write_timeout: float = WRITE_TIMEOUT) ->
         # 写入没有成功完成，依赖探针实验的回读检查随之跳过
         ctx.run_path = ""
         if isinstance(e, AuthenticationError):
-            hint = "The probe experiment was rejected while signing in. Run `swanlab login --relogin` to sign in again."
+            hint = (
+                "The probe experiment was rejected while signing in. "
+                f"Run `{ctx.login_command} --relogin` to sign in again."
+            )
         else:
             hint = "The online service did not accept the probe experiment. Check the SDK output above."
         return done(CheckStatus.FAIL, detail=f"{type(e).__name__}: {e}", hint=hint)
@@ -494,16 +496,20 @@ def check_scalar_summary(ctx: VerifyContext, timeout: float, interval: float) ->
     except (ApiError, requests.RequestException) as e:
         return _http_failure(done, e, "The metric query service responded abnormally.")
     found = issues(series)
-    if not found:
-        experiment = (summary.get(ctx.run_id) or {}) if isinstance(summary, dict) else {}
-        latest = {key: (experiment.get(key) or {}).get("value") for key in keys}
-        if latest != {key: values[-1] for key, values in EXPECTED_SCALARS.items()}:
-            found.append(f"summary is {latest}")
     if found:
         return done(
             CheckStatus.FAIL,
             detail="; ".join(found),
             hint="Metrics were not readable within the timeout. The asynchronous write pipeline may be backloged or storage writes may be failing.",
+        )
+    experiment = (summary.get(ctx.run_id) or {}) if isinstance(summary, dict) else {}
+    latest = {key: (experiment.get(key) or {}).get("value") for key in keys}
+    if latest != {key: values[-1] for key, values in EXPECTED_SCALARS.items()}:
+        return done(
+            CheckStatus.FAIL,
+            detail=f"summary is {latest}",
+            hint="Every scalar point was readable, but the summary differs from the last step. "
+            "Check how the service computes summaries.",
         )
     # 写入耗时超过 5 秒时提示写入延迟过高
     hint = (
@@ -743,7 +749,6 @@ def check_https_mixed_content(ctx: VerifyContext) -> CheckResult:
     if any(urlsplit(host).scheme == "http" for host in (ctx.api_host, ctx.web_host)):
         return done(
             CheckStatus.WARN,
-            severity=CheckSeverity.ADVISORY,
             detail="plain http",
             hint="Connections are not encrypted. Use https outside local or internal environments.",
         )
@@ -769,12 +774,20 @@ def check_large_post(ctx: VerifyContext) -> CheckResult:
     try:
         resp = _require_client(ctx).post("/house/metrics", data=body, retries=0, log_error=False)
     except ApiError as e:
-        if _status_of(e) == 413:
+        status = _status_of(e)
+        if status == 413:
             return done(
                 CheckStatus.FAIL,
                 detail="HTTP 413",
                 hint="The gateway limits the request body size. Raise the limit, for example nginx client_max_body_size "
                 "or the nginx.ingress.kubernetes.io/proxy-body-size annotation.",
+            )
+        if status is not None and status < 500:
+            # 请求被服务端拒绝时，排查方向由服务端返回的 code 与 message 说明
+            return done(
+                CheckStatus.FAIL,
+                detail=f"HTTP {status} [{e.code}] {e.message}",
+                hint="The server rejected the request. Check the code and message reported by the server.",
             )
         return _http_failure(done, e, hint)
     except requests.RequestException as e:

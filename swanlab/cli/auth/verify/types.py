@@ -46,6 +46,8 @@ class VerifyContext:
     web_host: str = ""
     username: str = ""
     is_cloud: bool = False
+    # 鉴权时记下的登录命令：带 --local 时凭证在当前目录的 .swanlab 下，命令也要带 --local，否则凭证写进用户目录
+    login_command: str = "swanlab login"
     # 探针实验的唯一标识与写入内容
     token: str = ""
     config: Dict[str, Any] = field(default_factory=dict)

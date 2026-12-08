@@ -5,8 +5,8 @@
 预期输出样式：
 
 ╭─ SwanLab Diagnostics ─────────────────────────────────────╮
-│ Server link: OK · https://api.swanlab.cn · 42 ms          │
-│ Metrics: OK · https://api.swanlab.cn · 31 ms              │
+│ Server OK · https://api.swanlab.cn · 42 ms                │
+│ Metrics OK · https://api.swanlab.cn · 31 ms               │
 │                                                           │
 │ 1. SDK                                                    │
 │   ✓ Version        0.7.0                                  │
