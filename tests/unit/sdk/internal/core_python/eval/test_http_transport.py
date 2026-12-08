@@ -243,3 +243,43 @@ def test_sample_payload_carries_metric_and_drops_fields_the_schema_rejects():
     sample = session.calls[0][1]["samples"][0]
     # output/reason 现在随样本走（schema 已定会加这两个键）；空值仍然不发键
     assert set(sample) == {"sampleId", "metric", "value", "judged", "output", "reason"}
+
+
+def test_free_text_is_truncated_not_dropped():
+    """超限截断后仍然发送：诊断文本被截断有用，丢掉整条样本会丢分数。"""
+    from swanlab.sdk.internal.core_python.eval.http import FREE_TEXT_LIMIT
+
+    session = FakeSession()
+    long_text = "x" * (FREE_TEXT_LIMIT + 500)
+    transport(session).log_sample(
+        {
+            "eval_id": "8" * 32,
+            "revision": 1,
+            "sample_id": "q_1",
+            "metric": "accuracy",
+            "value": 0.5,
+            "judged": "incorrect",
+            "output": long_text,
+            "reason": "short reason",
+        }
+    )
+    sample = session.calls[0][1]["samples"][0]
+    assert len(sample["output"]) <= FREE_TEXT_LIMIT
+    assert sample["output"]  # 仍然发了内容，不是空串也不是被丢掉
+    assert sample["reason"] == "short reason"
+
+
+def test_empty_free_text_is_omitted_entirely():
+    session = FakeSession()
+    transport(session).log_sample(
+        {
+            "eval_id": "7" * 32,
+            "revision": 1,
+            "sample_id": "q_1",
+            "metric": "accuracy",
+            "value": 0.5,
+            "judged": "correct",
+        }
+    )
+    assert "output" not in session.calls[0][1]["samples"][0]
+    assert "reason" not in session.calls[0][1]["samples"][0]
