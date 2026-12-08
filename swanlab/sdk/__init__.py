@@ -12,6 +12,7 @@ from .cmd.init import init
 from .cmd.login import login, login_cli
 from .cmd.merge_callbacks import merge_callbacks
 from .cmd.merge_settings import merge_settings
+from .cmd.eval import create_eval
 from .cmd.require import require
 from .cmd.run import (
     async_log,
@@ -57,6 +58,7 @@ __all__ = [
     "merge_settings",
     "merge_callbacks",
     "require",
+    "create_eval",
     "cmd_utils",
     # run
     "has_run",

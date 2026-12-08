@@ -15,6 +15,7 @@ from swanlab.sdk import (
     Video,
     async_log,
     config,
+    create_eval,
     define_metric,
     echarts,
     finish,
