@@ -118,22 +118,40 @@ class EvalRun:
             self._revision_open = True
         return self._current_revision
 
-    def log(self, *, score: float, correct: Optional[int] = None, total: Optional[int] = None) -> int:
+    def log(
+        self,
+        *,
+        score: float,
+        correct: int = 0,
+        incorrect: int = 0,
+        failed: int = 0,
+        unjudged: int = 0,
+    ) -> int:
         """上报一次完整摘要，返回本次修订号。
 
-        每次都提交**全部已知范围**的摘要（PRD 第七节），因此 ``correct``/``total`` 必须自洽。
+        参数是**分类计数**，不是"对了几题 / 共几题"：
+
+        - ``correct`` / ``incorrect``：判出对错的样本数；``total`` 由 SDK 派生为其和；
+        - ``failed``：跑了但判分失败（规则跑挂），**不计入 total**；
+        - ``unjudged``：有分数但没给判定，**不计入 total**；
+        - 覆盖分子 ``reported = correct + incorrect + failed + unjudged``，由服务端/House 计算。
+
+        ``total`` 不接受的唯一理由：它是恒等式 ``total = correct + incorrect``。允许调用方另传，
+        就必然出现 "total=100 而 correct+incorrect=96" 的请求，而那正是"进度条与故障提示一起
+        不准"的入口。
         """
         self._ensure_running("log")
         if not isinstance(score, (int, float)) or isinstance(score, bool):
             raise TypeError(f"score must be a number, got {type(score).__name__}")
-        if correct is not None and total is not None:
-            if correct < 0 or total < 0:
-                raise ValueError(f"correct/total must be non-negative, got {correct}/{total}")
-            if correct > total:
-                raise ValueError(f"correct ({correct}) cannot exceed total ({total})")
-        if self.total_samples is not None and total is not None and total > self.total_samples:
+        counts = {"correct": correct, "incorrect": incorrect, "failed": failed, "unjudged": unjudged}
+        for name, value in counts.items():
+            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+                raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+        total = correct + incorrect
+        reported = correct + incorrect + failed + unjudged
+        if self.total_samples is not None and reported > self.total_samples:
             raise ValueError(
-                f"total ({total}) exceeds the declared total_samples ({self.total_samples}); "
+                f"reported ({reported}) exceeds the declared total_samples ({self.total_samples}); "
                 "an evaluation cannot cover more samples than its version declared"
             )
         revision = self._open_revision()
@@ -143,6 +161,10 @@ class EvalRun:
             {
                 "score": score,
                 "correct": correct,
+                "incorrect": incorrect,
+                "failed": failed,
+                "unjudged": unjudged,
+                # total 由 SDK 派生，服务端只校验恒等式，不让调用方填
                 "total": total,
                 "state": self._state,
                 # 一次 log() 提交的是"全部已知范围的完整摘要"，因此这次提交**结束**该修订：
@@ -153,16 +175,32 @@ class EvalRun:
         self._revision_open = False
         return revision
 
+    JUDGED_VALUES = ("correct", "incorrect", "failed")
+
     def log_sample(
         self,
         *,
         sample_id: str,
-        correct: bool,
+        value: Optional[float] = None,
+        judged: Optional[str] = None,
         output: Optional[str] = None,
         reason: Optional[str] = None,
     ) -> int:
-        """上报一条逐题判分，返回它所属的修订号。"""
+        """上报一条逐题结果，返回它所属的修订号。
+
+        四种合法组合（其余一律拒绝，见 :meth:`_validate_sample_shape`）：
+
+        ====================  =========  ==============================================
+        ``judged``           ``value``  含义
+        ====================  =========  ==============================================
+        ``correct``/``incorrect``  必须有     判出了对错
+        ``None``（unjudged）  必须有     有分数、没给判定
+        ``failed``            **不得有**   规则跑挂；带分数会让"规则自己否认的分数"进均值
+        都没有                —          拒绝：既不贡献覆盖也不贡献判定
+        ====================  =========  ==============================================
+        """
         self._ensure_running("log_sample")
+        self._validate_sample_shape(sample_id, value, judged)
         self._samples.register(sample_id)
         # 逐题判分不独立成修订：它属于当前修订，直到一次 log() 把它收尾。
         revision = self._open_revision()
@@ -171,12 +209,38 @@ class EvalRun:
             revision,
             {
                 "sample_id": sample_id,
-                "correct": bool(correct),
+                "value": value,
+                "judged": judged,
                 "output": output,
                 "reason": reason,
             },
         )
         return revision
+
+    def _validate_sample_shape(self, sample_id: str, value: Optional[float], judged: Optional[str]) -> None:
+        """拒绝两类对称的坏形状，它们会让 House 的计数口径失真。"""
+        if judged is not None and judged not in self.JUDGED_VALUES:
+            raise ValueError(f"judged must be one of {self.JUDGED_VALUES} or None, got {judged!r}")
+        if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)):
+            raise TypeError(f"value must be a number, got {type(value).__name__}")
+
+        if judged == "failed":
+            if value is not None:
+                raise ValueError(
+                    f"sample {sample_id!r}: judged='failed' must not carry a value — a score the "
+                    "scoring rule itself did not stand behind would enter the metric mean"
+                )
+            return
+        if value is None:
+            if judged is None:
+                raise ValueError(
+                    f"sample {sample_id!r}: report a value, a judged verdict, or both. "
+                    "A sample with neither contributes to neither coverage nor judgement, and "
+                    "would only inflate 'reported'."
+                )
+            raise ValueError(
+                f"sample {sample_id!r}: judged={judged!r} requires a value; a verdict without a score is a caller bug"
+            )
 
     def finish(self, *, status: str = FINISHED) -> None:
         """结束评测。已结束时重复调用是幂等的。"""
