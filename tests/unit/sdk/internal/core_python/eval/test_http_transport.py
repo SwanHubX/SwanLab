@@ -84,10 +84,9 @@ def test_summary_sends_class_counts_verbatim():
         }
     )
     url, body = session.calls[0]
-    assert url == "http://localhost:8000/api/evals/" + "b" * 32 + "/summary"
+    assert url == "http://localhost:8000/api/projects/alice/mnist/evals/" + "b" * 32 + "/summary"
     assert body == {
         "revision": 3,
-        "score": 0.82,
         "correct": 78,
         "incorrect": 18,
         "failed": 3,
