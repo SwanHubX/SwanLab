@@ -1,0 +1,254 @@
+"""Eval 首版 SDK 侧骨架的单元测试。
+
+覆盖四块不依赖路由形状的能力：evalId 形状、版本串归一化拒绝、sample_id 校验与查重、
+修订号持久化与离线队列。传输层用 RecordingTransport，不产生网络请求。
+"""
+
+import json
+
+import pytest
+
+from swanlab.sdk.internal.core_python.eval import (
+    EvalQueue,
+    EvalRun,
+    RecordingTransport,
+    RevisionCounter,
+    RevisionStateError,
+    ensure_normalized_version,
+    is_valid_eval_id,
+    new_eval_id,
+    normalize_version,
+    validate_sample_id,
+)
+
+
+class TestEvalId:
+    def test_new_eval_id_matches_server_shape(self):
+        for _ in range(50):
+            value = new_eval_id()
+            assert is_valid_eval_id(value)
+            assert len(value) == 32
+            assert value == value.lower()
+            assert all(ch in "0123456789abcdef" for ch in value)
+
+    @pytest.mark.parametrize(
+        "value",
+        ["", "nothex", "g" * 32, "0" * 31, "0" * 33, "0" * 31 + "A"],
+    )
+    def test_rejects_bad_shapes(self, value):
+        assert not is_valid_eval_id(value)
+
+    def test_ids_are_unique(self):
+        assert len({new_eval_id() for _ in range(200)}) == 200
+
+
+class TestVersionNormalization:
+    def test_normalize_trims_and_collapses(self):
+        assert normalize_version("  v2  ") == "v2"
+        assert normalize_version("v 2\t\tb") == "v 2 b"
+
+    def test_accepts_already_normalized(self):
+        assert ensure_normalized_version("v2") == "v2"
+        assert ensure_normalized_version("v2 final") == "v2 final"
+
+    @pytest.mark.parametrize("value", [" v2", "v2 ", "v  2", "\tv2"])
+    def test_rejects_unnormalized_and_suggests_value(self, value):
+        with pytest.raises(ValueError) as excinfo:
+            ensure_normalized_version(value)
+        assert "not normalized" in str(excinfo.value)
+        assert repr(normalize_version(value)) in str(excinfo.value)
+
+    def test_rejects_empty(self):
+        with pytest.raises(ValueError):
+            ensure_normalized_version("")
+        with pytest.raises(ValueError):
+            ensure_normalized_version("   ")
+
+    def test_rejects_non_str(self):
+        with pytest.raises(TypeError):
+            ensure_normalized_version(2)  # type: ignore[arg-type]
+
+
+class TestSampleIds:
+    def test_accepts_valid(self):
+        assert validate_sample_id("q_042") == "q_042"
+        assert validate_sample_id("题-42") == "题-42"
+
+    @pytest.mark.parametrize("value", ["", "\x00abc", "a\x7fb"])
+    def test_rejects_empty_and_control_chars(self, value):
+        with pytest.raises(ValueError):
+            validate_sample_id(value)
+
+    def test_rejects_over_64_bytes(self):
+        validate_sample_id("a" * 64)
+        with pytest.raises(ValueError):
+            validate_sample_id("a" * 65)
+        # utf-8: a 4-byte emoji counts as 4 bytes
+        with pytest.raises(ValueError):
+            validate_sample_id("🐍" * 17)
+
+    def test_rejects_non_str(self):
+        with pytest.raises(TypeError):
+            validate_sample_id(42)  # type: ignore[arg-type]
+
+
+class TestRevisionCounter:
+    def test_monotonic_within_process(self, tmp_path):
+        counter = RevisionCounter(tmp_path / "rev.json", "a" * 32)
+        assert [counter.next(), counter.next(), counter.next()] == [1, 2, 3]
+
+    def test_survives_restart_without_reuse(self, tmp_path):
+        path = tmp_path / "rev.json"
+        first = RevisionCounter(path, "b" * 32)
+        first.next()
+        first.next()
+        restarted = RevisionCounter(path, "b" * 32)
+        assert restarted.next() == 3
+
+    def test_corrupt_state_refuses_to_guess(self, tmp_path):
+        path = tmp_path / "rev.json"
+        path.write_text("{not json")
+        with pytest.raises(RevisionStateError):
+            RevisionCounter(path, "c" * 32)
+
+    def test_state_of_another_eval_is_refused(self, tmp_path):
+        path = tmp_path / "rev.json"
+        RevisionCounter(path, "d" * 32).next()
+        with pytest.raises(RevisionStateError):
+            RevisionCounter(path, "e" * 32)
+
+
+class TestQueue:
+    def test_records_are_ordered_by_revision_and_kind(self, tmp_path):
+        queue = EvalQueue(tmp_path, "f" * 32)
+        queue.enqueue("create", 0, {"a": 1})
+        queue.enqueue("summary", 2, {"a": 2})
+        queue.enqueue("summary", 1, {"a": 3})
+        assert [(r.kind, r.revision) for r in queue.pending()] == [
+            ("create", 0),
+            ("summary", 1),
+            ("summary", 2),
+        ]
+
+    def test_only_acked_records_are_dropped(self, tmp_path):
+        queue = EvalQueue(tmp_path, "0" * 32)
+        queue.enqueue("create", 0, {})
+        queue.enqueue("summary", 1, {})
+        queue.enqueue("summary", 2, {})
+        sent = list(queue.drain(lambda r: r.revision < 2))
+        assert [r.revision for r in sent] == [0, 1]
+        assert [r.revision for r in queue.pending()] == [2]
+
+    def test_failed_send_keeps_everything(self, tmp_path):
+        queue = EvalQueue(tmp_path, "1" * 32)
+        queue.enqueue("create", 0, {})
+        list(queue.drain(lambda r: False))
+        assert len(queue.pending()) == 1
+
+    def test_survives_restart(self, tmp_path):
+        EvalQueue(tmp_path, "2" * 32).enqueue("create", 0, {"x": 1})
+        assert EvalQueue(tmp_path, "2" * 32).pending()[0].payload == {"x": 1}
+
+
+class TestEvalRun:
+    def _run(self, tmp_path, **kwargs):
+        args = dict(
+            run_id="run-1",
+            step=1000,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+        )
+        args.update(kwargs)
+        return EvalRun(**args)
+
+    def test_create_enqueues_and_does_not_send(self, tmp_path):
+        transport = RecordingTransport()
+        run = self._run(tmp_path, transport=transport)
+        assert transport.calls == []
+        assert run.pending == 1
+        assert run.state == "RUNNING"
+
+    def test_flush_replays_in_order(self, tmp_path):
+        transport = RecordingTransport()
+        run = self._run(tmp_path, transport=transport)
+        run.log(score=0.82, correct=82, total=100)
+        run.log_sample(sample_id="q_042", correct=True, output="42")
+        run.finish()
+        assert run.flush() == 4
+        assert [name for name, _ in transport.calls] == ["create", "log_summary", "log_sample", "finish"]
+        assert run.pending == 0
+
+    def test_retry_after_transport_failure_keeps_records(self, tmp_path):
+        class Flaky(RecordingTransport):
+            def __init__(self):
+                super().__init__()
+                self.fail = True
+
+            def log_summary(self, payload):
+                if self.fail:
+                    self.fail = False
+                    raise ConnectionError("offline")
+                super().log_summary(payload)
+
+        transport = Flaky()
+        run = self._run(tmp_path, transport=transport)
+        run.log(score=0.5)
+        assert run.flush() == 1  # create only
+        assert run.pending == 1  # summary kept
+        assert run.flush() == 1
+        assert run.pending == 0
+
+    def test_revision_is_monotonic_across_restart(self, tmp_path):
+        first = self._run(tmp_path)
+        first.log(score=0.1)
+        first.log(score=0.2)
+        same = self._run(tmp_path, eval_id=first.eval_id)
+        assert same.last_revision == 2
+        assert same.log(score=0.3) == 3
+
+    def test_rejects_unnormalized_dataset_version(self, tmp_path):
+        with pytest.raises(ValueError):
+            self._run(tmp_path, dataset_version=" v2")
+
+    def test_rejects_bad_eval_id(self, tmp_path):
+        with pytest.raises(ValueError):
+            self._run(tmp_path, eval_id="cuid_like_value")
+
+    def test_log_requires_consistent_counts(self, tmp_path):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError):
+            run.log(score=0.9, correct=11, total=10)
+        with pytest.raises(ValueError):
+            run.log(score=0.9, correct=-1, total=10)
+
+    def test_sample_ids_are_unique_within_eval(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", correct=True)
+        with pytest.raises(ValueError, match="duplicate sample_id"):
+            run.log_sample(sample_id="q_1", correct=False)
+
+    def test_cannot_report_after_finish(self, tmp_path):
+        run = self._run(tmp_path)
+        run.finish()
+        with pytest.raises(RuntimeError):
+            run.log(score=0.1)
+        with pytest.raises(RuntimeError):
+            run.log_sample(sample_id="q_1", correct=True)
+
+    def test_finish_twice_is_idempotent_but_cannot_change_status(self, tmp_path):
+        run = self._run(tmp_path)
+        run.finish()
+        run.finish()
+        with pytest.raises(RuntimeError):
+            run.finish(status="FAILED")
+
+    def test_queue_file_is_jsonl(self, tmp_path):
+        run = self._run(tmp_path)
+        run.log(score=0.7, correct=7, total=10)
+        lines = (tmp_path / "queue" / f"{run.eval_id}.jsonl").read_text().strip().splitlines()
+        payloads = [json.loads(line) for line in lines]
+        assert [p["kind"] for p in payloads] == ["create", "summary"]
+        assert payloads[1]["revision"] == 1
