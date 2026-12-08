@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 from typing import Any, Callable, Iterable, Iterator, Protocol
 
@@ -71,17 +72,22 @@ class EvalQueue:
         with open(self._path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
-            import os
-
             os.fsync(handle.fileno())
         return record
 
     def pending(self) -> list[QueueRecord]:
-        """按写入顺序返回待发送记录。"""
+        """按写入顺序返回待发送记录。
+
+        容忍**最后一行**被截断（进程在写这一行的中途被杀）：那是没写完的记录，视为不存在，
+        其余记录照常返回。中间行损坏则照旧抛错——那说明文件被别的什么东西改过，不能装作没看见。
+        """
         if not self._path.exists():
             return []
+        text = self._path.read_text(encoding="utf-8")
+        complete, _, tail = text.rpartition("\n") if text and not text.endswith("\n") else (text, "", "")
+        lines = complete.splitlines()
         records: list[QueueRecord] = []
-        for raw in self._path.read_text(encoding="utf-8").splitlines():
+        for raw in lines:
             if not raw.strip():
                 continue
             data = json.loads(raw)
@@ -93,6 +99,22 @@ class EvalQueue:
                     {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
                 )
             )
+        if tail.strip():
+            # 未写完的最后一行：解析不了就丢弃（它从未被 ack，重放时会重新产生），
+            # 但能解析就说明只是缺了换行符，照样算一条。
+            try:
+                data = json.loads(tail)
+            except json.JSONDecodeError:
+                data = None
+            if data is not None:
+                records.append(
+                    QueueRecord(
+                        data["kind"],
+                        data["eval_id"],
+                        data["revision"],
+                        {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
+                    )
+                )
         # 只按修订号做**稳定**排序：同一修订内必须保持写入顺序——样本先写、收尾它的摘要后写，
         # 若在修订内再按 kind 排一次，summary 会跑到 sample 前面，"修订已完成"就不再是后缀事实。
         records.sort(key=lambda r: r.revision)
@@ -118,8 +140,10 @@ class EvalQueue:
         with open(tmp, "w", encoding="utf-8") as handle:
             for record in records:
                 handle.write(json.dumps(record.to_payload(), ensure_ascii=False, separators=(",", ":")) + "\n")
-        import os
-
+            # 与 enqueue 保持一致：replace 之后再刷盘是不可靠的，必须在 rename 之前把内容落到磁盘，
+            # 否则崩溃后可能看到一个已改名但内容不全的文件（评审记录的 accepted finding）。
+            handle.flush()
+            os.fsync(handle.fileno())
         os.replace(tmp, self._path)
 
 
