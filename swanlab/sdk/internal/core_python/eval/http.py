@@ -168,7 +168,7 @@ class HttpEvalTransport:
 
     def log_sample(self, payload: dict[str, Any]) -> None:
         # samples 的 schema：`sampleId`/`metric` 必填，`value`/`judged`/`output`/`reason` 可选。
-        # 空值**不发键**（服务端对显式 null 的处理与缺省不同），`output`/`reason` 缺省即"未上报"。
+        # `None` 不发键（缺省 = 未上报）；但 `""` 是**真实状态**，必须发出去。
         sample = {
             "sampleId": payload["sample_id"],
             "metric": payload["metric"],
@@ -179,9 +179,11 @@ class HttpEvalTransport:
             sample["judged"] = payload["judged"]
         # 超长在这里**不再裁切**：调用点已经拒绝，若仍到这里说明记录来自旧版本或被外部写入，
         # 原样发出并让服务端的 400 暴露出来，好过静默发出一个变短的版本。
-        if payload.get("output"):
+        # `""` 与"没给"是两种事实：调用方给了就发（含空串），没给才不发。
+        # 真值判断会把 `""` 吞成"没带键"——那样"输出为空"与"没上报输出"在线上就是同一条。
+        if payload.get("output") is not None:
             sample["output"] = payload["output"]
-        if payload.get("reason"):
+        if payload.get("reason") is not None:
             sample["reason"] = payload["reason"]
         body = {"revision": payload["revision"], "samples": [sample]}
         url = self._url(self._eval_path(payload["eval_id"], "samples"))

@@ -313,3 +313,23 @@ def test_checkpoint_cuid_still_uses_checkpoint_id():
     body = session.calls[0][1]
     assert body["checkpointId"] == "c" * 24
     assert "checkpoint" not in body
+
+
+def test_empty_output_is_sent_not_swallowed():
+    """`""`（输出为空）与"没给"（未上报）是两种事实，不能都在线上表现成缺键。"""
+    session = FakeSession()
+    transport(session).log_sample(
+        {
+            "eval_id": "6" * 32,
+            "revision": 1,
+            "sample_id": "q_005",
+            "metric": "accuracy",
+            "value": 0.4,
+            "judged": "incorrect",
+            "output": "",
+            "reason": "",
+        }
+    )
+    sample = session.calls[0][1]["samples"][0]
+    assert sample["output"] == ""
+    assert sample["reason"] == ""
