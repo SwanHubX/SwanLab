@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from .errors import EvalServerRejection
 from .ids import is_valid_eval_id, is_valid_manifest_digest, new_eval_id
@@ -41,7 +41,7 @@ class EvalRun:
         dataset_version: str,
         scoring_rule: str,
         metric: str,
-        checkpoint: Optional[str] = None,
+        checkpoint: Optional[Union[str, dict[str, Any]]] = None,
         total_samples: Optional[int] = None,
         dataset_key: Optional[str] = None,
         manifest_digest: Optional[str] = None,
