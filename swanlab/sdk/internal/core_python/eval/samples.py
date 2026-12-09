@@ -25,21 +25,31 @@ def validate_sample_id(sample_id: str) -> str:
 
 
 class SampleRegistry:
-    """在一个评测内维护已上报的 sample_id，保证不重复。"""
+    """在一个评测内维护"已上报过的 (metric, sample_id)"，保证不重复。
+
+    键是**二元组**而不是 `sample_id` 本身：同一道题可以对多个指标各上报一次
+    （accuracy 一次、f1 一次），那是两次独立的判分；把键写成 `sample_id` 会把这种
+    合法上报误判成重复。
+    """
 
     def __init__(self) -> None:
-        self._seen: set[str] = set()
+        self._seen: set[tuple[str, str]] = set()
 
-    def register(self, sample_id: str) -> str:
-        """校验并登记；重复则报错。"""
+    def register(self, metric: str, sample_id: str) -> str:
+        """校验并登记；同一指标下重复则报错。"""
         validate_sample_id(sample_id)
-        if sample_id in self._seen:
-            raise ValueError(f"duplicate sample_id {sample_id!r} in this evaluation")
-        self._seen.add(sample_id)
+        key = (metric, sample_id)
+        if key in self._seen:
+            raise ValueError(f"duplicate sample_id {sample_id!r} for metric {metric!r} in this evaluation")
+        self._seen.add(key)
         return sample_id
 
-    def __contains__(self, sample_id: object) -> bool:
-        return sample_id in self._seen
+    def adopt(self, metric: str, sample_id: str) -> None:
+        """把"已经上报过"的二元组放回集合（续传时从队列回填用，不校验格式）。"""
+        self._seen.add((metric, sample_id))
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._seen
 
     def __len__(self) -> int:
         return len(self._seen)
