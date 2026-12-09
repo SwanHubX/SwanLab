@@ -56,7 +56,7 @@ from swanlab.sdk.internal.run.transforms import (
     Video,
     normalize_media_input,
 )
-from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType
+from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType, WatchLogType, WatchModelsType
 from swanlab.sdk.typings.run.transforms import CaptionsType
 from swanlab.sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
 from swanlab.sdk.typings.run.transforms.echarts import EChartsDatasType
@@ -887,6 +887,66 @@ class Run:
         """
         num_bins = kwargs.pop("num_bins", None)
         self.log({key: Histogram(data, bins=bins, num_bins=num_bins)}, step=step)
+
+    @with_api("run.watch()")
+    def watch(
+        self,
+        models: WatchModelsType,
+        log: Optional[WatchLogType] = "gradients",
+        log_freq: int = 1000,
+        bins: int = Histogram.DEFAULT_BINS,
+        prefix: Optional[str] = None,
+        **kwargs: Any,
+    ) -> None:
+        """Collect weight and gradient histograms of PyTorch models automatically.
+
+        Registers hooks on *models*; nothing is emitted until the next forward / backward.
+        Collected histograms are merged into the next ``log()`` event, so they share the
+        same step as the user's metrics and never advance the global step themselves.
+
+        Keys follow ``gradients/<prefix><param>`` and ``parameters/<prefix><param>``, so the
+        web UI groups them into two sections. A single model has no prefix by default;
+        several models get ``model_<n>`` (or the mapping key) to stay distinguishable.
+
+        :param models: One model, a sequence of models, or a ``{name: model}`` mapping.
+        :param log: ``"gradients"`` for gradients, ``"parameters"`` for weights, ``"all"`` for
+            both, ``None`` to register no histogram hook.
+        :param log_freq: Frequency in forward / backward calls, defaults to 1000.
+        :param bins: Number of histogram buckets, ``1..512``.
+        :param prefix: Optional custom prefix placed right after ``gradients/`` /
+            ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
+        :param kwargs: wandb-compatible extras are accepted and handled by the SDK.
+        :raises RuntimeError: If called without an active run.
+        :raises ValueError: If the model is already watched, or ``log`` / ``log_freq`` / ``bins``
+            is invalid.
+        :raises TypeError: If ``models`` is not a ``torch.nn.Module``.
+        :raises ImportError: If ``torch`` is not installed.
+
+        Examples:
+
+            >>> import swanlab, torch
+            >>> model = torch.nn.Linear(10, 2)
+            >>> run = swanlab.init(mode="offline")
+            >>> run.watch(model, log="all", log_freq=100)
+            >>> model(torch.randn(4, 10)).sum().backward()
+            >>> run.log({"loss": 0.5})
+        """
+        self._components.watcher.watch(models, log=log, log_freq=log_freq, bins=bins, prefix=prefix, **kwargs)
+
+    @with_api("run.unwatch()")
+    def unwatch(self, models: Optional[WatchModelsType] = None) -> None:
+        """Remove weight / gradient histogram hooks registered by :meth:`watch`.
+
+        :param models: Models to unwatch. ``None`` removes every hook registered by this run
+            and clears its model registry. Models that were never watched are a safe no-op.
+        :raises RuntimeError: If called without an active run.
+
+        Examples:
+
+            >>> run.unwatch(model)  # one model
+            >>> run.unwatch()       # every watched model
+        """
+        self._components.watcher.unwatch(models)
 
     @with_api("run.define_metric()")
     def define_metric(

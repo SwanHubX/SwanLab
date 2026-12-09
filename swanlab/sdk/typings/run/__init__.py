@@ -5,7 +5,10 @@
 @description: SwanLab 运行时类型
 """
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal, Mapping, Sequence, Union
+
+if TYPE_CHECKING:
+    from swanlab import vendor
 
 ResumeType = Literal["must", "allow", "never"]
 """
@@ -47,4 +50,24 @@ AsyncLogType = Literal["asyncio", "threading", "spawn", "fork"]
 SaveType = Literal["live", "now", "end"]
 """
 文件保存策略
+"""
+
+WatchLogType = Literal["gradients", "parameters", "all"]
+"""
+`watch()` 的采集内容
+
+* `gradients`: 只采集梯度直方图，落为 `gradients/<模型前缀><参数名>`
+* `parameters`: 只采集权重直方图，落为 `parameters/<模型前缀><参数名>`
+* `all`: 两者都采集
+
+传 `None` 可完全不挂直方图 hook（兼容 wandb 的同名参数）。
+"""
+
+WatchModelsType = Union[
+    "vendor.torch.nn.Module",
+    Sequence["vendor.torch.nn.Module"],
+    Mapping[str, "vendor.torch.nn.Module"],
+]
+"""
+`watch()` 接受的模型入参：单个模型、模型序列或 `{名字: 模型}` 映射
 """
