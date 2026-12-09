@@ -428,3 +428,32 @@ def test_terminal_state_conflict_is_typed_and_non_retryable():
     assert rejection.retryable is False
     text = str(rejection)
     assert "FAILED" in text and "FINISHED" in text and "revision 2" in text
+
+
+def test_seal_in_progress_is_retryable_not_terminal():
+    """409 ``SEAL_IN_PROGRESS``：另一个请求正持着相反终态的封口。
+
+    与 ``TERMINAL_STATE_CONFLICT`` 的区别是**有没有出路**：这里等那次封口有了确定回答、重放即可，
+    所以 `retryable` 必须为 True——否则调用方会把一条最终会成功的记录当废案丢掉。
+    """
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {
+                    "status": 409,
+                    "message": "该修订的相反终态正在封口中",
+                    "code": "SEAL_IN_PROGRESS",
+                    "revision": 1,
+                    "sealingStatus": "FAILED",
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.SEAL_IN_PROGRESS
+    assert rejection.retryable is True
+    text = str(rejection)
+    assert "FAILED" in text and "revision 1" in text and "replay" in text

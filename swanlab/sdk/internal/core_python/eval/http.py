@@ -125,6 +125,14 @@ class HttpEvalTransport:
             requested = body.get("requestedStatus")
             if isinstance(current, str) and isinstance(requested, str):
                 message = f"{message} (revision {body.get('revision')}: {current} already, not {requested})"
+        if EvalErrorCode.SEAL_IN_PROGRESS.value in raw_codes:
+            # 可重试，但"重试"要等到另一个封口有了确定结果；文案说明是谁在封、等什么。
+            sealing = body.get("sealingStatus")
+            if isinstance(sealing, str):
+                message = (
+                    f"{message} (revision {body.get('revision')} is being sealed as {sealing} "
+                    "by another request; back off and replay this record once it settles)"
+                )
         matching = [EvalErrorCode(c) for c in raw_codes if c in known]
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
@@ -134,6 +142,7 @@ class HttpEvalTransport:
                 EvalErrorCode.TERMINAL_STATE_CONFLICT,
                 EvalErrorCode.REVISION_CLOSED,
                 EvalErrorCode.STALE_REVISION,
+                EvalErrorCode.SEAL_IN_PROGRESS,
             ):
                 if preferred in matching:
                     raise EvalServerRejection(
