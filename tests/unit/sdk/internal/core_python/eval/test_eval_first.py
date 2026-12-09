@@ -794,3 +794,60 @@ class TestFinishSealsTheRevisionCarryingTheData:
         run.finish()  # 没有任何上报，也要有一个可封口的修订
         finish = [r for r in run._queue.pending() if r.kind == "finish"][0]
         assert finish.revision == 1
+
+
+class TestMultiMetric:
+    """一次评估声明多个指标：修订仍是 eval 级，多指标只是同一修订里 metric 不同的行。"""
+
+    def _run(self, tmp_path, **kw):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+            **kw,
+        )
+
+    def test_metrics_list_declares_the_set_and_first_is_default(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        assert run.metrics == ("accuracy", "f1")
+        assert run.metric == "accuracy"
+        create = [r for r in run._queue.pending() if r.kind == "create"][0]
+        assert create.payload["metrics"] == ["accuracy", "f1"]
+
+    def test_log_and_log_sample_can_target_any_declared_metric(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        run.log(score=0.8, metric="f1", correct=8, incorrect=2)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="f1")
+        recs = run._queue.pending()
+        assert [r.payload["metric"] for r in recs if r.kind == "summary"] == ["f1"]
+        assert [r.payload["metric"] for r in recs if r.kind == "sample"] == ["f1"]
+
+    def test_undeclared_metric_is_rejected(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy"])
+        with pytest.raises(ValueError, match="was not declared"):
+            run.log(score=0.5, metric="f1")
+        with pytest.raises(ValueError, match="was not declared"):
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="f1")
+
+    def test_metric_and_metrics_are_mutually_exclusive(self, tmp_path):
+        with pytest.raises(ValueError, match="not both"):
+            self._run(tmp_path, metric="accuracy", metrics=["accuracy"])
+
+    def test_one_of_them_is_required(self, tmp_path):
+        with pytest.raises(ValueError, match="required"):
+            self._run(tmp_path)
+
+    def test_duplicate_metrics_are_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="duplicates"):
+            self._run(tmp_path, metrics=["accuracy", "accuracy"])
+
+    def test_revision_stays_eval_level_across_metrics(self, tmp_path):
+        """A 定案：两个指标的上报落在同一个修订里，不是各开一个。"""
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        rev_a = run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
+        rev_b = run.log_sample(sample_id="q_2", value=0.5, judged="correct", metric="f1")
+        assert rev_a == rev_b
