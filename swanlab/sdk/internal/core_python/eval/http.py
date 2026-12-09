@@ -99,9 +99,6 @@ class HttpEvalTransport:
         # 服务端的错误体有两种写法：仓库惯用的 `{status, message, code}`，以及 House 侧的
         # `{error, metrics, revision}`。两处都取，避免把有用的诊断吞成一句 "HTTP 4xx"。
         message = body.get("message") or body.get("error") or f"HTTP {response.status_code}"
-        detail = body.get("metrics")
-        if detail:
-            message = f"{message} (missing metrics: {detail})"
         known = {c.value for c in EvalErrorCode}
         # 单码与多码都要认：``/samples`` 是批量端点，一条 409 可能同时命中多个样本，
         # 服务端按 ``codes[]`` 原样透传；其余端点仍是单个 ``code``。
@@ -110,11 +107,24 @@ class HttpEvalTransport:
             raw_codes.append(body["code"])
         if isinstance(body.get("codes"), list):
             raw_codes.extend(c for c in body["codes"] if isinstance(c, str))
+        declared = body.get("metrics") if isinstance(body.get("metrics"), list) else None
+        if declared:
+            # 同一个 ``metrics`` 字段在两种错误里含义不同，文案必须分开：
+            # - ``EVAL_METRICS_IMMUTABLE``：它是**服务端已记录在案的声明集合**（用户照它改）；
+            # - House 的 ``METRIC_NOT_REPORTED``：它是**本次没上报的已声明指标**。
+            # 混成一句会让调用方把「库里存着什么」读成「我漏报了什么」。
+            if EvalErrorCode.EVAL_METRICS_IMMUTABLE.value in raw_codes:
+                message = f"{message}; the evaluation is already declared with {declared}"
+                if isinstance(body.get("primaryMetric"), str):
+                    message = f"{message} (primary {body['primaryMetric']})"
+            else:
+                message = f"{message} (missing metrics: {declared})"
         matching = [EvalErrorCode(c) for c in raw_codes if c in known]
         if response.status_code == 409 and matching:
-            # 多个码时按"最不可恢复"的那个抛：终态优先于需要换号，换号优先于重同步。
+            # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
                 EvalErrorCode.DIGEST_MISMATCH,
+                EvalErrorCode.EVAL_METRICS_IMMUTABLE,
                 EvalErrorCode.REVISION_CLOSED,
                 EvalErrorCode.STALE_REVISION,
             ):
@@ -122,6 +132,13 @@ class HttpEvalTransport:
                     raise EvalServerRejection(
                         preferred,
                         server_revision=body.get("currentRevision"),
+                        metrics=declared if preferred is EvalErrorCode.EVAL_METRICS_IMMUTABLE else None,
+                        primary_metric=(
+                            body.get("primaryMetric")
+                            if preferred is EvalErrorCode.EVAL_METRICS_IMMUTABLE
+                            and isinstance(body.get("primaryMetric"), str)
+                            else None
+                        ),
                         message=message,
                     )
         raise RuntimeError(f"eval upload failed: HTTP {response.status_code} {message}")
