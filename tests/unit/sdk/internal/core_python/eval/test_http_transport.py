@@ -398,3 +398,33 @@ def test_immutable_declaration_is_typed_and_carries_the_stored_set():
     text = str(rejection)
     assert "accuracy" in text and "f1" in text
     assert "missing metrics" not in text
+
+
+def test_terminal_state_conflict_is_typed_and_non_retryable():
+    """409 ``TERMINAL_STATE_CONFLICT``：同一修订已落定为另一个终态。
+
+    重放同一条 finish 只会再拿到同一个 409，所以它是终态拒绝而不是可重试冲突；文案要把
+    「库里是什么状态、你要改成什么」写出来，调用方才知道该接受还是换更高的修订。
+    """
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {
+                    "status": 409,
+                    "message": "该修订已落定为另一个终态",
+                    "code": "TERMINAL_STATE_CONFLICT",
+                    "revision": 2,
+                    "currentStatus": "FAILED",
+                    "requestedStatus": "FINISHED",
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish({"eval_id": "5" * 32, "revision": 2, "status": "FINISHED"})
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.TERMINAL_STATE_CONFLICT
+    assert rejection.retryable is False
+    text = str(rejection)
+    assert "FAILED" in text and "FINISHED" in text and "revision 2" in text
