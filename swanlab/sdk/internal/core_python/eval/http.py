@@ -107,6 +107,10 @@ class HttpEvalTransport:
             raw_codes.append(body["code"])
         if isinstance(body.get("codes"), list):
             raw_codes.extend(c for c in body["codes"] if isinstance(c, str))
+        # House 的业务拒绝把码放在 `error` 里（`{error: "METRIC_NOT_REPORTED", metrics, revision}`），
+        # 而不是 `code`。只在**它就是已知码**时才当码用：`error` 别处可能是自由文本。
+        if isinstance(body.get("error"), str):
+            raw_codes.append(body["error"])
         declared = body.get("metrics") if isinstance(body.get("metrics"), list) else None
         if declared:
             # 同一个 ``metrics`` 字段在两种错误里含义不同，文案必须分开：
@@ -134,6 +138,14 @@ class HttpEvalTransport:
                     "by another request; back off and replay this record once it settles)"
                 )
         matching = [EvalErrorCode(c) for c in raw_codes if c in known]
+        if EvalErrorCode.METRIC_NOT_REPORTED in matching:
+            # 确定的业务答复（House 400）：缺的指标在 `metrics` 里。原样重放无效——要补数据，
+            # 那是**新记录**；所以 retryable=False，而 `missing_metrics` 让调用方知道补什么。
+            raise EvalServerRejection(
+                EvalErrorCode.METRIC_NOT_REPORTED,
+                missing_metrics=declared,
+                message=message,
+            )
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
