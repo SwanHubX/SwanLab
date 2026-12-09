@@ -15,7 +15,7 @@ from swanlab import vendor
 from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.internal.run.transforms.histogram import Histogram
 
-__all__ = ["tensor_to_histogram"]
+__all__ = ["tensor_to_histogram", "validate_bins"]
 
 _CONSTANT_MIN_PAD = 0.5
 """常量张量（如全 0 初始化的 bias）构造有效区间时的最小半径，避免零宽桶。"""
@@ -55,7 +55,7 @@ def tensor_to_histogram(tensor: Any, bins: int = Histogram.DEFAULT_BINS) -> Opti
     :func:`_bincount` 内部回退消化；其余意外异常交由 hook 层的 ``safe.block`` 隔离，
     保证训练循环不受影响。
     """
-    bins = _validate_bins(bins)
+    bins = validate_bins(bins)
     _ensure_tensor(tensor)
     torch = vendor.torch
 
@@ -107,7 +107,7 @@ def tensor_to_histogram(tensor: Any, bins: int = Histogram.DEFAULT_BINS) -> Opti
 # ----------------------------------
 
 
-def _validate_bins(bins: Any) -> int:
+def validate_bins(bins: Any) -> int:
     """校验桶数量，取值范围与 :class:`Histogram` 保持一致。"""
     if isinstance(bins, bool) or not isinstance(bins, Integral):
         raise TypeError(f"bins must be an integer bucket count, got {type(bins).__name__}")

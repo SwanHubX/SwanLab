@@ -176,8 +176,8 @@ class Run:
         self._api_lock = threading.RLock()
         # skip_store 下 live 策略降级为 now 的告警是否已发出（每 Run 一次）
         self._skip_store_live_warned = False
-        # 运行时组件
-        self._components = Components(ctx)
+        # 运行时组件（watch 的 hook 需要 Run 存活判定，避免 Run 结束后继续采集）
+        self._components = Components(ctx, is_alive=lambda: self.alive)
         # 回调器
         self._callbacker = self._ctx.callbacker
         # 独立组件
