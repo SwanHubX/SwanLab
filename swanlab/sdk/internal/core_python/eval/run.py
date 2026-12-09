@@ -17,7 +17,7 @@ from typing import Any, Optional, Union
 
 from .errors import EvalServerRejection
 from .ids import is_valid_eval_id, is_valid_manifest_digest, new_eval_id
-from .queue import EvalQueue
+from .queue import EvalQueue, QueueRecord
 from .refs import ensure_metric_id, ensure_scoring_rule_ref
 from .revisions import RevisionCounter
 from .samples import SampleRegistry
@@ -129,6 +129,10 @@ class EvalRun:
         self._queue = EvalQueue(base / "queue", self.eval_id)
         self._revisions = RevisionCounter(base / "revisions" / f"{self.eval_id}.json", self.eval_id)
 
+        # 续传：把队列里还没确认的 (metric, sample_id) 回填进查重集合，否则重启后同一对在本地
+        # 能通过、到服务端却撞上同一行键（服务端按 (sampleId, metric) 唯一）。
+        self._adopt_queued_samples(self._queue.pending())
+
         # 复用一个既有评测（同一 evalId 再来一次，例如进程重启后续传）时，不再重复入队 create：
         # 创建在服务端本就幂等，但重复入队会让队列里出现两条 create，且掩盖"这是续传"这件事。
         if not self._queue.pending() and self._revisions.last_revision == 0:
@@ -152,6 +156,63 @@ class EvalRun:
             "checkpoint": self.checkpoint,
             "total_samples": self.total_samples,
         }
+
+    # ---------------------------------------------------------------- resume
+
+    def _adopt_queued_samples(self, pending: list[QueueRecord]) -> None:
+        """把队列里还没确认的逐题记录登记回查重集合（续传用）。
+
+        逐题记录从多指标协议起自带 ``metric``；更早的单指标队列没有这个字段，只能用**该评测
+        创建信封里声明的那个唯一指标**补上：创建记录还在队列里时它是权威来源，创建已被确认、
+        信封已出队时退一步用本次续传声明的单指标（旧协议下评测只可能声明一个指标）。两者都
+        拿不到时**不猜**，见 :meth:`_resolve_legacy_metric`。
+
+        为什么不能直接跳过这些记录：跳过的代价是查重被悄悄关掉，恢复之后同一 (指标, 样本)
+        会再次入队，到服务端才撞上同一行键；那时的报错指向批次，而不是指向「本地漏回填」。
+        """
+        legacy_metric = self._resolve_legacy_metric(pending)
+        unresolved: list[str] = []
+        for record in pending:
+            if record.kind != "sample":
+                continue
+            sample_id = record.payload.get("sample_id")
+            if not isinstance(sample_id, str):
+                continue
+            metric = record.payload.get("metric")
+            if not isinstance(metric, str) or not metric:
+                if legacy_metric is None:
+                    unresolved.append(sample_id)
+                    continue
+                metric = legacy_metric
+            self._samples.adopt(metric, sample_id)
+        if unresolved:
+            names = ", ".join(sorted(unresolved)[:3])
+            more = "..." if len(unresolved) > 3 else ""
+            raise ValueError(
+                f"cannot resume eval {self.eval_id}: {len(unresolved)} queued sample record(s) "
+                f"({names}{more}) were written before samples carried their own metric, and the "
+                f"evaluation's creation envelope is no longer in {self._queue.path}, so which metric "
+                "they belong to cannot be recovered. Resume with the single metric= the evaluation "
+                "was created with (declare exactly one metric) so those records can be attributed, "
+                "or delete that queue file if the queued records are expendable. Resuming with "
+                "duplicate detection silently disabled would let the same (metric, sample_id) be "
+                "queued again."
+            )
+
+    def _resolve_legacy_metric(self, pending: list[QueueRecord]) -> Optional[str]:
+        """给不含 ``metric`` 的旧逐题记录找出所属指标；没有唯一答案时返回 ``None``。"""
+        for record in pending:
+            if record.kind != "create":
+                continue
+            declared = record.payload.get("metrics")
+            if isinstance(declared, (list, tuple)):
+                names = [name for name in declared if isinstance(name, str) and name]
+                # 新形态的信封：声明了多个指标时旧记录无法归属到其中某一个，不能退回主指标猜
+                return names[0] if len(names) == 1 else None
+            metric = record.payload.get("metric")
+            return metric if isinstance(metric, str) and metric else None
+        # 信封已出队：旧协议只可能声明一个指标，本次续传恰好也声明了一个时，它就是那个指标
+        return self.metrics[0] if len(self.metrics) == 1 else None
 
     # ---------------------------------------------------------------- actions
 
