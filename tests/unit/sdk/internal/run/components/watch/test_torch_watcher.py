@@ -9,6 +9,7 @@ import gc
 import weakref
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -50,6 +51,11 @@ def _iter_models(models):
     if isinstance(models, (list, tuple)):
         return list(models)
     return [models]
+
+
+def _hook_count_forward(model) -> int:
+    """模型上已注册的 forward hook 数量"""
+    return len(model._forward_hooks)
 
 
 def _hook_count(param) -> int:
@@ -514,3 +520,125 @@ class TestFactory:
         watcher = _factory_watcher(self._ctx(mode), is_alive)
         assert isinstance(watcher, TorchWatcher)
         assert watcher._is_alive is is_alive
+
+
+class TestWandbCompat:
+    """wandb 兼容参数：能支持的映射过来，不能支持的提示一次后忽略"""
+
+    @pytest.fixture(autouse=True)
+    def _reset_warnings(self, monkeypatch):
+        # 告警是进程级去重，逐例重置才能观察“只提示一次”
+        monkeypatch.setattr(watcher_module, "_WARNED_COMPAT", set())
+
+    @staticmethod
+    def _capture_warnings(monkeypatch):
+        warning = MagicMock()
+        monkeypatch.setattr(watcher_module.console, "warning", warning)
+        return warning
+
+    def test_log_graph_warns_once_per_process(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        watcher = TorchWatcher()
+
+        watcher.watch(_model(), log_graph=True, log="parameters", log_freq=1)
+        # 第二次调用不应重复提示
+        watcher.watch(_model(), log_graph=True, log="parameters")
+
+        warning.assert_called_once()
+        assert "log_graph" in warning.call_args.args[0]
+
+    def test_log_graph_false_is_silent(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        TorchWatcher().watch(_model(), log_graph=False)
+        warning.assert_not_called()
+
+    def test_num_bins_acts_as_alias(self):
+        """num_bins 在 bins 保持默认值时生效"""
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1, num_bins=8)
+        _forward(model)
+        assert len(watcher.pop_pending()["parameters/weight"].values) == 8
+
+    def test_explicit_bins_wins_with_warning(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1, bins=16, num_bins=8)
+        _forward(model)
+
+        assert len(watcher.pop_pending()["parameters/weight"].values) == 16
+        warning.assert_called_once()
+        assert "Conflicting" in warning.call_args.args[0]
+
+    def test_num_bins_out_of_range(self):
+        with pytest.raises(ValueError):
+            TorchWatcher().watch(_model(), num_bins=1000)
+
+    def test_num_bins_wrong_type_is_ignored(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1, num_bins="8")
+        _forward(model)
+
+        assert len(watcher.pop_pending()["parameters/weight"].values) == 64
+        warning.assert_called_once()
+
+    def test_idx_sets_starting_index(self):
+        watcher = TorchWatcher()
+        watcher.watch(_model(), log="parameters", log_freq=1, idx=3)
+        assert watcher._model_counter == 4
+        # 后续 watch 继续用 Run 级编号
+        assert _collect(watcher, _model()) == {"parameters/model_4/weight", "parameters/model_4/bias"}
+
+    def test_idx_zero_keeps_clean_keys(self):
+        assert _collect(TorchWatcher(), _model(), idx=0) == {"parameters/weight", "parameters/bias"}
+
+    def test_idx_sequence_is_ignored(self, monkeypatch):
+        """wandb 允许传索引列表，这里暂不支持，提示后回落到 Run 级编号"""
+        warning = self._capture_warnings(monkeypatch)
+        keys = _collect(TorchWatcher(), _model(), idx=[0, 1])
+        assert keys == {"parameters/weight", "parameters/bias"}
+        warning.assert_called_once()
+        assert "idx" in warning.call_args.args[0]
+
+    def test_negative_idx_is_ignored(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        assert _collect(TorchWatcher(), _model(), idx=-1) == {"parameters/weight", "parameters/bias"}
+        warning.assert_called_once()
+
+    def test_idx_ignored_when_prefix_given(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        keys = _collect(TorchWatcher(), _model(), idx=3, prefix="enc")
+        assert keys == {"parameters/enc/weight", "parameters/enc/bias"}
+        warning.assert_called_once()
+
+    def test_unknown_kwargs_warn_and_ignore(self, monkeypatch):
+        """暂不支持的采集能力（如激活值直方图）降级为提示 + 忽略"""
+        warning = self._capture_warnings(monkeypatch)
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1, activations=True)
+
+        assert _hook_count_forward(model) == 1
+        _forward(model)
+        assert set(watcher.pop_pending()) == {"parameters/weight", "parameters/bias"}
+        warning.assert_called_once()
+        assert "activations" in warning.call_args.args[0]
+
+    def test_criterion_is_silently_ignored(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        TorchWatcher().watch(_model(), criterion="something")
+        warning.assert_not_called()
+
+    def test_null_watcher_resolves_compat_too(self, monkeypatch):
+        warning = self._capture_warnings(monkeypatch)
+        watcher = NullWatcher()
+        model = _model()
+        watcher.watch(model, log_graph=True, num_bins=8, activations=True)
+
+        assert model._forward_hooks == {}
+        assert watcher.pop_pending() == {}
+        # log_graph 与未知参数各提示一次
+        assert warning.call_count == 2

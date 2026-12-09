@@ -929,7 +929,15 @@ class Run:
         :param bins: Number of histogram buckets, ``1..512``.
         :param prefix: Optional custom prefix placed right after ``gradients/`` /
             ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
-        :param kwargs: wandb-compatible extras are accepted and handled by the SDK.
+        :param log_graph: wandb-compatible flag. Model topology graphs are not supported yet, so it
+            is reported once via ``console.warning`` and ignored.
+        :param num_bins: wandb-compatible alias for ``bins``. It applies while ``bins`` keeps its
+            default value; when both are customized and differ, ``bins`` wins with a warning.
+        :param idx: Starting index for the automatic ``model_<n>`` prefix. Ignored when ``prefix``
+            is given.
+        :param criterion: Accepted for wandb compatibility and ignored, exactly like wandb itself.
+        :param kwargs: Any other keyword is treated as an unsupported collection option: it is
+            reported once and ignored, so extra wandb arguments never break training.
         :raises RuntimeError: If called without an active run.
         :raises ValueError: If the model is already watched, or ``log`` / ``log_freq`` / ``bins``
             is invalid.

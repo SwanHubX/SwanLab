@@ -28,6 +28,9 @@ WATCH_LOG_TYPES = ("gradients", "parameters", "all")
 _GRADIENTS = "gradients"
 _PARAMETERS = "parameters"
 
+_WARNED_COMPAT: set = set()
+"""wandb 兼容参数的告警去重：同一提示在进程内只出现一次。"""
+
 
 # ==========================================
 # 入参归一化与校验（不导入 torch）
@@ -101,6 +104,96 @@ def _ensure_module(model: Any) -> None:
 
 
 # ==========================================
+# wandb 兼容参数
+# ==========================================
+
+
+def resolve_compat_options(bins: int, prefix: Optional[str], extras: Dict[str, Any]) -> Tuple[int, Optional[int]]:
+    """解析 ``**kwargs`` 里的 wandb 兼容参数，返回 ``(bins, idx)``。
+
+    * ``log_graph``：暂不支持，打印一次 warning 后忽略；
+    * ``num_bins``：``bins`` 保持默认值时作为别名生效；两者都自定义且冲突时以 ``bins``
+      为准并 warning（与 :class:`~swanlab.sdk.internal.run.transforms.histogram.Histogram`
+      的别名规则一致）；
+    * ``idx``：作用同起始模型编号，仅在未传 ``prefix`` 时生效；
+    * ``criterion``：wandb 自身也不使用它，静默忽略；
+    * 其余未知参数：视为当前无法支持的采集能力，打印一次 warning 后忽略。
+
+    无法支持的能力一律降级为“提示 + 忽略”，不让调用方因为多传一个 wandb 参数而崩掉。
+    """
+    log_graph = extras.pop("log_graph", False)
+    num_bins = extras.pop("num_bins", None)
+    idx = extras.pop("idx", None)
+    # wandb 的遗留参数，自身也不参与计算
+    extras.pop("criterion", None)
+
+    if log_graph:
+        _warn_once(
+            "log_graph",
+            "swanlab.watch() does not support log_graph yet (no model topology protocol), ignoring it.",
+        )
+
+    if num_bins is not None:
+        bins = _resolve_num_bins(bins, num_bins)
+
+    if idx is not None:
+        if prefix:
+            _warn_once("idx_with_prefix", "swanlab.watch() ignores `idx` when `prefix` is given.")
+            idx = None
+        else:
+            idx = _resolve_idx(idx)
+
+    if extras:
+        _warn_once(
+            "unknown_kwargs",
+            f"swanlab.watch() does not support the argument(s) {sorted(extras)}, ignoring them.",
+        )
+    return bins, idx
+
+
+def _resolve_num_bins(bins: int, num_bins: Any) -> int:
+    """``num_bins`` 别名解析：默认值可被覆盖，显式 ``bins`` 优先。"""
+    if isinstance(num_bins, bool) or not isinstance(num_bins, Integral):
+        _warn_once(
+            "num_bins_type",
+            f"swanlab.watch() expects an integer num_bins, got {type(num_bins).__name__}, ignoring it.",
+        )
+        return bins
+    alias = validate_bins(int(num_bins))
+    if bins == Histogram.DEFAULT_BINS:
+        return alias
+    if alias != bins:
+        _warn_once(
+            "num_bins_conflict",
+            f"Conflicting bins={bins} and num_bins={alias}, using bins={bins}.",
+        )
+    return bins
+
+
+def _resolve_idx(idx: Any) -> Optional[int]:
+    """``idx`` 只接受非负整数，其它形态（如 wandb 的列表）降级为忽略。"""
+    if isinstance(idx, bool) or not isinstance(idx, Integral):
+        _warn_once(
+            "idx_type",
+            f"swanlab.watch() only supports a non-negative integer idx, got {type(idx).__name__}, ignoring it.",
+        )
+        return None
+    value = int(idx)
+    if value < 0:
+        _warn_once("idx_negative", f"swanlab.watch() expects a non-negative idx, got {value}, ignoring it.")
+        return None
+    return value
+
+
+def _warn_once(reason: str, message: str) -> None:
+    """同一提示在同一进程内只打印一次，避免每个 step 刷屏。"""
+    if reason in _WARNED_COMPAT:
+        return
+    _WARNED_COMPAT.add(reason)
+    console.warning(message)
+
+
+# ==========================================
 # 协议
 # ==========================================
 
@@ -157,8 +250,9 @@ class NullWatcher:
     ) -> None:
         validate_log(log)
         validate_log_freq(log_freq)
-        validate_bins(bins)
-        normalize_prefix(prefix)
+        bins = validate_bins(bins)
+        prefix = normalize_prefix(prefix)
+        resolve_compat_options(bins, prefix, kwargs)
         normalize_models(models)
 
     def unwatch(self, models: Any = None) -> None:
@@ -289,6 +383,9 @@ class TorchWatcher:
         :param log_freq: 采集频率，以 forward / backward 次数为单位，默认 1000。
         :param bins: 直方图桶数，取值 ``1..512``。
         :param prefix: 可选自定义前缀，出现在 ``gradients/`` 之后，首尾 ``/`` 与空白会被清洗。
+        :param kwargs: wandb 兼容参数：``log_graph`` 暂不支持（提示一次后忽略）、``num_bins``
+            是 ``bins`` 的别名、``idx`` 用作起始模型编号、``criterion`` 静默忽略；其余未知
+            参数按「暂不支持的采集能力」提示一次后忽略。
         :raises ValueError: 模型已被 watch 且未 unwatch，或 ``log`` / ``log_freq`` / ``bins`` 非法。
         :raises TypeError: ``models`` 不是 ``torch.nn.Module``，或其它参数类型非法。
         """
@@ -296,6 +393,7 @@ class TorchWatcher:
         log_freq = validate_log_freq(log_freq)
         bins = validate_bins(bins)
         prefix = normalize_prefix(prefix)
+        bins, idx = resolve_compat_options(bins, prefix, kwargs)
         named = isinstance(models, MappingABC)
         sequence = _is_model_sequence(models)
         pairs = normalize_models(models)
@@ -306,7 +404,7 @@ class TorchWatcher:
         with self._lock:
             self._ensure_not_watched(pairs)
             counter = self._model_counter
-            plans = self._plan(pairs, named=named, sequence=sequence, prefix=prefix)
+            plans = self._plan(pairs, named=named, sequence=sequence, prefix=prefix, start=idx)
             registered: List[Tuple[Any, _WatchedModel]] = []
             try:
                 for model, path in plans:
@@ -406,7 +504,13 @@ class TorchWatcher:
             seen.add(identity)
 
     def _plan(
-        self, pairs: List[Tuple[Optional[str], Any]], *, named: bool, sequence: bool, prefix: Optional[str]
+        self,
+        pairs: List[Tuple[Optional[str], Any]],
+        *,
+        named: bool,
+        sequence: bool,
+        prefix: Optional[str],
+        start: Optional[int] = None,
     ) -> List[Tuple[Any, str]]:
         """按方案第 3 节的前缀规则为每个模型分配 key 前缀。
 
@@ -420,18 +524,18 @@ class TorchWatcher:
         * 序列：带 ``prefix`` 时全部编号（从 ``model_0`` 起），否则与单模型一致。
         """
         plans: List[Tuple[Any, str]] = []
-        start = self._model_counter
+        base = self._model_counter if start is None else start
         for offset, (name, model) in enumerate(pairs):
             segments = [prefix] if prefix else []
             if named and name:
                 segments.append(name)
             else:
-                index = start + offset
+                index = base + offset
                 if (sequence and prefix) or index > 0:
                     segments.append(f"model_{index}")
             plans.append((model, _join(*segments)))
         if not named:
-            self._model_counter = start + len(pairs)
+            self._model_counter = base + len(pairs)
         return plans
 
     def _register(
