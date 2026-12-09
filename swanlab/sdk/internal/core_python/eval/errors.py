@@ -16,6 +16,8 @@
                                 要么接受服务端的那个终态，要么用更高的修订重新封口
      ``SEAL_IN_PROGRESS``       另一个请求正持着这个修订的**相反**终态的封口：**可重试**，
                                 等那次有了确定回答再重放（不是终态，也不是"现在该换修订"）
+     ``METRIC_NOT_REPORTED``    finish 时还有已声明的指标没有样本：**原样重放无效**，补齐数据
+                                再封（``missing_metrics`` 给出缺项）
 ===  =========================  ============================================
 
 ``contentHash`` 不在客户端计算：规范化规则（``-0.0``/``0.0``、NaN payload、``1e3``/``1000``）
@@ -36,6 +38,7 @@ class EvalErrorCode(str, Enum):
     EVAL_METRICS_IMMUTABLE = "EVAL_METRICS_IMMUTABLE"
     TERMINAL_STATE_CONFLICT = "TERMINAL_STATE_CONFLICT"
     SEAL_IN_PROGRESS = "SEAL_IN_PROGRESS"
+    METRIC_NOT_REPORTED = "METRIC_NOT_REPORTED"
 
 
 class EvalServerRejection(Exception):
@@ -45,9 +48,11 @@ class EvalServerRejection(Exception):
     :param server_revision: 服务端当前的修订号（``STALE_REVISION`` 时用于重同步）
     :param metrics: 服务端记录在案的声明集合（``EVAL_METRICS_IMMUTABLE`` 时给出，调用方照它改）
     :param primary_metric: 服务端记录在案的主指标（同上）
-    :param retryable: 重放同一条记录是否还有出路（``DIGEST_MISMATCH`` 是内容冲突、
-        ``EVAL_METRICS_IMMUTABLE`` 是声明写死、``TERMINAL_STATE_CONFLICT`` 是终态已落定，
-        三者都为 False；``SEAL_IN_PROGRESS`` 是"等别人先封完"，True）
+    :param missing_metrics: 本修订里已声明但还没有样本的指标（``METRIC_NOT_REPORTED`` 时给出）
+    :param retryable: 重放**同一条记录**是否还有出路：``DIGEST_MISMATCH``（内容冲突）、
+        ``EVAL_METRICS_IMMUTABLE``（声明写死）、``TERMINAL_STATE_CONFLICT``（终态已落定）、
+        ``METRIC_NOT_REPORTED``（缺数据，补报后是**新记录**而不是重放）都为 False；
+        ``SEAL_IN_PROGRESS`` 是"等别人先封完"，True
     """
 
     def __init__(
@@ -57,16 +62,19 @@ class EvalServerRejection(Exception):
         server_revision: int | None = None,
         metrics: list[str] | None = None,
         primary_metric: str | None = None,
+        missing_metrics: list[str] | None = None,
         message: str | None = None,
     ) -> None:
         self.code = code
         self.server_revision = server_revision
         self.metrics = metrics
         self.primary_metric = primary_metric
+        self.missing_metrics = missing_metrics
         self.retryable = code not in (
             EvalErrorCode.DIGEST_MISMATCH,
             EvalErrorCode.EVAL_METRICS_IMMUTABLE,
             EvalErrorCode.TERMINAL_STATE_CONFLICT,
+            EvalErrorCode.METRIC_NOT_REPORTED,
         )
         super().__init__(message or f"server rejected the record: {code.value}")
 
