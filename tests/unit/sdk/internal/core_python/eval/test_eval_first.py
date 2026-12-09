@@ -10,8 +10,10 @@ from typing import Any
 import pytest
 
 from swanlab.sdk.internal.core_python.eval import (
+    EvalErrorCode,
     EvalQueue,
     EvalRun,
+    EvalServerRejection,
     RecordingTransport,
     RevisionCounter,
     RevisionStateError,
@@ -1021,3 +1023,79 @@ class TestLegacyQueueBackfill:
         with pytest.raises(ValueError, match="for metric 'f1'"):
             run.log_sample(sample_id="q_1", value=0.2, judged="correct", metric="f1")
         run.log_sample(sample_id="q_1", value=0.2, judged="correct", metric="accuracy")
+
+
+class TestRejectedSealDoesNotBlockTheQueue:
+    """被"缺指标"拒绝的封口记录必须出队，且补报要回到**同一个**修订。
+
+    两条都是队列形状的事实，不是偏好：
+    - 那条 finish 记录内容不变，重放多少次都是同一个 400——留在队首会把它后面的记录
+      （正是用来补 f1 的那条）全部挡死；
+    - 如果补报开到新修订，新修订只带着 f1，照样封不上；只有回到原修订补报，那个修订才可能完整。
+    """
+
+    class _Transport:
+        def __init__(self) -> None:
+            self.finish_revisions: list[int] = []
+            self.samples: list[tuple[int, str]] = []
+
+        def create(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_summary(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_sample(self, payload):  # noqa: ANN001, D102
+            self.samples.append((payload["revision"], payload["metric"]))
+
+        def finish(self, payload):  # noqa: ANN001, D102
+            self.finish_revisions.append(payload["revision"])
+            if len(self.finish_revisions) == 1:
+                raise EvalServerRejection(EvalErrorCode.METRIC_NOT_REPORTED, missing_metrics=["f1"])
+
+    def _run(self, tmp_path, transport):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metrics=["accuracy", "f1"],
+            primary="accuracy",
+            state_dir=tmp_path,
+            transport=transport,
+        )
+
+    def test_rejected_finish_leaves_the_queue_and_the_revision_stays_open(self, tmp_path):
+        transport = self._Transport()
+        run = self._run(tmp_path, transport)
+        run.log_sample(sample_id="q_1", metric="accuracy", value=0.5, judged="correct")
+        run.log(score=0.5, correct=1, incorrect=0)
+        run.finish()
+
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        assert excinfo.value.code is EvalErrorCode.METRIC_NOT_REPORTED
+        # 拒绝的那条出队，其余已确认的也早已出队
+        assert [r.kind for r in run._queue.pending()] == []
+        assert run.current_revision == 1
+        assert run.revision_open is True  # 补报要落回这个修订
+        assert run.state == "RUNNING"  # 服务端没封上，本地状态不能停在 FINISHED
+
+    def test_reported_metric_rejoins_the_same_revision_and_seals_it(self, tmp_path):
+        transport = self._Transport()
+        run = self._run(tmp_path, transport)
+        run.log_sample(sample_id="q_1", metric="accuracy", value=0.5, judged="correct")
+        run.log(score=0.5, correct=1, incorrect=0)
+        run.finish()
+        with pytest.raises(EvalServerRejection):
+            run.flush()
+
+        # 补报 f1：修订号必须仍是 1，不是 2
+        assert run.log_sample(sample_id="q_1", metric="f1", value=0.6, judged="correct") == 1
+        assert run.log(score=0.55, correct=2, incorrect=0) == 1
+        run.finish()
+        assert run.flush() == 3
+        assert transport.finish_revisions == [1, 1]
+        assert transport.samples == [(1, "accuracy"), (1, "f1")]
+        assert run.pending == 0

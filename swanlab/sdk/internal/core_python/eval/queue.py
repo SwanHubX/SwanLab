@@ -17,7 +17,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-from typing import Any, Callable, Iterable, Iterator, Protocol
+from typing import Any, Callable, Iterable, Iterator, Optional, Protocol
 
 KINDS = ("create", "summary", "sample", "finish")
 
@@ -120,19 +120,36 @@ class EvalQueue:
         records.sort(key=lambda r: r.revision)
         return records
 
-    def drain(self, send: Callable[[QueueRecord], bool]) -> Iterator[QueueRecord]:
-        """按顺序重放；``send`` 返回 True 才丢弃该条，返回 False 立即停止并保留现场。"""
+    def drain(
+        self,
+        send: Callable[[QueueRecord], bool],
+        *,
+        drop_dead: Optional[Callable[[Exception], bool]] = None,
+    ) -> Iterator[QueueRecord]:
+        """按顺序重放；``send`` 返回 True 才丢弃该条，返回 False 立即停止并保留现场。
+
+        ``drop_dead`` 判定"这条记录本身永远不会成功"：命中时**这一条出队**、其后的记录保留，
+        异常照旧抛给调用方。没有这个出口，一条被服务端确定性拒绝的记录会永久占住队首，把它
+        后面的记录（包括用来补数据的那条）全部挡住——重放顺序就是它的形状。
+        """
         remaining = self.pending()
         sent: list[QueueRecord] = []
+        dead = 0
         try:
             for record in remaining:
-                if not send(record):
+                try:
+                    ok = send(record)
+                except Exception as exc:  # noqa: BLE001 - 只做"是否该出队"的判断，不吞异常
+                    if drop_dead is not None and drop_dead(exc):
+                        dead = 1
+                    raise
+                if not ok:
                     break
                 sent.append(record)
         finally:
             # 无论正常结束、被 send 返回 False 打断，还是 send 抛出（如 EvalServerRejection），
             # 都必须把"还没成功的记录"落回盘上：已成功发送的要从队列移除，否则会被反复重发。
-            left = list(remaining[len(sent) :])
+            left = list(remaining[len(sent) + dead :])
             self._rewrite(left)
         return iter(sent)
 
