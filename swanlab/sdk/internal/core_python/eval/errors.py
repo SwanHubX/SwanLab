@@ -14,6 +14,8 @@
                                 重试同样永远不会成功，只有调用方改声明才有出路
      ``TERMINAL_STATE_CONFLICT`` 同一修订已经落定为**另一个**终态：重放只会得到同一个 409，
                                 要么接受服务端的那个终态，要么用更高的修订重新封口
+     ``SEAL_IN_PROGRESS``       另一个请求正持着这个修订的**相反**终态的封口：**可重试**，
+                                等那次有了确定回答再重放（不是终态，也不是"现在该换修订"）
 ===  =========================  ============================================
 
 ``contentHash`` 不在客户端计算：规范化规则（``-0.0``/``0.0``、NaN payload、``1e3``/``1000``）
@@ -33,6 +35,7 @@ class EvalErrorCode(str, Enum):
     DIGEST_MISMATCH = "DIGEST_MISMATCH"
     EVAL_METRICS_IMMUTABLE = "EVAL_METRICS_IMMUTABLE"
     TERMINAL_STATE_CONFLICT = "TERMINAL_STATE_CONFLICT"
+    SEAL_IN_PROGRESS = "SEAL_IN_PROGRESS"
 
 
 class EvalServerRejection(Exception):
@@ -44,7 +47,7 @@ class EvalServerRejection(Exception):
     :param primary_metric: 服务端记录在案的主指标（同上）
     :param retryable: 重放同一条记录是否还有出路（``DIGEST_MISMATCH`` 是内容冲突、
         ``EVAL_METRICS_IMMUTABLE`` 是声明写死、``TERMINAL_STATE_CONFLICT`` 是终态已落定，
-        三者都为 False）
+        三者都为 False；``SEAL_IN_PROGRESS`` 是"等别人先封完"，True）
     """
 
     def __init__(
