@@ -581,15 +581,23 @@ class Run:
     def log(self, data: Mapping[str, Any], step: Optional[int] = None):
         """Log a dictionary of metrics for the current step.
 
+        Histograms collected by :meth:`watch` since the last log call are merged into the same
+        event, so they share this step. User-provided keys win over collected ones.
+
         :param data: A mapping of metric names to values. Nested dicts are flattened.
 
         :param step: Optional step index. If None, the step is auto-incremented.
         """
-        self._log_impl(data, step)
+        self._log_impl(data, step, flush_watch=True)
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
-    def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
-        """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。"""
+    def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None, *, flush_watch: bool = False):
+        """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。
+
+        :param flush_watch: 是否把 watch 缓冲里的直方图并入本次事件。只有 ``Run.log()`` 主路径
+            传 ``True``；``async_log`` 后台回调不消费缓冲，避免抢走主训练循环尚未 backward
+            完的直方图。
+        """
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
             console.error(f"Log data must be a dict, but got {type(data).__name__}. SwanLab will ignore this log.")
@@ -609,9 +617,15 @@ class Run:
         ts = Timestamp()
         ts.GetCurrentTime()
 
-        # 3. 推送日志事件
-        # 展平字典并在内部进行合规性验证和截断
+        # 3. 展平字典并在内部进行合规性验证和截断
         flatten_data = fmt.flatten_dict(this_data)
+        if flush_watch:
+            # 4. 并入 watch 采集的直方图，共享同一个 step；用户显式 key 优先
+            pending = self._components.watcher.pop_pending()
+            if pending:
+                flatten_data = {**pending, **flatten_data}
+
+        # 5. 推送日志事件
         self._components.emitter.emit(MetricLogEvent(data=flatten_data, step=next_step, timestamp=ts))
 
     @with_api("run.async_log()")
@@ -1205,6 +1219,11 @@ class Run:
             self._sync_cloud_status()
         had_cloud_path = bool(self._path)
         greeting.goodbye(self._ctx, self)
+        # 1.5 兜底上报 watch 缓冲里剩余的直方图
+        # 必须放在状态切换之前、组件停止之前：状态变更后 hook 会立即短路，组件停止后队列
+        # 不再接收事件；且只能直接调 _log_impl（log 带 must_alive 守卫此时会报错）
+        with safe.block(level="debug", message="watch flush failed during run finish"):
+            self._flush_watch()
         # 2. 运行结束，清理组件
         self._state = this_state
         try:
@@ -1258,6 +1277,18 @@ class Run:
         console.debug("Clean & tidy! ciallo ( ∠・ω< ) ~ ★")
         # 释放日志，本次运行结束
         console.reset()
+
+    def _flush_watch(self) -> None:
+        """把 watch 缓冲里剩余的直方图并入一次上报，避免末轮未 log 时丢数据。
+
+        用户从没调用过 ``log()``、或最后一轮 forward/backward 之后没有 log 时，
+        这些直方图只在 ``finish()`` 里兜底上报，step 沿用自动自增。
+        """
+        pending = self._components.watcher.pop_pending()
+        if not pending:
+            return
+        console.debug(f"Flushing {len(pending)} pending watch histogram(s) before finish.")
+        self._log_impl(pending, step=None)
 
 
 _current_run: Optional[Run] = None

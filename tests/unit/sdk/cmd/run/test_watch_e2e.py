@@ -15,6 +15,7 @@ import pytest
 
 import swanlab
 from swanlab.sdk.cmd.init import init
+from swanlab.sdk.internal.bus import MetricLogEvent
 
 torch = pytest.importorskip("torch")
 
@@ -232,3 +233,176 @@ class TestRuntimeMode:
         # finish 后继续 backward 不报错，也不再产生数据
         model(torch.randn(4, 2)).sum().backward()
         assert run._components.watcher.pop_pending() == {}
+
+
+def _async_result() -> dict:
+    """async_log 的返回值函数，放在模块级便于 spawn 模式复用"""
+    return {"aux": 1}
+
+
+def _record_events(monkeypatch, run) -> list:
+    """拦截 emitter，记录真正发出的 MetricLogEvent，用于断言 step 与 key 对齐"""
+    events = []
+    original = run._components.emitter.emit
+
+    def emit(event):
+        if isinstance(event, MetricLogEvent):
+            events.append(event)
+        else:
+            original(event)
+
+    monkeypatch.setattr(run._components.emitter, "emit", emit)
+    return events
+
+
+class TestStepAlignment:
+    def test_implicit_step_is_shared(self, monkeypatch):
+        """watch 采集的直方图与用户指标落在同一个（自增）step"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="all", log_freq=1)
+
+        model(torch.randn(4, 2)).sum().backward()
+        swanlab.log({"loss": 0.5})
+
+        assert len(events) == 1
+        assert events[0].step == 0  # 全局 step 从 -1 起自增
+        assert set(events[0].data) == {
+            "loss",
+            "gradients/weight",
+            "gradients/bias",
+            "parameters/weight",
+            "parameters/bias",
+        }
+        swanlab.finish()
+
+    def test_explicit_step_has_no_offset(self, monkeypatch):
+        """用户显式传 step 时直方图不错位到上一个 step，也不把全局 step 推爆"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="gradients", log_freq=1)
+
+        for index in range(3):
+            model(torch.randn(4, 2)).sum().backward()
+            swanlab.log({"loss": float(index)}, step=10 * (index + 1))
+
+        assert [event.step for event in events] == [10, 20, 30]
+        for event in events:
+            assert {"gradients/weight", "gradients/bias"} <= set(event.data)
+
+        # 全局 step 只被用户显式 step 推进（30），下一次自增是 31
+        swanlab.log({"tail": 0})
+        assert events[-1].step == 31
+        assert "gradients/weight" not in events[-1].data
+        swanlab.finish()
+
+    def test_multiple_backwards_in_one_step(self, monkeypatch):
+        """同一 step 内多次 forward/backward 只落一份，不产生冗余记录"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="all", log_freq=1)
+
+        for _ in range(3):
+            model(torch.randn(4, 2)).sum().backward()
+        swanlab.log({"loss": 0.1})
+
+        assert len(events) == 1
+        assert len(events[0].data) == 5  # loss + 4 个直方图 key
+        swanlab.finish()
+
+    def test_user_key_wins(self, monkeypatch):
+        """用户显式 log 的同名 key 覆盖自动采集值"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="gradients", log_freq=1)
+        custom = swanlab.Histogram([0.1, 0.2, 0.3])
+
+        model(torch.randn(4, 2)).sum().backward()
+        swanlab.log({"gradients/weight": custom})
+
+        assert events[0].data["gradients/weight"] is custom
+        assert "gradients/bias" in events[0].data
+        swanlab.finish()
+
+
+class TestPendingConsumption:
+    def test_invalid_log_does_not_consume(self, monkeypatch):
+        """data / step 校验失败时不消费 pending，下一次有效 log 仍能带上"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="gradients", log_freq=1)
+        model(torch.randn(4, 2)).sum().backward()
+
+        swanlab.log(cast(Any, "not-a-dict"))
+        swanlab.log({"loss": 1}, step=-1)
+        assert events == []
+
+        swanlab.log({"loss": 0.5})
+        assert {"gradients/weight", "gradients/bias"} <= set(events[0].data)
+        swanlab.finish()
+
+    def test_async_log_does_not_steal_pending(self, monkeypatch):
+        """async_log 后台回调不消费 pending，避免抢走主循环的直方图"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="parameters", log_freq=1)
+        model(torch.randn(4, 2))
+
+        swanlab.async_log(_async_result, step=5, mode="threading").result()
+
+        assert len(events) == 1
+        assert events[0].step == 5
+        assert events[0].data == {"aux": 1}
+
+        swanlab.log({"loss": 0.5})
+        assert "parameters/weight" in events[1].data
+        swanlab.finish()
+
+
+class TestFinishFlush:
+    def test_flush_without_any_log(self, monkeypatch):
+        """只 watch 从不 log：finish() 兜底上报，不丢数据"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="all", log_freq=1)
+        model(torch.randn(4, 2)).sum().backward()
+
+        swanlab.finish()
+
+        assert len(events) == 1
+        assert events[0].step == 0
+        assert {"gradients/weight", "parameters/weight"} <= set(events[0].data)
+
+    def test_nothing_to_flush(self, monkeypatch):
+        """没有采集到数据时 finish 不产生空事件"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        swanlab.watch(torch.nn.Linear(2, 3), log="all", log_freq=1)
+
+        swanlab.finish()
+
+        assert events == []
+
+    def test_second_run_restarts_numbering(self, monkeypatch):
+        """第二个 Run 无残留 hook，模型前缀从 0 重新计数"""
+        init(mode="local")
+        swanlab.watch([torch.nn.Linear(2, 3), torch.nn.Linear(2, 3)], log="parameters", log_freq=1)
+        swanlab.finish()
+
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="parameters", log_freq=1)
+        model(torch.randn(4, 2))
+        swanlab.log({"loss": 0.0})
+
+        assert {"parameters/weight", "parameters/bias"} <= set(events[0].data)
+        assert not any(key.startswith("parameters/model_") for key in events[0].data)
+        swanlab.finish()
