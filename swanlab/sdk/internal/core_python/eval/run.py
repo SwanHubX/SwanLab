@@ -457,6 +457,8 @@ class EvalRun:
 
     #: 这些拒绝说明"这条记录本身永远不会成功"：内容不变，重放多少次都是同一个答复。
     #: 留在队首会把它后面的记录（包括用来补数据的那条）全部挡住，所以让它出队；拒绝照样抛给调用方。
+    #: 只对 ``finish`` 生效——这两个码只可能来自封口；出现在别的记录上说明我们对协议的理解有偏差，
+    #: 那时宁可把记录留住、让错误暴露，也不要凭一个不该出现的码删掉数据。
     DEAD_REJECTIONS = (EvalErrorCode.METRIC_NOT_REPORTED, EvalErrorCode.TERMINAL_STATE_CONFLICT)
 
     def flush(self) -> int:
@@ -502,8 +504,8 @@ class EvalRun:
         list(self._queue.drain(send, drop_dead=self._is_dead_rejection))
         return sent
 
-    def _is_dead_rejection(self, exc: BaseException) -> bool:
-        return isinstance(exc, EvalServerRejection) and exc.code in self.DEAD_REJECTIONS
+    def _is_dead_rejection(self, record: Any, exc: BaseException) -> bool:
+        return record.kind == "finish" and isinstance(exc, EvalServerRejection) and exc.code in self.DEAD_REJECTIONS
 
     def _undo_rejected_seal(self, revision: int) -> None:
         """撤销一次被服务端拒绝的封口：状态回到 ``RUNNING``，并把这个修订重新打开。
