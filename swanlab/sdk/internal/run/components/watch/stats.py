@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from numbers import Integral
 from typing import Any, List, Optional, Set, Tuple
@@ -105,7 +106,7 @@ def tensor_to_histogram(tensor: Any, bins: int = Histogram.DEFAULT_BINS) -> Opti
     # 8. 设备原地分桶，隐式零回填到包含 0.0 的桶
     counts = _bincount(torch, finite, bins, tmin, tmax, int(finite.numel()))
     if implicit_zeros > 0:
-        counts[_bucket_index(0.0, tmin, tmax, bins)] += implicit_zeros
+        counts[_bucket_of(edges, 0.0)] += implicit_zeros
     return Histogram(np_histogram=(counts, edges))
 
 
@@ -281,10 +282,15 @@ def _bincount_scaled(torch: Any, values: Any, bins: int, tmin: float, tmax: floa
     return [int(count) for count in torch.bincount(indices, minlength=bins).tolist()]
 
 
-def _bucket_index(value: float, tmin: float, tmax: float, bins: int) -> int:
-    """按等宽桶定义定位数值所在桶，越界时收敛到首/末桶。"""
-    index = int((value - tmin) / (tmax - tmin) * bins)
-    return min(bins - 1, max(0, index))
+def _bucket_of(edges: List[float], value: float) -> int:
+    """按已生成的桶边界定位数值所在桶，越界时收敛到首/末桶。
+
+    直接对边界做二分，而不是重算等宽公式：桶号与最终上报的边界严格一致，也不会因为
+    ``tmax - tmin`` 在极端量级下溢出，把稀疏张量的隐式零放进错误的桶（那会导致同一个
+    张量的稀疏表示与稠密表示得到不同的直方图）。
+    """
+    index = bisect.bisect_right(edges, value) - 1
+    return min(len(edges) - 2, max(0, index))
 
 
 def _debug_once(reason: str, message: str) -> None:

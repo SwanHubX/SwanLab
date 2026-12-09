@@ -185,6 +185,22 @@ class TestSparse:
         _assert_valid_histogram(h, total=4)
         assert h.bins[0] == -5.0 and h.bins[-1] == 0.0
 
+    @pytest.mark.parametrize(
+        ("values", "dtype"),
+        [
+            ([-1.0, 3.0], torch.float32),
+            ([-torch.finfo(torch.float32).max, torch.finfo(torch.float32).max], torch.float32),
+            ([-torch.finfo(torch.float64).max, torch.finfo(torch.float64).max], torch.float64),
+        ],
+        ids=["normal", "float32-max", "float64-max"],
+    )
+    def test_sparse_matches_dense(self, values, dtype):
+        """同一张量的稀疏与稠密表示必须得到同一个直方图（含隐式零的桶位）"""
+        indices = torch.tensor([[0] * len(values), list(range(len(values)))])
+        sparse = torch.sparse_coo_tensor(indices, torch.tensor(values, dtype=dtype), (1, len(values) + 1))
+
+        assert _histogram(sparse, bins=4).values == _histogram(sparse.to_dense(), bins=4).values
+
     def test_csr_falls_back_to_dense(self):
         """CSR 等非 COO 布局无法 reshape，转稠密后分桶"""
         with warnings.catch_warnings():
@@ -392,3 +408,18 @@ class TestExtremeRange:
     def test_dtype_max_matches_torch(self, dtype):
         """常量表必须与 torch 的 dtype 上界一致，防止两处定义漂移"""
         assert stats._DTYPE_MAX[str(dtype)] == float(torch.finfo(dtype).max)
+
+
+class TestBucketLookup:
+    """隐式零的桶位按实际边界二分定位，与等宽公式无关"""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [(-1.0, 0), (0.0, 1), (0.5, 1), (2.0, 2), (-5.0, 0), (9.0, 2)],
+        ids=["min", "inner-edge", "inside", "max", "below", "above"],
+    )
+    def test_bucket_of(self, value, expected):
+        assert stats._bucket_of([-1.0, 0.0, 1.0, 2.0], value) == expected
+
+    def test_single_bucket(self):
+        assert stats._bucket_of([0.0, 1.0], 0.5) == 0
