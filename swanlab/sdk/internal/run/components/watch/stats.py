@@ -20,6 +20,13 @@ __all__ = ["tensor_to_histogram", "validate_bins"]
 _CONSTANT_MIN_PAD = 0.5
 """常量张量（如全 0 初始化的 bias）构造有效区间时的最小半径，避免零宽桶。"""
 
+_DTYPE_MAX = {
+    # IEEE-754 的精确上界；分桶前会把结果统一成 float32 / float64，见 _normalize_dtype
+    "torch.float32": float.fromhex("0x1.fffffep+127"),
+    "torch.float64": float.fromhex("0x1.fffffffffffffp+1023"),
+}
+"""各浮点 dtype 的最大有限值，用于判断 histc 的中间计算是否会溢出。"""
+
 _NO_HISTC_DEVICES: Set[str] = set()
 """不支持 ``torch.histc`` 的设备类型；命中过就固定走 CPU 分桶，避免每步重复付出异常开销。"""
 
@@ -151,14 +158,38 @@ def _unwrap_sparse(torch: Any, data: Any) -> Tuple[Any, int]:
 def _equal_width_edges(torch: Any, tmin: float, tmax: float, bins: int) -> Optional[List[float]]:
     """构造等宽边界，首尾精确锚定到 ``tmin`` / ``tmax``。
 
+    ``linspace`` 内部按 ``tmin + (tmax - tmin) * i / bins`` 计算，区间接近 dtype 上界时
+    中间结果会溢出，得到 ``inf`` / ``nan`` 或重复边界（例如 ``[-float64_max, float64_max]``
+    直接算出 ``[nan, inf, -inf, inf, nan]``）。此时按与分桶一致的缩放因子把区间映射到
+    ``[-1, 1]`` 再生成，最后还原，保证边界与桶号用的是同一套归一化方式。
+
     返回 ``None`` 表示区间窄到 ``float64`` 拆不出 ``bins`` 个非零宽桶（例如两个相邻浮点数
     之间的区间），调用方应退化为单桶。
     """
-    edges = torch.linspace(tmin, tmax, bins + 1, dtype=torch.float64).tolist()
-    edges[0], edges[-1] = tmin, tmax
-    if all(high > low for low, high in zip(edges, edges[1:])):
-        return edges
+    scale = _range_scale(tmin, tmax)
+    for factor in (1.0, scale) if scale != 1.0 else (1.0,):
+        edges = _edges_with_scale(torch, tmin, tmax, bins, factor)
+        if _strictly_increasing(edges):
+            return edges
     return None
+
+
+def _edges_with_scale(torch: Any, tmin: float, tmax: float, bins: int, scale: float) -> List[float]:
+    """按给定缩放因子生成等宽边界，还原后把首尾精确锚定到原始极值。"""
+    low, high = tmin / scale, tmax / scale
+    edges = [value * scale for value in torch.linspace(low, high, bins + 1, dtype=torch.float64).tolist()]
+    edges[0], edges[-1] = tmin, tmax
+    return edges
+
+
+def _strictly_increasing(edges: List[float]) -> bool:
+    """边界必须是严格递增的有限值，否则 Histogram 会拒绝或产生零宽桶。"""
+    return all(math.isfinite(edge) for edge in edges) and all(high > low for low, high in zip(edges, edges[1:]))
+
+
+def _range_scale(tmin: float, tmax: float) -> float:
+    """分桶与边界共用的缩放因子：把区间映射到 ``[-1, 1]``，避免 ``tmax - tmin`` 溢出。"""
+    return max(abs(tmin), abs(tmax)) or 1.0
 
 
 def _constant_edges(value: float) -> Tuple[float, float]:
@@ -190,17 +221,36 @@ def _constant_histogram(count: int) -> Histogram:
 
 
 def _bincount(torch: Any, values: Any, bins: int, tmin: float, tmax: float, expected: int) -> List[int]:
-    """在张量所在设备原地分桶，并校验每个有限值都被计入。
+    """在张量所在设备原地分桶，并保证每个有限值都被计入。
 
-    ``histc`` 用浮点运算定位桶号，量级极端时 ``tmax - tmin`` 会溢出或丢精度，导致部分
-    样本被漏计（例如 ``[0, float32_max]``）。这里用总数校验兜底：一旦漏计就换数值稳定的
-    算法重算，保证直方图的总计数与输入元素数一致。
+    ``histc`` 内部按 ``(val - min) * bins / (max - min)`` 定位桶号，量级极端时中间结果会
+    溢出：轻则把样本分进错误或不存在的桶（``[0, float32_max]`` 统计成 2 个样本都在首桶），
+    重则直接中断进程。因此区间过宽时根本不调用 ``histc``，直接走数值稳定的算法。
+
+    正常区间仍然就地分桶，再用总数校验兜住其它丢样本的情况。
     """
+    if _histc_overflows(values.dtype, tmin, tmax, bins):
+        _debug_once("histc_overflow", "Histogram range is too wide for float binning, using a scaled fallback.")
+        return _bincount_scaled(torch, values, bins, tmin, tmax)
     counts = _histc(torch, values, bins, tmin, tmax)
     if sum(counts) == expected:
         return counts
     _debug_once("histc_precision", "torch.histc dropped samples on an extreme range, rebinning in float64.")
     return _bincount_scaled(torch, values, bins, tmin, tmax)
+
+
+def _histc_overflows(dtype: Any, tmin: float, tmax: float, bins: int) -> bool:
+    """判断 ``histc`` 的中间计算是否会超出该 dtype 的表示范围。
+
+    复刻 ``histc`` 的桶号公式 ``(val - min) * bins / (max - min)``：只要 ``span * bins``
+    超过该 dtype 的最大有限值就会被调用。未知浮点类型按「会溢出」处理，宁可慢一点也要
+    保证结果正确。
+    """
+    span = tmax - tmin
+    if not math.isfinite(span):
+        return True
+    limit = _DTYPE_MAX.get(str(dtype))
+    return limit is None or span * bins > limit
 
 
 def _histc(torch: Any, values: Any, bins: int, tmin: float, tmax: float) -> List[int]:
@@ -224,7 +274,7 @@ def _bincount_scaled(torch: Any, values: Any, bins: int, tmin: float, tmax: floa
     缩放后 ``high - low`` 不会溢出，每个元素恰好落进一个桶，总计数必然等于输入元素数；
     代价是要在 CPU 上转一次 ``float64``，只在总量校验失败时才走这条路径。
     """
-    scale = max(abs(tmin), abs(tmax)) or 1.0
+    scale = _range_scale(tmin, tmax)
     low, high = tmin / scale, tmax / scale
     positions = (values.cpu().double() / scale - low) / (high - low)
     indices = (positions * bins).floor().clamp_(0, bins - 1).to(torch.int64)

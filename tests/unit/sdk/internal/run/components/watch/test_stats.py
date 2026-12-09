@@ -302,11 +302,32 @@ class TestExtremeRange:
         _assert_valid_histogram(_histogram(tensor, bins=bins), total=tensor.numel())
 
     def test_upper_end_is_not_lost(self):
-        """最大有限值必须落在末桶，而不是被整体漏计"""
+        """最大有限值必须落在末桶，而不是被整体漏计或错分到首桶"""
         t = torch.tensor([0.0, torch.finfo(torch.float32).max])
         h = _histogram(t, bins=4)
-        assert h.values[0] == 1
-        assert h.values[-1] == 1
+        assert h.values == [1, 0, 0, 1]
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+    def test_symmetric_extremes_keep_all_buckets(self, dtype):
+        """边界生成同样要缩放：linspace 溢出会退化成单桶，丢失分布信息"""
+        limit = float(torch.finfo(dtype).max)
+        t = torch.tensor([-limit, 0.0, limit], dtype=dtype)
+        h = _histogram(t, bins=4)
+
+        assert len(h.values) == 4
+        # 三个样本分别落在首桶、中间桶、末桶
+        assert h.values == [1, 0, 1, 1]
+        assert h.bins[0] == -limit
+        assert h.bins[-1] == limit
+        _assert_valid_histogram(h, total=3)
+
+    def test_adjacent_float64_values_still_collapse(self):
+        """真正无法再细分的窄区间仍然退化为单桶"""
+        base = 1.0
+        t = torch.tensor([base, math.nextafter(base, 2.0)], dtype=torch.float64)
+        h = _histogram(t, bins=4)
+        assert len(h.values) == 1
+        _assert_valid_histogram(h, total=2)
 
     def test_float64_symmetric_max_keeps_total(self):
         limit = torch.finfo(torch.float64).max
@@ -318,3 +339,56 @@ class TestExtremeRange:
         t = torch.tensor([0.0, 1.0, 2.0, 3.0])
         h = _histogram(t, bins=4)
         assert h.values == [1, 1, 1, 1]
+
+    @pytest.mark.parametrize(
+        "tensor",
+        [
+            torch.tensor([0.0, torch.finfo(torch.float32).max]),
+            torch.tensor([-torch.finfo(torch.float32).max, torch.finfo(torch.float32).max]),
+            torch.tensor([-torch.finfo(torch.float64).max, torch.finfo(torch.float64).max], dtype=torch.float64),
+        ],
+        ids=["zero-to-max", "symmetric-float32", "symmetric-float64"],
+    )
+    def test_histc_not_called_for_wide_ranges(self, monkeypatch, tensor):
+        """区间过宽时根本不调用 histc：它既会误分桶，也会在部分平台上中断进程"""
+        calls = []
+        real = stats._histc
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(stats, "_histc", spy)
+        _histogram(tensor, bins=4)
+        assert calls == []
+
+    def test_histc_still_used_for_normal_range(self, monkeypatch):
+        """普通量级仍走设备原地分桶"""
+        calls = []
+        real = stats._histc
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(stats, "_histc", spy)
+        _histogram(torch.randn(64), bins=8)
+        assert len(calls) == 1
+
+    @pytest.mark.parametrize(
+        ("dtype", "tmin", "tmax", "bins", "expected"),
+        [
+            (torch.float32, -1.0, 1.0, 64, False),
+            (torch.float32, 0.0, float(torch.finfo(torch.float32).max), 4, True),
+            (torch.float32, 0.0, float(torch.finfo(torch.float32).max), 1, False),
+            (torch.float64, -float(torch.finfo(torch.float64).max), float(torch.finfo(torch.float64).max), 4, True),
+        ],
+        ids=["normal", "float32-overflow", "float32-one-bucket", "float64-overflow"],
+    )
+    def test_overflow_detection(self, dtype, tmin, tmax, bins, expected):
+        assert stats._histc_overflows(dtype, tmin, tmax, bins) is expected
+
+    @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
+    def test_dtype_max_matches_torch(self, dtype):
+        """常量表必须与 torch 的 dtype 上界一致，防止两处定义漂移"""
+        assert stats._DTYPE_MAX[str(dtype)] == float(torch.finfo(dtype).max)
