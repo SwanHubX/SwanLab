@@ -57,6 +57,14 @@
      - 跨仓库引用请带仓库前缀，例如 `SwanLab-House#316`、`SwanLab#1890`，避免被误认成本仓库的编号；
      - 长期决策与其背景写进 `docs/`（可搜索、可引用），代码注释只解释「为什么这样做」，不承担留痕职责。
 
+   - 当你取得进展时，在本地提交你的改动，提交信息遵循 Conventional Commits 风格（`feat`、`fix`、`chore`、`refactor`
+     等作为前缀），例如：
+
+   ```bash
+   git add changed-file.py tests/test-changed-file.py
+   git commit -m "feat(integrations): add integration with the `awesomepyml` library"
+   ```
+
 4. 发起贡献：
 
    - [Github Pull Request](https://docs.github.com/en/pull-requests/collaborating-with-pull-requests/proposing-changes-to-your-work-with-pull-requests/about-pull-requests)
