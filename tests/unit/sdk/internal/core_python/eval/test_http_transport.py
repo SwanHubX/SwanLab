@@ -357,14 +357,29 @@ def test_single_metric_sends_the_set_and_omits_the_primary():
     assert "metricId" not in body
 
 
-def test_house_style_error_body_surfaces_the_missing_metrics():
-    """House 的错误体用 `error` 而不是 `message`；文案不能被吞成一句 "HTTP 400"。"""
+def test_house_metric_not_reported_is_typed_and_carries_the_missing_metrics():
+    """House 的业务拒绝把码放在 `error` 里，且它是**确定答复**：缺项与"原样重放无效"都要能给到调用方。
+
+    这条不能用 `RuntimeError` 糊过去——调用方要照 `missing_metrics` 补数据再封，而在补之前，
+    重放同一条 finish 永远得到同一个 400。
+    """
     session = FakeSession([FakeResponse(400, {"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 2})])
-    with pytest.raises(RuntimeError) as excinfo:
+    with pytest.raises(EvalServerRejection) as excinfo:
         transport(session).finish({"eval_id": "5" * 32, "revision": 2, "status": "FINISHED"})
-    text = str(excinfo.value)
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.METRIC_NOT_REPORTED
+    assert rejection.retryable is False
+    assert rejection.missing_metrics == ["f1"]
+    text = str(rejection)
     assert "METRIC_NOT_REPORTED" in text
     assert "f1" in text
+
+
+def test_free_text_error_field_is_not_mistaken_for_a_code():
+    """`error` 只在它**就是已知码**时才算码：别处它可能是自由文本。"""
+    session = FakeSession([FakeResponse(400, {"error": "something went wrong", "message": "bad body"})])
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        transport(session).finish({"eval_id": "6" * 32, "revision": 2, "status": "FINISHED"})
 
 
 def test_immutable_declaration_is_typed_and_carries_the_stored_set():
