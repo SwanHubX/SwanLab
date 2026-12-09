@@ -931,3 +931,93 @@ class TestSampleIdentityIncludesMetric:
         run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
         with pytest.raises(ValueError, match="for metric 'accuracy'"):
             run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
+
+
+class TestLegacyQueueBackfill:
+    """旧（单指标）队列在续传时的 (metric, sample_id) 回填。
+
+    更早版本写下的逐题记录没有 `metric` 字段——那时一个评测只声明一个指标，指标记在创建信封上。
+    续传时若直接跳过这些记录，查重就在本地被悄悄关掉：恢复后重报同一指标、同一样本会再次入队，
+    到服务端才撞上同一行键，而那里的报错只会指向批次。
+    """
+
+    EVAL_ID = "a" * 32
+
+    def _write_queue(self, tmp_path: Any, records: list[dict[str, Any]]) -> Any:
+        path = tmp_path / "queue" / f"{self.EVAL_ID}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records))
+        return path
+
+    def _legacy_create(self, metric: str = "accuracy") -> dict[str, Any]:
+        return {
+            "kind": "create",
+            "eval_id": self.EVAL_ID,
+            "revision": 0,
+            "run_id": "run-1",
+            "step": 0,
+            "dataset": "mnist",
+            "dataset_version": "v2",
+            "scoring_rule": "exact_match@v1",
+            "metric": metric,
+            "checkpoint": None,
+            "total_samples": None,
+        }
+
+    def _legacy_sample(self, sample_id: str) -> dict[str, Any]:
+        return {
+            "kind": "sample",
+            "eval_id": self.EVAL_ID,
+            "revision": 1,
+            "sample_id": sample_id,
+            "value": 0.5,
+            "judged": "correct",
+            "output": None,
+            "reason": None,
+        }
+
+    def _resume(self, tmp_path: Any, **kwargs: Any) -> EvalRun:
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            eval_id=self.EVAL_ID,
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+            **kwargs,
+        )
+
+    def test_metric_is_recovered_from_the_creation_envelope(self, tmp_path):
+        self._write_queue(tmp_path, [self._legacy_create("accuracy"), self._legacy_sample("q_1")])
+        run = self._resume(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+        # 原指标重报仍被拦下：回填把 (accuracy, q_1) 放回了查重集合
+        with pytest.raises(ValueError, match=r"duplicate sample_id 'q_1' for metric 'accuracy'"):
+            run.log_sample(sample_id="q_1", value=0.2, judged="correct")
+        # 另一个合法指标的 q_1 可以入队：那是同一道题的另一次判分
+        run.log_sample(sample_id="q_1", value=0.9, judged="correct", metric="f1")
+
+    def test_envelope_gone_falls_back_to_the_single_declared_metric(self, tmp_path):
+        # 创建已被确认、信封出队：旧协议只可能声明一个指标，续传声明的单指标就是它
+        self._write_queue(tmp_path, [self._legacy_sample("q_1")])
+        run = self._resume(tmp_path, metric="accuracy")
+        with pytest.raises(ValueError, match="duplicate sample_id"):
+            run.log_sample(sample_id="q_1", value=0.2, judged="correct")
+
+    def test_refuses_to_guess_when_the_metric_is_ambiguous(self, tmp_path):
+        self._write_queue(tmp_path, [self._legacy_sample("q_1")])
+        with pytest.raises(ValueError, match="cannot be recovered"):
+            self._resume(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+
+    def test_records_carrying_their_own_metric_use_it(self, tmp_path):
+        create = self._legacy_create("accuracy")
+        create["metrics"] = ["accuracy", "f1"]
+        create["primary_metric"] = "accuracy"
+        sample = self._legacy_sample("q_1")
+        sample["metric"] = "f1"
+        self._write_queue(tmp_path, [create, sample])
+        run = self._resume(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+        with pytest.raises(ValueError, match="for metric 'f1'"):
+            run.log_sample(sample_id="q_1", value=0.2, judged="correct", metric="f1")
+        run.log_sample(sample_id="q_1", value=0.2, judged="correct", metric="accuracy")
