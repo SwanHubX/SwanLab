@@ -119,12 +119,19 @@ class HttpEvalTransport:
                     message = f"{message} (primary {body['primaryMetric']})"
             else:
                 message = f"{message} (missing metrics: {declared})"
+        if EvalErrorCode.TERMINAL_STATE_CONFLICT.value in raw_codes:
+            # 同一修订已经有另一个终态：把"库里是什么、你要什么"写进文案，否则调用方只知道被拒。
+            current = body.get("currentStatus")
+            requested = body.get("requestedStatus")
+            if isinstance(current, str) and isinstance(requested, str):
+                message = f"{message} (revision {body.get('revision')}: {current} already, not {requested})"
         matching = [EvalErrorCode(c) for c in raw_codes if c in known]
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
                 EvalErrorCode.DIGEST_MISMATCH,
                 EvalErrorCode.EVAL_METRICS_IMMUTABLE,
+                EvalErrorCode.TERMINAL_STATE_CONFLICT,
                 EvalErrorCode.REVISION_CLOSED,
                 EvalErrorCode.STALE_REVISION,
             ):

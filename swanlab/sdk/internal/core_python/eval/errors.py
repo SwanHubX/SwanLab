@@ -12,6 +12,8 @@
                                 是内容寻址冲突，重试永远不会成功，直接失败
      ``EVAL_METRICS_IMMUTABLE`` 同一 ``evalId`` 已用另一组指标声明创建过：声明集合是写一次的，
                                 重试同样永远不会成功，只有调用方改声明才有出路
+     ``TERMINAL_STATE_CONFLICT`` 同一修订已经落定为**另一个**终态：重放只会得到同一个 409，
+                                要么接受服务端的那个终态，要么用更高的修订重新封口
 ===  =========================  ============================================
 
 ``contentHash`` 不在客户端计算：规范化规则（``-0.0``/``0.0``、NaN payload、``1e3``/``1000``）
@@ -30,6 +32,7 @@ class EvalErrorCode(str, Enum):
     REVISION_CLOSED = "REVISION_CLOSED"
     DIGEST_MISMATCH = "DIGEST_MISMATCH"
     EVAL_METRICS_IMMUTABLE = "EVAL_METRICS_IMMUTABLE"
+    TERMINAL_STATE_CONFLICT = "TERMINAL_STATE_CONFLICT"
 
 
 class EvalServerRejection(Exception):
@@ -39,8 +42,9 @@ class EvalServerRejection(Exception):
     :param server_revision: 服务端当前的修订号（``STALE_REVISION`` 时用于重同步）
     :param metrics: 服务端记录在案的声明集合（``EVAL_METRICS_IMMUTABLE`` 时给出，调用方照它改）
     :param primary_metric: 服务端记录在案的主指标（同上）
-    :param retryable: 重放同一条记录是否还有出路（``DIGEST_MISMATCH`` 与
-        ``EVAL_METRICS_IMMUTABLE`` 为 False：前者是内容冲突，后者是声明写死）
+    :param retryable: 重放同一条记录是否还有出路（``DIGEST_MISMATCH`` 是内容冲突、
+        ``EVAL_METRICS_IMMUTABLE`` 是声明写死、``TERMINAL_STATE_CONFLICT`` 是终态已落定，
+        三者都为 False）
     """
 
     def __init__(
@@ -59,6 +63,7 @@ class EvalServerRejection(Exception):
         self.retryable = code not in (
             EvalErrorCode.DIGEST_MISMATCH,
             EvalErrorCode.EVAL_METRICS_IMMUTABLE,
+            EvalErrorCode.TERMINAL_STATE_CONFLICT,
         )
         super().__init__(message or f"server rejected the record: {code.value}")
 
