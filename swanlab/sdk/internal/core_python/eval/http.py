@@ -137,18 +137,12 @@ class HttpEvalTransport:
             "datasetVersion": payload["dataset_version"],
             "manifestDigest": payload["manifest_digest"],
             "scoringRuleRef": payload["scoring_rule"],
-            "metricId": payload["metric"],
+            # 契约：`metrics` 是全集（非空、去重），`primaryMetric` 是显式主指标
+            # （多指标必填、必须 ∈ metrics）；单指标时省略，服务端取唯一那个。
+            "metrics": list(payload["metrics"]),
         }
-        # 多指标**当前没有线上落点**：服务端的 `Eval.metricId` 是单列 String，任何 `metricIds`
-        # 形状都会被 Joi 拒成 400（看起来像"参数写错"，其实是 schema 还不支持）。所以这里
-        # 明确失败，而不是只发第一个指标——那会把"多指标"静默降级成"只有一个指标"。
-        metric_ids = payload.get("metrics") or ()
-        if len(metric_ids) > 1:
-            raise NotImplementedError(
-                f"multi-metric evaluations are not supported by this server build yet "
-                f"(declared {list(metric_ids)}): the server stores a single metric per evaluation. "
-                "Report one evaluation per metric for now."
-            )
+        if len(payload["metrics"]) > 1:
+            body["primaryMetric"] = payload["primary_metric"]
         # 空值**不发**而不是发 null：服务端用 Joi，`J.string()` 收到显式 null 会 400
         # （"datasetKey must be a string"），而缺省键才是"没给"。
         if payload.get("dataset_key"):

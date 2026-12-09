@@ -50,6 +50,8 @@ def create_payload(**over):
         "manifest_digest": "f" * 64,
         "scoring_rule": "exact_match@v1",
         "metric": "accuracy",
+        "metrics": ["accuracy"],
+        "primary_metric": "accuracy",
         "checkpoint": None,
         "total_samples": 100,
     }
@@ -335,19 +337,24 @@ def test_empty_output_is_sent_not_swallowed():
     assert sample["reason"] == ""
 
 
-def test_multi_metric_is_refused_rather_than_silently_truncated():
-    """服务端一步评估只认一个指标；只发第一个会把多指标静默降级，所以这里必须报错。"""
+def test_multi_metric_sends_the_full_set_and_the_explicit_primary():
+    """契约：`metrics` 是全集，`primaryMetric` 是显式主指标（不是靠数组顺序）。"""
     session = FakeSession()
-    with pytest.raises(NotImplementedError, match="multi-metric evaluations are not supported"):
-        transport(session).create(create_payload(metrics=["accuracy", "f1"]))
+    transport(session).create(create_payload(metrics=["f1", "accuracy"], primary_metric="accuracy"))
+    body = session.calls[0][1]
+    assert body["metrics"] == ["f1", "accuracy"]  # 顺序原样，语义不靠它
+    assert body["primaryMetric"] == "accuracy"  # 主指标是显式字段
+    assert "metricId" not in body  # 单值入参已废弃
 
 
-def test_single_metric_still_sends_metric_id_only():
+def test_single_metric_sends_the_set_and_omits_the_primary():
+    """单指标：`metrics` 只有一个元素，`primaryMetric` 可省（无歧义）。"""
     session = FakeSession()
     transport(session).create(create_payload(metrics=["accuracy"]))
     body = session.calls[0][1]
-    assert body["metricId"] == "accuracy"
-    assert "metricIds" not in body
+    assert body["metrics"] == ["accuracy"]
+    assert "primaryMetric" not in body
+    assert "metricId" not in body
 
 
 def test_house_style_error_body_surfaces_the_missing_metrics():
