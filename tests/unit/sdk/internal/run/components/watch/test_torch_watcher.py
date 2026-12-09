@@ -642,3 +642,47 @@ class TestWandbCompat:
         assert watcher.pop_pending() == {}
         # log_graph 与未知参数各提示一次
         assert warning.call_count == 2
+
+
+class TestEvalSkipGradients:
+    """eval() 期间既不采集梯度，也不消耗 log_freq 计数"""
+
+    def test_eval_gradient_not_collected(self):
+        watcher = TorchWatcher()
+        model = _model()
+        model.eval()
+        watcher.watch(model, log="gradients", log_freq=1)
+
+        _train_step(model)
+
+        assert watcher.pop_pending() == {}
+
+    def test_eval_does_not_consume_gradient_log_freq(self):
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="gradients", log_freq=2)
+
+        _train_step(model)  # 计数 1
+        assert watcher.pop_pending() == {}
+
+        model.eval()
+        _train_step(model)  # eval 期间不计数
+        _train_step(model)
+        assert watcher.pop_pending() == {}
+
+        model.train()
+        _train_step(model)  # 计数 2 → 上报
+        assert set(watcher.pop_pending()) == {"gradients/weight", "gradients/bias"}
+
+    def test_train_mode_still_collects_after_eval(self):
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="gradients", log_freq=1)
+
+        model.eval()
+        _train_step(model)
+        assert watcher.pop_pending() == {}
+
+        model.train()
+        _train_step(model)
+        assert set(watcher.pop_pending()) == {"gradients/weight", "gradients/bias"}

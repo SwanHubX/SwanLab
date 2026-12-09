@@ -260,13 +260,13 @@ class TestDeviceFallback:
         monkeypatch.setattr(stats, "_NO_HISTC_DEVICES", set())
         stub, calls = self._stub_torch(torch.histc, error)
 
-        counts = stats._bincount(stub, torch.rand(16), 4, -1.0, 1.0)
+        counts = stats._bincount(stub, torch.rand(16), 4, -1.0, 1.0, 16)
         assert sum(counts) == 16
         assert stats._NO_HISTC_DEVICES == {"cpu"}
 
         # 命中缓存后不再尝试原地分桶，只调用一次 histc
         calls.clear()
-        stats._bincount(stub, torch.rand(8), 4, -1.0, 1.0)
+        stats._bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
         assert calls == ["cpu"]
 
     def test_supported_device_called_once(self, monkeypatch):
@@ -278,7 +278,43 @@ class TestDeviceFallback:
             calls.append(input_tensor.device.type)
             return torch.histc(input_tensor, bins, tmin, tmax)
 
-        counts = stats._bincount(SimpleNamespace(histc=histc), torch.rand(8), 4, -1.0, 1.0)
+        counts = stats._bincount(SimpleNamespace(histc=histc), torch.rand(8), 4, -1.0, 1.0, 8)
         assert sum(counts) == 8
         assert calls == ["cpu"]
         assert stats._NO_HISTC_DEVICES == set()
+
+
+class TestExtremeRange:
+    """histc 在小量大区间上会因浮点溢出丢失样本，必须保证总数守恒"""
+
+    @pytest.mark.parametrize(
+        ("values", "bins"),
+        [
+            ([0.0, torch.finfo(torch.float32).max], 4),
+            ([-torch.finfo(torch.float32).max, torch.finfo(torch.float32).max], 4),
+            ([0.0, 1.0, torch.finfo(torch.float32).max], 4),
+            ([1e-38, torch.finfo(torch.float32).max], 8),
+        ],
+        ids=["zero-to-max", "symmetric-max", "mixed-magnitude", "tiny-and-max"],
+    )
+    def test_total_count_preserved(self, values, bins):
+        tensor = torch.tensor(values)
+        _assert_valid_histogram(_histogram(tensor, bins=bins), total=tensor.numel())
+
+    def test_upper_end_is_not_lost(self):
+        """最大有限值必须落在末桶，而不是被整体漏计"""
+        t = torch.tensor([0.0, torch.finfo(torch.float32).max])
+        h = _histogram(t, bins=4)
+        assert h.values[0] == 1
+        assert h.values[-1] == 1
+
+    def test_float64_symmetric_max_keeps_total(self):
+        limit = torch.finfo(torch.float64).max
+        t = torch.tensor([-limit, limit], dtype=torch.float64)
+        _assert_valid_histogram(_histogram(t, bins=4), total=2)
+
+    def test_wide_range_still_bins_normally(self):
+        """普通量级不受兜底路径影响，仍然按桶分布"""
+        t = torch.tensor([0.0, 1.0, 2.0, 3.0])
+        h = _histogram(t, bins=4)
+        assert h.values == [1, 1, 1, 1]

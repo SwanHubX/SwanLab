@@ -620,10 +620,13 @@ class Run:
         # 3. 展平字典并在内部进行合规性验证和截断
         flatten_data = fmt.flatten_dict(this_data)
         if flush_watch:
-            # 4. 并入 watch 采集的直方图，共享同一个 step；用户显式 key 优先
+            # 4. 并入 watch 采集的直方图，共享同一个 step
+            # 自动采集的 key 同样过一遍 flatten_dict：既复用 key 清洗（非法字符丢弃、超长截断），
+            # 也保证 log() 与 finish() 两条上报路径对同一个 key 的处理完全一致；
+            # 用户显式指定的指标放在后面，同名时仍然优先
             pending = self._components.watcher.pop_pending()
             if pending:
-                flatten_data = {**pending, **flatten_data}
+                flatten_data = {**fmt.flatten_dict(pending), **flatten_data}
 
         # 5. 推送日志事件
         self._components.emitter.emit(MetricLogEvent(data=flatten_data, step=next_step, timestamp=ts))
@@ -1295,8 +1298,12 @@ class Run:
         pending = self._components.watcher.pop_pending()
         if not pending:
             return
-        console.debug(f"Flushing {len(pending)} pending watch histogram(s) before finish.")
-        self._log_impl(pending, step=None)
+        # 先按与 log() 相同的规则清洗 key；全部被丢弃时不再产生空记录
+        sanitized = fmt.flatten_dict(pending)
+        if not sanitized:
+            return
+        console.debug(f"Flushing {len(sanitized)} pending watch histogram(s) before finish.")
+        self._log_impl(sanitized, step=None)
 
 
 _current_run: Optional[Run] = None

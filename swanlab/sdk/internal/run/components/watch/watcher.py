@@ -287,18 +287,33 @@ class _WatchedModel:
 
 
 class _GradientProbe:
-    """单个参数的梯度 hook：按 backward 次数计数，命中 ``log_freq`` 时上报直方图。"""
+    """单个参数的梯度 hook：按 backward 次数计数，命中 ``log_freq`` 时上报直方图。
 
-    __slots__ = ("_key", "_log_freq", "_count", "_emit")
+    ``eval()`` 期间同样跳过且不消耗计数：验证集、对抗样本等场景仍可能对模型求导，
+    但它们反映的不是训练状态。训练态以根模型为准（``model.eval()`` 会递归切换子模块），
+    因此这里只持有根模型的弱引用，既不延长模型生命周期，也不写入任何模型属性。
+    """
 
-    def __init__(self, key: str, log_freq: int, emit: Callable[[str, Any], None]) -> None:
+    __slots__ = ("_key", "_log_freq", "_count", "_emit", "_model_ref")
+
+    def __init__(
+        self,
+        key: str,
+        log_freq: int,
+        emit: Callable[[str, Any], None],
+        model_ref: "weakref.ref",
+    ) -> None:
         self._key = key
         self._log_freq = log_freq
         self._count = 0
         self._emit = emit
+        self._model_ref = model_ref
 
     def __call__(self, grad: Any) -> None:
         # 必须返回 None：绝不修改梯度张量，也不影响 backward 结果
+        model = self._model_ref()
+        if model is None or not model.training:
+            return None
         self._count += 1
         if self._count < self._log_freq:
             return None
@@ -543,6 +558,7 @@ class TorchWatcher:
     ) -> _WatchedModel:
         """挂载 hook；失败时回滚本模型已挂上的 handle，异常继续上抛给调用方。"""
         entry = _WatchedModel(model, path, self._on_collected(id(model)))
+        model_ref = weakref.ref(model)
         try:
             if log in (_PARAMETERS, "all"):
                 entry.handles.append(
@@ -555,7 +571,7 @@ class TorchWatcher:
                     if not param.requires_grad or param.numel() == 0:
                         continue
                     entry.handles.append(
-                        param.register_hook(_GradientProbe(_join(_GRADIENTS, path, name), log_freq, emit))
+                        param.register_hook(_GradientProbe(_join(_GRADIENTS, path, name), log_freq, emit, model_ref))
                     )
         except BaseException:
             _remove_handles(entry.handles)

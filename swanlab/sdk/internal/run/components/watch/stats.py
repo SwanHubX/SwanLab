@@ -96,7 +96,7 @@ def tensor_to_histogram(tensor: Any, bins: int = Histogram.DEFAULT_BINS) -> Opti
         return _degenerate_histogram(tmin, tmax, total)
 
     # 8. 设备原地分桶，隐式零回填到包含 0.0 的桶
-    counts = _bincount(torch, finite, bins, tmin, tmax)
+    counts = _bincount(torch, finite, bins, tmin, tmax, int(finite.numel()))
     if implicit_zeros > 0:
         counts[_bucket_index(0.0, tmin, tmax, bins)] += implicit_zeros
     return Histogram(np_histogram=(counts, edges))
@@ -189,8 +189,22 @@ def _constant_histogram(count: int) -> Histogram:
     return _degenerate_histogram(0.0, 0.0, count)
 
 
-def _bincount(torch: Any, values: Any, bins: int, tmin: float, tmax: float) -> List[int]:
-    """在张量所在设备原地分桶，只把 ``bins`` 个计数拷回主机。
+def _bincount(torch: Any, values: Any, bins: int, tmin: float, tmax: float, expected: int) -> List[int]:
+    """在张量所在设备原地分桶，并校验每个有限值都被计入。
+
+    ``histc`` 用浮点运算定位桶号，量级极端时 ``tmax - tmin`` 会溢出或丢精度，导致部分
+    样本被漏计（例如 ``[0, float32_max]``）。这里用总数校验兜底：一旦漏计就换数值稳定的
+    算法重算，保证直方图的总计数与输入元素数一致。
+    """
+    counts = _histc(torch, values, bins, tmin, tmax)
+    if sum(counts) == expected:
+        return counts
+    _debug_once("histc_precision", "torch.histc dropped samples on an extreme range, rebinning in float64.")
+    return _bincount_scaled(torch, values, bins, tmin, tmax)
+
+
+def _histc(torch: Any, values: Any, bins: int, tmin: float, tmax: float) -> List[int]:
+    """设备原地分桶，只把 ``bins`` 个计数拷回主机。
 
     部分设备（如 MPS、异构 NPU）没有 ``histc`` 实现，首次失败后把设备类型记入
     :data:`_NO_HISTC_DEVICES`，后续步直接走 CPU 回退。
@@ -202,6 +216,19 @@ def _bincount(torch: Any, values: Any, bins: int, tmin: float, tmax: float) -> L
         except (RuntimeError, NotImplementedError):
             _NO_HISTC_DEVICES.add(device_type)
     return [int(count) for count in torch.histc(values.cpu(), bins, tmin, tmax).tolist()]
+
+
+def _bincount_scaled(torch: Any, values: Any, bins: int, tmin: float, tmax: float) -> List[int]:
+    """数值稳定的分桶回退：把区间缩放到 ``[-1, 1]`` 后再定位桶号。
+
+    缩放后 ``high - low`` 不会溢出，每个元素恰好落进一个桶，总计数必然等于输入元素数；
+    代价是要在 CPU 上转一次 ``float64``，只在总量校验失败时才走这条路径。
+    """
+    scale = max(abs(tmin), abs(tmax)) or 1.0
+    low, high = tmin / scale, tmax / scale
+    positions = (values.cpu().double() / scale - low) / (high - low)
+    indices = (positions * bins).floor().clamp_(0, bins - 1).to(torch.int64)
+    return [int(count) for count in torch.bincount(indices, minlength=bins).tolist()]
 
 
 def _bucket_index(value: float, tmin: float, tmax: float, bins: int) -> int:

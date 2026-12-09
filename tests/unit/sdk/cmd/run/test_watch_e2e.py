@@ -406,3 +406,75 @@ class TestFinishFlush:
         assert {"parameters/weight", "parameters/bias"} <= set(events[0].data)
         assert not any(key.startswith("parameters/model_") for key in events[0].data)
         swanlab.finish()
+
+
+def _watch_keys(monkeypatch, *, prefix: str, log_before_finish: bool) -> list:
+    """在同一个模型上跑一次 watch，返回最终上报的自动指标 key（排除用户指标）"""
+    run = init(mode="local")
+    events = _record_events(monkeypatch, run)
+    model = torch.nn.Linear(2, 3)
+    swanlab.watch(model, log="parameters", log_freq=1, prefix=prefix)
+    model(torch.randn(4, 2))
+
+    if log_before_finish:
+        swanlab.log({"loss": 0.5})
+    swanlab.finish()
+
+    return sorted(key for event in events for key in event.data if key != "loss")
+
+
+class TestKeySanitization:
+    """自动采集的 key 与用户 key 走同一套清洗规则，两条上报路径结果一致"""
+
+    def test_invalid_key_dropped_in_log_path(self, monkeypatch):
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="parameters", log_freq=1, prefix="bad\nname")
+        model(torch.randn(4, 2))
+
+        swanlab.log({"loss": 0.5})
+
+        assert set(events[0].data) == {"loss"}
+        swanlab.finish()
+
+    def test_invalid_key_dropped_in_finish_path(self, monkeypatch):
+        """兜底上报同样丢弃非法 key，且不会产生空记录"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="parameters", log_freq=1, prefix="bad\nname")
+        model(torch.randn(4, 2))
+
+        swanlab.finish()
+
+        assert events == []
+
+    def test_long_key_truncated_the_same_in_both_paths(self, monkeypatch):
+        """超过 512 字符的自动 key 在 log 与 finish 两条路径上截断结果一致"""
+        prefix = "p" * 600
+
+        via_log = _watch_keys(monkeypatch, prefix=prefix, log_before_finish=True)
+        via_finish = _watch_keys(monkeypatch, prefix=prefix, log_before_finish=False)
+
+        assert via_log == via_finish
+        assert via_log
+        assert all(len(key) <= 512 for key in via_log)
+
+    def test_valid_prefix_untouched(self, monkeypatch):
+        """合法 key 不会被清洗改动"""
+        keys = _watch_keys(monkeypatch, prefix="enc", log_before_finish=True)
+        assert keys == ["parameters/enc/bias", "parameters/enc/weight"]
+
+    def test_user_key_still_wins_after_sanitization(self, monkeypatch):
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="gradients", log_freq=1)
+        custom = swanlab.Histogram([0.1, 0.2])
+        model(torch.randn(4, 2)).sum().backward()
+
+        swanlab.log({"gradients/weight": custom})
+
+        assert events[0].data["gradients/weight"] is custom
+        swanlab.finish()
