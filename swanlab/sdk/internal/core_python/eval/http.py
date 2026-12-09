@@ -138,18 +138,10 @@ class HttpEvalTransport:
                     "by another request; back off and replay this record once it settles)"
                 )
         matching = [EvalErrorCode(c) for c in raw_codes if c in known]
-        if 500 <= response.status_code < 600 and matching:
-            # 5xx 里出现的业务码**不是**拒绝：服务端只是把上游的原话带了出来，它并没有确认这次
-            # 操作的结果（可能已经生效）。把它当确定拒绝会删掉一条本该重放的记录、并把本地封口
-            # 状态回退到一个可能已经封上的修订——所以这里只报"结果未知"，记录与状态都留着。
-            raise EvalServerRejection(
-                EvalErrorCode.OUTCOME_UNKNOWN,
-                message=(
-                    f"{message} (HTTP {response.status_code}: the server could not confirm the outcome; "
-                    "this record must be replayed, its result may already have taken effect)"
-                ),
-            )
-        if EvalErrorCode.METRIC_NOT_REPORTED in matching:
+        # **状态码是契约的一部分**：同一个正文在 400 上是"确定拒绝"，在 408/409/5xx 上是
+        # "服务端没能给出确定答复"。两者对队列的处置正好相反（删掉死记录 vs 保留重放），
+        # 所以下面每个确定判定都必须同时满足状态码。
+        if response.status_code == 400 and EvalErrorCode.METRIC_NOT_REPORTED in matching:
             # 确定的业务答复（House 400）：缺的指标在 `metrics` 里。原样重放无效——要补数据，
             # 那是**新记录**；所以 retryable=False，而 `missing_metrics` 让调用方知道补什么。
             raise EvalServerRejection(
@@ -192,6 +184,17 @@ class HttpEvalTransport:
                         ),
                         message=message,
                     )
+        if matching:
+            # 正文里出现了我们认识的码，但状态不是契约约定的那个（400 的缺指标、409 的各族）：
+            # 可能是代理改写了状态、也可能是服务端把上游原话带了出来。无论哪种，它都没给出
+            # 确定答复——保留记录与本地封口状态，按"同一修订重放"处理。
+            raise EvalServerRejection(
+                EvalErrorCode.OUTCOME_UNKNOWN,
+                message=(
+                    f"{message} (HTTP {response.status_code}: not the contracted status for this code; "
+                    "the server did not confirm the outcome, so this record must be replayed)"
+                ),
+            )
         raise RuntimeError(f"eval upload failed: HTTP {response.status_code} {message}")
 
     # ------------------------------------------------------------------ actions
