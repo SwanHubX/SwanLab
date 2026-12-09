@@ -56,6 +56,9 @@ class EvalRun:
             raise ValueError("dataset must not be empty")
         # 一次评估可以声明多个指标（修订仍是 eval 级：多指标只是同一修订里 metric 不同的行）。
         # `metric` 是单指标的糖，与 `metrics` 二选一。
+        #
+        # **顺序有语义**：`metrics[0]` 是主指标——列表页展示它、列表排序按它、`log()` 不给
+        # metric 时也记到它。所以这里的顺序不是排列习惯，是契约的一部分。
         if metric is not None and metrics is not None:
             raise ValueError("pass either metric= or metrics=, not both")
         declared = list(metrics) if metrics is not None else ([metric] if metric is not None else [])

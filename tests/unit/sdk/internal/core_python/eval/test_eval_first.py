@@ -851,3 +851,35 @@ class TestMultiMetric:
         rev_a = run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
         rev_b = run.log_sample(sample_id="q_2", value=0.5, judged="correct", metric="f1")
         assert rev_a == rev_b
+
+
+class TestDefaultMetric:
+    """`log()` / `log_sample()` 不给 metric 时，落在"第一个声明的指标"上。
+
+    注意：这是**上报便利默认**，不是"主指标"的契约——主指标由更上一层的定案决定
+    （顺序语义 vs 显式 `primaryMetric`），两种定案下"默认取第一个"都成立。
+    """
+
+    def _run(self, tmp_path, **kw):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+            **kw,
+        )
+
+    def test_first_declared_metric_is_the_default_target(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        assert run.metric == "accuracy"  # 默认上报目标（不是"主指标"的契约）
+        create = [r for r in run._queue.pending() if r.kind == "create"][0]
+        assert create.payload["metrics"][0] == "accuracy"  # 顺序原样发出
+
+    def test_default_report_uses_the_first_declared_metric(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")  # 不给 metric
+        sample = [r for r in run._queue.pending() if r.kind == "sample"][0]
+        assert sample.payload["metric"] == "accuracy"
