@@ -348,3 +348,13 @@ def test_single_metric_still_sends_metric_id_only():
     body = session.calls[0][1]
     assert body["metricId"] == "accuracy"
     assert "metricIds" not in body
+
+
+def test_house_style_error_body_surfaces_the_missing_metrics():
+    """House 的错误体用 `error` 而不是 `message`；文案不能被吞成一句 "HTTP 400"。"""
+    session = FakeSession([FakeResponse(400, {"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 2})])
+    with pytest.raises(RuntimeError) as excinfo:
+        transport(session).finish({"eval_id": "5" * 32, "revision": 2, "status": "FINISHED"})
+    text = str(excinfo.value)
+    assert "METRIC_NOT_REPORTED" in text
+    assert "f1" in text

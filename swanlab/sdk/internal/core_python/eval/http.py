@@ -96,7 +96,12 @@ class HttpEvalTransport:
             body = response.json() or {}
         except ValueError:
             body = {}
-        message = body.get("message") or f"HTTP {response.status_code}"
+        # 服务端的错误体有两种写法：仓库惯用的 `{status, message, code}`，以及 House 侧的
+        # `{error, metrics, revision}`。两处都取，避免把有用的诊断吞成一句 "HTTP 4xx"。
+        message = body.get("message") or body.get("error") or f"HTTP {response.status_code}"
+        detail = body.get("metrics")
+        if detail:
+            message = f"{message} (missing metrics: {detail})"
         known = {c.value for c in EvalErrorCode}
         # 单码与多码都要认：``/samples`` 是批量端点，一条 409 可能同时命中多个样本，
         # 服务端按 ``codes[]`` 原样透传；其余端点仍是单个 ``code``。
