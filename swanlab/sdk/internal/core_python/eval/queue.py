@@ -124,7 +124,7 @@ class EvalQueue:
         self,
         send: Callable[[QueueRecord], bool],
         *,
-        drop_dead: Optional[Callable[[Exception], bool]] = None,
+        drop_dead: Optional[Callable[[QueueRecord, Exception], bool]] = None,
     ) -> Iterator[QueueRecord]:
         """按顺序重放；``send`` 返回 True 才丢弃该条，返回 False 立即停止并保留现场。
 
@@ -140,7 +140,7 @@ class EvalQueue:
                 try:
                     ok = send(record)
                 except Exception as exc:  # noqa: BLE001 - 只做"是否该出队"的判断，不吞异常
-                    if drop_dead is not None and drop_dead(exc):
+                    if drop_dead is not None and drop_dead(record, exc):
                         dead = 1
                     raise
                 if not ok:
