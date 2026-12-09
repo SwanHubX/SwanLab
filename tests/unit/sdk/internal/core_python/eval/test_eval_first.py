@@ -895,3 +895,39 @@ class TestPrimaryMetricIsExplicit:
         run.log_sample(sample_id="q_1", value=0.5, judged="correct")  # 不给 metric
         sample = [r for r in run._queue.pending() if r.kind == "sample"][0]
         assert sample.payload["metric"] == "accuracy"  # 主指标，不是数组第一个
+
+
+class TestSampleIdentityIncludesMetric:
+    """同一样本可以对多个指标各上报一次；去重键必须是 (metric, sample_id)。
+
+    服务端的批次去重也是按 (sampleId, metric)：同一批里 (s1, accuracy) 与 (s1, f1)
+    是两行合法数据。SDK 若只用 sample_id 去重，会把这种合法上报误判成重复。
+    """
+
+    def _run(self, tmp_path, **kw):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+            **kw,
+        )
+
+    def test_same_sample_can_be_reported_for_two_metrics(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
+        run.log_sample(sample_id="q_1", value=0.7, judged="incorrect", metric="f1")
+        samples = [r for r in run._queue.pending() if r.kind == "sample"]
+        assert [(r.payload["metric"], r.payload["sample_id"]) for r in samples] == [
+            ("accuracy", "q_1"),
+            ("f1", "q_1"),
+        ]
+
+    def test_same_sample_same_metric_is_still_rejected(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
+        with pytest.raises(ValueError, match="for metric 'accuracy'"):
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")

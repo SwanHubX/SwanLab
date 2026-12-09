@@ -266,7 +266,7 @@ class EvalRun:
         resolved_metric = self._resolve_metric(metric)
         self._validate_sample_shape(sample_id, value, judged)
         self._validate_free_text(sample_id, output=output, reason=reason)
-        self._samples.register(sample_id)
+        self._samples.register(resolved_metric, sample_id)
         # 逐题判分不独立成修订：它属于当前修订，直到一次 log() 把它收尾。
         revision = self._open_revision()
         self._queue.enqueue(
