@@ -5,6 +5,12 @@ mention it here.
 
 Closes: #(issue)
 
+## 📝 References and wording
+
+Do not reference internal channel or task IDs in the title, description or commits — outside readers only see a
+broken reference. Cite another repository with its name (`SwanLab-House#316`, `SwanLab#1890`). See
+[CONTRIBUTING.md](../CONTRIBUTING.md) for the reasoning.
+
 ## 🎯 PRs Should Target Issues
 
 Before your create a PR, please check to see if there is [an existing issue](https://github.com/SwanHubX/SwanLab/issues)
