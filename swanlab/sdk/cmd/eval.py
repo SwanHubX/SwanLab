@@ -73,6 +73,15 @@ def create_eval(
     :param eval_id: 复用既有评测时传入，默认新生成 32 位 hex
     :param state_dir: 队列与修订号状态目录，默认在 run 目录下
     :param transport: 传输层，默认 :class:`UnavailableTransport`
+
+    **续传与恢复语义**（传 ``eval_id`` 复用既有评测时）：
+
+    - 队列里还没确认的记录会按序重放，已登记的 ``(metric, sample_id)`` 会回填进本地查重集合；
+    - 修订号**只前进**：进程重启后新上报会落到新的修订；
+    - 因此**跨进程恢复时，新修订里必须把声明的指标全部报齐**再 ``finish()``——服务端按修订
+      校验完整性，只补报缺的那一个指标，新修订里仍然缺其余指标（会得到带缺项的拒绝，而不是静默通过）；
+    - 同一个进程内不需要这样：``finish()`` 被封口拒绝时（例如缺指标）本地状态会回退到
+      ``RUNNING`` 并把那个修订重新打开，补报落回**同一个**修订后可以再封。
     """
     target_run = run
     if target_run is None and has_run():
