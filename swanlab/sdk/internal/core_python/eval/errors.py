@@ -18,6 +18,8 @@
                                 等那次有了确定回答再重放（不是终态，也不是"现在该换修订"）
      ``METRIC_NOT_REPORTED``    finish 时还有已声明的指标没有样本：**原样重放无效**，补齐数据
                                 再封（``missing_metrics`` 给出缺项）
+     ``OUTCOME_UNKNOWN``        服务端回了 5xx 而正文里带着某个业务码：**它没能确认这次操作的结果**
+                                （可能已经生效），不是拒绝。可重试、记录必须保留，本地状态不动
 ===  =========================  ============================================
 
 ``contentHash`` 不在客户端计算：规范化规则（``-0.0``/``0.0``、NaN payload、``1e3``/``1000``）
@@ -39,6 +41,7 @@ class EvalErrorCode(str, Enum):
     TERMINAL_STATE_CONFLICT = "TERMINAL_STATE_CONFLICT"
     SEAL_IN_PROGRESS = "SEAL_IN_PROGRESS"
     METRIC_NOT_REPORTED = "METRIC_NOT_REPORTED"
+    OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
 class EvalServerRejection(Exception):
@@ -55,7 +58,7 @@ class EvalServerRejection(Exception):
     :param retryable: 重放**同一条记录**是否还有出路：``DIGEST_MISMATCH``（内容冲突）、
         ``EVAL_METRICS_IMMUTABLE``（声明写死）、``TERMINAL_STATE_CONFLICT``（终态已落定）、
         ``METRIC_NOT_REPORTED``（缺数据，补报后是**新记录**而不是重放）都为 False；
-        ``SEAL_IN_PROGRESS`` 是"等别人先封完"，True
+        ``SEAL_IN_PROGRESS``（等别人先封完）与 ``OUTCOME_UNKNOWN``（服务端没确认结果）为 True
     """
 
     def __init__(

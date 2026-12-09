@@ -1176,3 +1176,85 @@ class TestServerTerminalStateWins:
 
         assert run.state == "FINISHED"  # 旧修订的拒绝说明不了当前修订
         assert run.revision_open is False
+
+
+class TestUnknownOutcomeKeepsTheRecord:
+    """5xx（结果未知）与 400（确定拒绝）对队列的影响必须相反——同一份本地状态、同一个正文。
+
+    这是"重放永远成功"与"重放永远无效"的分水岭：前者要保留记录并保持本地封口状态，后者要清掉
+    那条死记录并把修订重开。只看正文分辨不出来，只有 HTTP 状态能分开。
+    """
+
+    class _Reject:
+        def __init__(self, rejection: EvalServerRejection) -> None:
+            self._rejection = rejection
+
+        def create(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_summary(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_sample(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def finish(self, payload):  # noqa: ANN001, D102
+            raise self._rejection
+
+    def _run(self, tmp_path, transport):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metrics=["accuracy", "f1"],
+            primary="accuracy",
+            state_dir=tmp_path,
+            transport=transport,
+        )
+
+    def test_unknown_outcome_keeps_the_finish_record_and_the_local_state(self, tmp_path):
+        rejection = EvalServerRejection(EvalErrorCode.OUTCOME_UNKNOWN, message="HTTP 502")
+        run = self._run(tmp_path, self._Reject(rejection))
+        run.finish()
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN
+        # 记录必须留着：它可能已经生效，重放同一条才是对的（封口幂等）
+        assert [r.kind for r in run._queue.pending()] == ["finish"]
+        assert run.state == "FINISHED"  # 本地封口状态不因为"结果未知"而回退
+        assert run.revision_open is False
+
+    def test_definite_rejection_drops_the_record_and_reopens_the_revision(self, tmp_path):
+        rejection = EvalServerRejection(EvalErrorCode.METRIC_NOT_REPORTED, missing_metrics=["f1"])
+        run = self._run(tmp_path, self._Reject(rejection))
+        run.finish()
+        with pytest.raises(EvalServerRejection):
+            run.flush()
+        assert run.pending == 0  # 这条永远不可能成功 → 出队
+        assert run.state == "RUNNING"
+        assert run.revision_open is True
+
+    def test_a_dead_code_on_an_unexpected_record_kind_keeps_the_record(self, tmp_path):
+        """这两个码只可能来自封口。出现在别的记录上说明我们对协议的理解有偏差——
+        那时留住记录、让错误暴露，比凭一个不该出现的码删掉数据要好。"""
+
+        class _SummaryRejected:
+            def create(self, payload):  # noqa: ANN001, D102
+                return None
+
+            def log_summary(self, payload):  # noqa: ANN001, D102
+                raise EvalServerRejection(EvalErrorCode.METRIC_NOT_REPORTED, missing_metrics=["f1"])
+
+            def log_sample(self, payload):  # noqa: ANN001, D102
+                return None
+
+            def finish(self, payload):  # noqa: ANN001, D102
+                return None
+
+        run = self._run(tmp_path, _SummaryRejected())
+        run.log(score=0.5, correct=1, incorrect=0)
+        with pytest.raises(EvalServerRejection):
+            run.flush()
+        assert [r.kind for r in run._queue.pending()] == ["summary"]

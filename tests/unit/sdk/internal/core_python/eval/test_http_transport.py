@@ -472,3 +472,26 @@ def test_seal_in_progress_is_retryable_not_terminal():
     assert rejection.retryable is True
     text = str(rejection)
     assert "FAILED" in text and "revision 1" in text and "replay" in text
+
+
+def test_the_same_body_at_400_and_at_502_means_different_things():
+    """同一个正文，**HTTP 状态**决定它是"确定拒绝"还是"结果未知"。
+
+    Server 在"House 回了错修订的 METRIC_NOT_REPORTED"时把它当成未知结果，回 502 但保留原 error
+    正文。若客户端只看正文，就会把"可能已经封上了"当成"确定没封上"——删掉该重放的记录，还会把
+    本地封口状态回退。所以 5xx + 业务码一律只报 `OUTCOME_UNKNOWN`（可重试），不做拒绝判定。
+    """
+    body = {"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 1}
+
+    at_400 = FakeSession([FakeResponse(400, dict(body))])
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(at_400).finish({"eval_id": "7" * 32, "revision": 1, "status": "FINISHED"})
+    assert excinfo.value.code is EvalErrorCode.METRIC_NOT_REPORTED
+    assert excinfo.value.retryable is False
+
+    at_502 = FakeSession([FakeResponse(502, dict(body))])
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(at_502).finish({"eval_id": "7" * 32, "revision": 1, "status": "FINISHED"})
+    assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN
+    assert excinfo.value.retryable is True
+    assert "METRIC_NOT_REPORTED" in str(excinfo.value)  # 上游原话仍然带出来
