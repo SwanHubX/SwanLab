@@ -1099,3 +1099,80 @@ class TestRejectedSealDoesNotBlockTheQueue:
         assert transport.finish_revisions == [1, 1]
         assert transport.samples == [(1, "accuracy"), (1, "f1")]
         assert run.pending == 0
+
+
+class TestServerTerminalStateWins:
+    """服务端对终态的回答是事实：本地状态要照它校正，迟到拒绝不能反过来改当前修订。"""
+
+    class _Conflict:
+        def __init__(self, current_status: str) -> None:
+            self.current_status = current_status
+            self.requested: list[str] = []
+
+        def create(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_summary(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_sample(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def finish(self, payload):  # noqa: ANN001, D102
+            self.requested.append(payload["status"])
+            raise EvalServerRejection(
+                EvalErrorCode.TERMINAL_STATE_CONFLICT,
+                current_status=self.current_status,
+                requested_status=payload["status"],
+            )
+
+    class _LateMissingMetric:
+        def create(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_summary(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def log_sample(self, payload):  # noqa: ANN001, D102
+            return None
+
+        def finish(self, payload):  # noqa: ANN001, D102
+            raise EvalServerRejection(EvalErrorCode.METRIC_NOT_REPORTED, missing_metrics=["f1"])
+
+    def _run(self, tmp_path, transport):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metrics=["accuracy", "f1"],
+            primary="accuracy",
+            state_dir=tmp_path,
+            transport=transport,
+        )
+
+    def test_conflict_adopts_the_server_status_instead_of_the_local_one(self, tmp_path):
+        transport = self._Conflict(current_status="FINISHED")
+        run = self._run(tmp_path, transport)
+        run.finish(status="FAILED")  # 本地先记成 FAILED
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        # 服务端说这个修订是 FINISHED：本地必须与它一致，而不是继续显示 FAILED
+        assert excinfo.value.current_status == "FINISHED"
+        assert run.state == "FINISHED"
+        assert run.revision_open is False
+        assert run.pending == 0  # 这条记录永远不可能成功，出队
+
+    def test_a_late_rejection_from_an_older_revision_does_not_touch_the_current_state(self, tmp_path):
+        run = self._run(tmp_path, self._LateMissingMetric())
+        # 造一条属于修订 1 的迟到 finish，而本地已经推进到修订 2、并按 2 封好了
+        run._queue.enqueue("finish", 1, {"status": "FINISHED", "complete": True})
+        run._revisions.adopt(2)
+        run._state = "FINISHED"
+
+        with pytest.raises(EvalServerRejection):
+            run.flush()
+
+        assert run.state == "FINISHED"  # 旧修订的拒绝说明不了当前修订
+        assert run.revision_open is False
