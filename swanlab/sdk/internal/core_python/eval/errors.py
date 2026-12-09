@@ -49,6 +49,9 @@ class EvalServerRejection(Exception):
     :param metrics: 服务端记录在案的声明集合（``EVAL_METRICS_IMMUTABLE`` 时给出，调用方照它改）
     :param primary_metric: 服务端记录在案的主指标（同上）
     :param missing_metrics: 本修订里已声明但还没有样本的指标（``METRIC_NOT_REPORTED`` 时给出）
+    :param current_status: 服务端该修订**实际**的终态（``TERMINAL_STATE_CONFLICT`` 时给出）：
+        调用方要照着它校正本地状态，而不是继续认为自己那个终态生效
+    :param requested_status: 本次请求想落成的终态（同上）
     :param retryable: 重放**同一条记录**是否还有出路：``DIGEST_MISMATCH``（内容冲突）、
         ``EVAL_METRICS_IMMUTABLE``（声明写死）、``TERMINAL_STATE_CONFLICT``（终态已落定）、
         ``METRIC_NOT_REPORTED``（缺数据，补报后是**新记录**而不是重放）都为 False；
@@ -63,6 +66,8 @@ class EvalServerRejection(Exception):
         metrics: list[str] | None = None,
         primary_metric: str | None = None,
         missing_metrics: list[str] | None = None,
+        current_status: str | None = None,
+        requested_status: str | None = None,
         message: str | None = None,
     ) -> None:
         self.code = code
@@ -70,6 +75,8 @@ class EvalServerRejection(Exception):
         self.metrics = metrics
         self.primary_metric = primary_metric
         self.missing_metrics = missing_metrics
+        self.current_status = current_status
+        self.requested_status = requested_status
         self.retryable = code not in (
             EvalErrorCode.DIGEST_MISMATCH,
             EvalErrorCode.EVAL_METRICS_IMMUTABLE,

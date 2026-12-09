@@ -167,6 +167,18 @@ class HttpEvalTransport:
                             and isinstance(body.get("primaryMetric"), str)
                             else None
                         ),
+                        current_status=(
+                            body.get("currentStatus")
+                            if preferred is EvalErrorCode.TERMINAL_STATE_CONFLICT
+                            and isinstance(body.get("currentStatus"), str)
+                            else None
+                        ),
+                        requested_status=(
+                            body.get("requestedStatus")
+                            if preferred is EvalErrorCode.TERMINAL_STATE_CONFLICT
+                            and isinstance(body.get("requestedStatus"), str)
+                            else None
+                        ),
                         message=message,
                     )
         raise RuntimeError(f"eval upload failed: HTTP {response.status_code} {message}")

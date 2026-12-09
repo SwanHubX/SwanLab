@@ -387,7 +387,16 @@ class EvalRun:
             )
 
     def finish(self, *, status: str = FINISHED) -> None:
-        """结束评测。已结束时重复调用是幂等的。"""
+        """结束评测。已结束时重复调用是幂等的。
+
+        封口可能被服务端拒绝，而拒绝之后本地状态以**服务端的事实**为准：
+
+        - 缺指标（``METRIC_NOT_REPORTED``）→ 本地回退到 ``RUNNING``、该修订重新打开，补报后可再封；
+        - 该修订已是另一个终态（``TERMINAL_STATE_CONFLICT``）→ 本地采纳服务端的终态，不再持有自己的；
+        - 相反终态的封口正在进行（``SEAL_IN_PROGRESS``）→ 可重试，本地状态不变。
+
+        跨进程续传见 :func:`swanlab.create_eval` 的"续传与恢复语义"：新修订要报齐全量指标。
+        """
         if status not in (FINISHED, FAILED):
             raise ValueError(f"status must be {FINISHED} or {FAILED}, got {status!r}")
         if self._state != RUNNING:
@@ -475,6 +484,10 @@ class EvalRun:
                 # 各种拒绝的处置不同：刷新水位 / 换修订 / 补数据 / 直接失败。除"这条记录永远不可能
                 # 成功"的那几种外，记录一律保留，由调用方按处置结果决定何时重放——flush() 不去猜
                 # 该不该改历史。
+                if rejection.code is EvalErrorCode.TERMINAL_STATE_CONFLICT and record.kind == "finish":
+                    # 服务端说这个修订已经是另一个终态：本地不能继续持有自己的那个。按服务端的
+                    # currentStatus 校正（"哪个终态生效"是服务端的事实，不是本地那句 finish()）。
+                    self._adopt_server_terminal_state(record.revision, rejection.current_status)
                 if rejection.code is EvalErrorCode.METRIC_NOT_REPORTED and record.kind == "finish":
                     # 封口因为"缺指标"被拒 = **这个修订没有封上**。本地要一起回退：状态回到 RUNNING、
                     # 修订重新打开，补报落回同一个修订；否则对象会停在 FINISHED（连补报都发不出去），
@@ -498,13 +511,28 @@ class EvalRun:
         两件事必须一起做。只改状态不改修订，补报就会开新修订；只改修订不改状态，``log_sample``
         连调用都会被"已经 FINISHED"挡下——用户明明什么都没封上，却已经动不了了。
 
-        只在它仍是本地最新修订时重开：更早的修订已经无法写入（水位只前进）。
+        **先看修订号再动状态**：迟到的拒绝属于更早的修订，它说明不了"我现在这个修订"有没有封上，
+        拿它把当前状态改回 RUNNING 会把一个已经封好的修订说成还在跑。
         """
-        self._state = RUNNING
         if revision != self._revisions.last_revision:
             return
+        self._state = RUNNING
         self._current_revision = revision
         self._revision_open = True
+
+    def _adopt_server_terminal_state(self, revision: int, status: Optional[str]) -> None:
+        """服务端说该修订已是另一个终态时，把本地状态校正成**服务端的**那个。
+
+        同样的修订号前提：服务端对 ``revision`` 的回答只对那个修订有效。同修订的终态必须与
+        服务端一致——否则对象对外显示 FAILED，而库里是 FINISHED，读回与本地各说一套。
+        """
+        if revision != self._revisions.last_revision:
+            return
+        if status not in (FINISHED, FAILED):
+            return
+        self._state = status
+        self._current_revision = revision
+        self._revision_open = False
 
     @property
     def state(self) -> str:
