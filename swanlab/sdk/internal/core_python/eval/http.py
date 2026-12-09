@@ -134,6 +134,9 @@ class HttpEvalTransport:
             "scoringRuleRef": payload["scoring_rule"],
             "metricId": payload["metric"],
         }
+        # 多指标：同时给出声明的集合（服务端以 metricIds 建立 EvalMetric 子表），单指标时不发。
+        if payload.get("metrics") and len(payload["metrics"]) > 1:
+            body["metricIds"] = list(payload["metrics"])
         # 空值**不发**而不是发 null：服务端用 Joi，`J.string()` 收到显式 null 会 400
         # （"datasetKey must be a string"），而缺省键才是"没给"。
         if payload.get("dataset_key"):

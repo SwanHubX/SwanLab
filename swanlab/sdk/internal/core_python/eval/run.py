@@ -40,7 +40,8 @@ class EvalRun:
         dataset: str,
         dataset_version: str,
         scoring_rule: str,
-        metric: str,
+        metric: Optional[str] = None,
+        metrics: Optional[list[str]] = None,
         checkpoint: Optional[Union[str, dict[str, Any]]] = None,
         total_samples: Optional[int] = None,
         dataset_key: Optional[str] = None,
@@ -53,7 +54,17 @@ class EvalRun:
             raise ValueError(f"step must be a non-negative int, got {step!r}")
         if not dataset:
             raise ValueError("dataset must not be empty")
-        ensure_metric_id(metric)
+        # 一次评估可以声明多个指标（修订仍是 eval 级：多指标只是同一修订里 metric 不同的行）。
+        # `metric` 是单指标的糖，与 `metrics` 二选一。
+        if metric is not None and metrics is not None:
+            raise ValueError("pass either metric= or metrics=, not both")
+        declared = list(metrics) if metrics is not None else ([metric] if metric is not None else [])
+        if not declared:
+            raise ValueError("one of metric= or metrics= is required")
+        if len(set(declared)) != len(declared):
+            raise ValueError(f"metrics contains duplicates: {declared}")
+        for _m in declared:
+            ensure_metric_id(_m)
         ensure_scoring_rule_ref(scoring_rule)
         if total_samples is not None and (not isinstance(total_samples, int) or total_samples < 0):
             raise ValueError(f"total_samples must be a non-negative int, got {total_samples!r}")
@@ -68,7 +79,9 @@ class EvalRun:
         self.dataset_version = ensure_normalized_version(dataset_version)
         self.dataset = dataset
         self.scoring_rule = scoring_rule
-        self.metric = metric
+        self.metrics = tuple(declared)
+        #: 默认指标：`log()` / `log_sample()` 不指定 metric 时用它
+        self.metric = declared[0]
         self.run_id = run_id
         self.step = step
         self.checkpoint = checkpoint
@@ -115,6 +128,7 @@ class EvalRun:
             "dataset_version": self.dataset_version,
             "scoring_rule": self.scoring_rule,
             "metric": self.metric,
+            "metrics": list(self.metrics),
             "checkpoint": self.checkpoint,
             "total_samples": self.total_samples,
         }
@@ -132,10 +146,19 @@ class EvalRun:
             self._revision_open = True
         return self._current_revision
 
+    def _resolve_metric(self, metric: Optional[str]) -> str:
+        """把一次上报的 metric 解析成声明集合里的那个；未声明即拒绝。"""
+        if metric is None:
+            return self.metric
+        if metric not in self.metrics:
+            raise ValueError(f"metric {metric!r} was not declared for this evaluation (declared: {list(self.metrics)})")
+        return metric
+
     def log(
         self,
         *,
         score: float,
+        metric: Optional[str] = None,
         correct: int = 0,
         incorrect: int = 0,
         failed: int = 0,
@@ -163,6 +186,7 @@ class EvalRun:
                 raise ValueError(f"{name} must be a non-negative int, got {value!r}")
         total = correct + incorrect
         reported = correct + incorrect + failed + unjudged
+        resolved_metric = self._resolve_metric(metric)
         if self.total_samples is not None and reported > self.total_samples:
             raise ValueError(
                 f"reported ({reported}) exceeds the declared total_samples ({self.total_samples}); "
@@ -174,6 +198,7 @@ class EvalRun:
             revision,
             {
                 "score": score,
+                "metric": resolved_metric,
                 "correct": correct,
                 "incorrect": incorrect,
                 "failed": failed,
@@ -199,6 +224,7 @@ class EvalRun:
         *,
         sample_id: str,
         value: Optional[float] = None,
+        metric: Optional[str] = None,
         judged: Optional[str] = None,
         output: Optional[str] = None,
         reason: Optional[str] = None,
@@ -217,6 +243,7 @@ class EvalRun:
         ====================  =========  ==============================================
         """
         self._ensure_running("log_sample")
+        resolved_metric = self._resolve_metric(metric)
         self._validate_sample_shape(sample_id, value, judged)
         self._validate_free_text(sample_id, output=output, reason=reason)
         self._samples.register(sample_id)
@@ -227,7 +254,7 @@ class EvalRun:
             revision,
             {
                 "sample_id": sample_id,
-                "metric": self.metric,
+                "metric": resolved_metric,
                 "value": value,
                 "judged": judged,
                 # output/reason 先留在本地记录里（它们对排查有用），但**当前服务端 schema 不收**：
