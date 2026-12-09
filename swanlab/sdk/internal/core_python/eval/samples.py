@@ -38,6 +38,10 @@ class SampleRegistry:
         self._seen.add(sample_id)
         return sample_id
 
+    def adopt(self, sample_id: str) -> None:
+        """把"已经上报过"的 sample_id 放回集合（续传时从队列回填用，不校验格式）。"""
+        self._seen.add(sample_id)
+
     def __contains__(self, sample_id: object) -> bool:
         return sample_id in self._seen
 

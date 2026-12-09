@@ -547,3 +547,63 @@ class TestTruncatedQueueFile:
         path.write_text("\n".join(lines) + "\n")
         with pytest.raises(json.JSONDecodeError):
             queue.pending()
+
+
+class TestReviewFindings:
+    """整树复核提出的两条：drain 的 ack 语义、以及续传后的 sample 查重。"""
+
+    def _run(self, tmp_path):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=RecordingTransport(),
+        )
+
+    def test_rejection_removes_already_sent_records(self, tmp_path):
+        """send 抛 EvalServerRejection 时，已成功的记录必须出队，否则会被反复重发。"""
+        from swanlab.sdk.internal.core_python.eval import EvalErrorCode, EvalServerRejection
+
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", correct=True)
+        run.log_sample(sample_id="q_2", correct=True)
+        run.log(score=0.5, correct=2, total=2)
+        before = len(run._queue.pending())
+        assert before == 4  # create + 2 samples + summary
+
+        class Boom(RecordingTransport):
+            def log_summary(self, payload):
+                raise EvalServerRejection(EvalErrorCode.REVISION_CLOSED)
+
+        run._transport = Boom()
+        with pytest.raises(EvalServerRejection):
+            run.flush()
+
+        # create + 2 samples 已成功 → 只剩被拒的那条 summary
+        remaining = run._queue.pending()
+        assert [r.kind for r in remaining] == ["summary"]
+
+    def test_sample_dedupe_survives_reattach(self, tmp_path):
+        """续传时同一 sample_id 仍应被拒绝（否则到 House 撞同一行键）。"""
+        first = self._run(tmp_path)
+        first.log_sample(sample_id="q_1", correct=True)
+        first.finish()
+
+        # 必须是同一个 evalId 才是"续传"——否则是两个评测，各有各的队列
+        again = EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            eval_id=first.eval_id,
+            transport=RecordingTransport(),
+        )
+        with pytest.raises(ValueError, match="duplicate sample_id"):
+            again.log_sample(sample_id="q_1", correct=False)

@@ -86,6 +86,14 @@ class EvalRun:
         self._queue = EvalQueue(base / "queue", self.eval_id)
         self._revisions = RevisionCounter(base / "revisions" / f"{self.eval_id}.json", self.eval_id)
 
+        # 续传：把队列里已登记的 sample_id 回填进去。否则重启后同一 sample_id 在本地能过，
+        # 到 House 却撞上同一 (evalId, sampleId, metric, revision) 的键。
+        for _record in self._queue.pending():
+            if _record.kind == "sample":
+                _sid = _record.payload.get("sample_id")
+                if isinstance(_sid, str):
+                    self._samples.adopt(_sid)
+
         # 复用一个既有评测（同一 evalId 再来一次，例如进程重启后续传）时，不再重复入队 create：
         # 创建在服务端本就幂等，但重复入队会让队列里出现两条 create，且掩盖"这是续传"这件事。
         if not self._queue.pending() and self._revisions.last_revision == 0:
