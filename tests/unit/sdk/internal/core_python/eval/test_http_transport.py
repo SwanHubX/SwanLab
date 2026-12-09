@@ -365,3 +365,36 @@ def test_house_style_error_body_surfaces_the_missing_metrics():
     text = str(excinfo.value)
     assert "METRIC_NOT_REPORTED" in text
     assert "f1" in text
+
+
+def test_immutable_declaration_is_typed_and_carries_the_stored_set():
+    """409 ``EVAL_METRICS_IMMUTABLE``：声明集合是写一次的，重放没有出路。
+
+    它是终态拒绝而不是可重试冲突——同一 (evalId, 集合) 再发多少次都是同一个 409，只有调用方
+    改声明才前进。所以必须抛出带码的拒绝并带上服务端记录在案的集合；文案也不能把「库里存着
+    什么」说成「你漏报了什么」。
+    """
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {
+                    "status": 409,
+                    "message": "同一 evalId 已用另一组指标声明创建过",
+                    "code": "EVAL_METRICS_IMMUTABLE",
+                    "metrics": ["accuracy", "f1"],
+                    "primaryMetric": "accuracy",
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).create(create_payload(metrics=["f1"], primary_metric="f1"))
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.EVAL_METRICS_IMMUTABLE
+    assert rejection.retryable is False
+    assert rejection.metrics == ["accuracy", "f1"]
+    assert rejection.primary_metric == "accuracy"
+    text = str(rejection)
+    assert "accuracy" in text and "f1" in text
+    assert "missing metrics" not in text
