@@ -42,6 +42,7 @@ class EvalRun:
         scoring_rule: str,
         metric: Optional[str] = None,
         metrics: Optional[list[str]] = None,
+        primary: Optional[str] = None,
         checkpoint: Optional[Union[str, dict[str, Any]]] = None,
         total_samples: Optional[int] = None,
         dataset_key: Optional[str] = None,
@@ -68,6 +69,19 @@ class EvalRun:
             raise ValueError(f"metrics contains duplicates: {declared}")
         for _m in declared:
             ensure_metric_id(_m)
+
+        # 主指标是**显式字段**，不是位置约定：多指标必须给，单指标可省（无歧义）。
+        # 多指标时"取第一个"等于把位置语义偷偷塞回来，而改数组顺序是不会报错的。
+        if primary is None:
+            if len(declared) > 1:
+                raise ValueError(
+                    f"primary= is required when declaring multiple metrics {declared}; "
+                    "the primary metric decides what the list page shows and what log() "
+                    "reports to by default, and it must not be implied by array order"
+                )
+            primary = declared[0]
+        elif primary not in declared:
+            raise ValueError(f"primary {primary!r} is not among the declared metrics {declared}")
         ensure_scoring_rule_ref(scoring_rule)
         if total_samples is not None and (not isinstance(total_samples, int) or total_samples < 0):
             raise ValueError(f"total_samples must be a non-negative int, got {total_samples!r}")
@@ -83,8 +97,10 @@ class EvalRun:
         self.dataset = dataset
         self.scoring_rule = scoring_rule
         self.metrics = tuple(declared)
-        #: 默认指标：`log()` / `log_sample()` 不指定 metric 时用它
-        self.metric = declared[0]
+        #: 主指标（显式声明）：列表页展示它、列表排序按它、`log()` 不指定 metric 时用它
+        self.primary = primary
+        #: 默认上报目标 = 主指标
+        self.metric = primary
         self.run_id = run_id
         self.step = step
         self.checkpoint = checkpoint
@@ -132,6 +148,7 @@ class EvalRun:
             "scoring_rule": self.scoring_rule,
             "metric": self.metric,
             "metrics": list(self.metrics),
+            "primary_metric": self.primary,
             "checkpoint": self.checkpoint,
             "total_samples": self.total_samples,
         }

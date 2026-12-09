@@ -812,14 +812,14 @@ class TestMultiMetric:
         )
 
     def test_metrics_list_declares_the_set_and_first_is_default(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
         assert run.metrics == ("accuracy", "f1")
         assert run.metric == "accuracy"
         create = [r for r in run._queue.pending() if r.kind == "create"][0]
         assert create.payload["metrics"] == ["accuracy", "f1"]
 
     def test_log_and_log_sample_can_target_any_declared_metric(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
         run.log(score=0.8, metric="f1", correct=8, incorrect=2)
         run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="f1")
         recs = run._queue.pending()
@@ -827,7 +827,7 @@ class TestMultiMetric:
         assert [r.payload["metric"] for r in recs if r.kind == "sample"] == ["f1"]
 
     def test_undeclared_metric_is_rejected(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy"])
+        run = self._run(tmp_path, metrics=["accuracy"], primary="accuracy")
         with pytest.raises(ValueError, match="was not declared"):
             run.log(score=0.5, metric="f1")
         with pytest.raises(ValueError, match="was not declared"):
@@ -835,7 +835,7 @@ class TestMultiMetric:
 
     def test_metric_and_metrics_are_mutually_exclusive(self, tmp_path):
         with pytest.raises(ValueError, match="not both"):
-            self._run(tmp_path, metric="accuracy", metrics=["accuracy"])
+            self._run(tmp_path, metric="accuracy", metrics=["accuracy"], primary="accuracy")
 
     def test_one_of_them_is_required(self, tmp_path):
         with pytest.raises(ValueError, match="required"):
@@ -843,21 +843,20 @@ class TestMultiMetric:
 
     def test_duplicate_metrics_are_rejected(self, tmp_path):
         with pytest.raises(ValueError, match="duplicates"):
-            self._run(tmp_path, metrics=["accuracy", "accuracy"])
+            self._run(tmp_path, metrics=["accuracy", "accuracy"], primary="accuracy")
 
     def test_revision_stays_eval_level_across_metrics(self, tmp_path):
         """A 定案：两个指标的上报落在同一个修订里，不是各开一个。"""
-        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
         rev_a = run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="accuracy")
         rev_b = run.log_sample(sample_id="q_2", value=0.5, judged="correct", metric="f1")
         assert rev_a == rev_b
 
 
-class TestDefaultMetric:
-    """`log()` / `log_sample()` 不给 metric 时，落在"第一个声明的指标"上。
+class TestPrimaryMetricIsExplicit:
+    """主指标是显式字段（`primary=`），不是位置约定。
 
-    注意：这是**上报便利默认**，不是"主指标"的契约——主指标由更上一层的定案决定
-    （顺序语义 vs 显式 `primaryMetric`），两种定案下"默认取第一个"都成立。
+    多指标时必须给、且必须是成员；单指标可省。`log()` 不指定 metric 时记到主指标。
     """
 
     def _run(self, tmp_path, **kw):
@@ -872,14 +871,27 @@ class TestDefaultMetric:
             **kw,
         )
 
-    def test_first_declared_metric_is_the_default_target(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy", "f1"])
-        assert run.metric == "accuracy"  # 默认上报目标（不是"主指标"的契约）
+    def test_explicit_primary_is_the_default_target(self, tmp_path):
+        run = self._run(tmp_path, metrics=["f1", "accuracy"], primary="accuracy")
+        assert run.primary == "accuracy"
+        assert run.metric == "accuracy"  # 默认上报目标 = 主指标（与数组顺序无关）
         create = [r for r in run._queue.pending() if r.kind == "create"][0]
-        assert create.payload["metrics"][0] == "accuracy"  # 顺序原样发出
+        assert create.payload["primary_metric"] == "accuracy"
 
-    def test_default_report_uses_the_first_declared_metric(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy", "f1"])
+    def test_multi_metric_without_primary_is_rejected(self, tmp_path):
+        with pytest.raises(ValueError, match="primary= is required"):
+            self._run(tmp_path, metrics=["accuracy", "f1"])
+
+    def test_primary_must_be_declared(self, tmp_path):
+        with pytest.raises(ValueError, match="not among the declared"):
+            self._run(tmp_path, metrics=["accuracy", "f1"], primary="recall")
+
+    def test_single_metric_needs_no_primary(self, tmp_path):
+        run = self._run(tmp_path, metric="accuracy")
+        assert run.primary == "accuracy"
+
+    def test_default_report_goes_to_the_primary_not_the_first(self, tmp_path):
+        run = self._run(tmp_path, metrics=["f1", "accuracy"], primary="accuracy")
         run.log_sample(sample_id="q_1", value=0.5, judged="correct")  # 不给 metric
         sample = [r for r in run._queue.pending() if r.kind == "sample"][0]
-        assert sample.payload["metric"] == "accuracy"
+        assert sample.payload["metric"] == "accuracy"  # 主指标，不是数组第一个
