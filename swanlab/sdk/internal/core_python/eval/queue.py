@@ -124,12 +124,16 @@ class EvalQueue:
         """按顺序重放；``send`` 返回 True 才丢弃该条，返回 False 立即停止并保留现场。"""
         remaining = self.pending()
         sent: list[QueueRecord] = []
-        for record in remaining:
-            if not send(record):
-                break
-            sent.append(record)
-        left = [r for r in remaining[len(sent) :]]
-        self._rewrite(left)
+        try:
+            for record in remaining:
+                if not send(record):
+                    break
+                sent.append(record)
+        finally:
+            # 无论正常结束、被 send 返回 False 打断，还是 send 抛出（如 EvalServerRejection），
+            # 都必须把"还没成功的记录"落回盘上：已成功发送的要从队列移除，否则会被反复重发。
+            left = list(remaining[len(sent) :])
+            self._rewrite(left)
         return iter(sent)
 
     def _rewrite(self, records: Iterable[QueueRecord]) -> None:
