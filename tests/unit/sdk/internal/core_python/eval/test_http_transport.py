@@ -333,3 +333,18 @@ def test_empty_output_is_sent_not_swallowed():
     sample = session.calls[0][1]["samples"][0]
     assert sample["output"] == ""
     assert sample["reason"] == ""
+
+
+def test_multi_metric_is_refused_rather_than_silently_truncated():
+    """服务端一步评估只认一个指标；只发第一个会把多指标静默降级，所以这里必须报错。"""
+    session = FakeSession()
+    with pytest.raises(NotImplementedError, match="multi-metric evaluations are not supported"):
+        transport(session).create(create_payload(metrics=["accuracy", "f1"]))
+
+
+def test_single_metric_still_sends_metric_id_only():
+    session = FakeSession()
+    transport(session).create(create_payload(metrics=["accuracy"]))
+    body = session.calls[0][1]
+    assert body["metricId"] == "accuracy"
+    assert "metricIds" not in body
