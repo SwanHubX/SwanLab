@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Any, Optional, Union
 
-from .errors import EvalServerRejection
+from .errors import EvalErrorCode, EvalServerRejection
 from .ids import is_valid_eval_id, is_valid_manifest_digest, new_eval_id
 from .queue import EvalQueue, QueueRecord
 from .refs import ensure_metric_id, ensure_scoring_rule_ref
@@ -446,10 +446,15 @@ class EvalRun:
         self._revision_open = False
         return self._open_revision()
 
+    #: 这些拒绝说明"这条记录本身永远不会成功"：内容不变，重放多少次都是同一个答复。
+    #: 留在队首会把它后面的记录（包括用来补数据的那条）全部挡住，所以让它出队；拒绝照样抛给调用方。
+    DEAD_REJECTIONS = (EvalErrorCode.METRIC_NOT_REPORTED, EvalErrorCode.TERMINAL_STATE_CONFLICT)
+
     def flush(self) -> int:
         """按序重放队列，返回成功发送的条数。
 
         发送函数返回 False（例如网络错误）时立即停止，剩余记录原样留在盘上。
+        被 :attr:`DEAD_REJECTIONS` 拒绝的那一条会出队（它永远不可能成功），其余保留。
         """
         sent = 0
 
@@ -467,16 +472,39 @@ class EvalRun:
                 # 只把"网络类失败"当作可重试：记录保留，下次重放同一条。
                 return False
             except EvalServerRejection as rejection:
-                # 三种拒绝的处置不同：刷新水位 / 换修订 / 直接失败。记录一律保留，由调用方按
-                # 处置结果决定何时重放——flush() 自己不去猜该不该改历史。
+                # 各种拒绝的处置不同：刷新水位 / 换修订 / 补数据 / 直接失败。除"这条记录永远不可能
+                # 成功"的那几种外，记录一律保留，由调用方按处置结果决定何时重放——flush() 不去猜
+                # 该不该改历史。
+                if rejection.code is EvalErrorCode.METRIC_NOT_REPORTED and record.kind == "finish":
+                    # 封口因为"缺指标"被拒 = **这个修订没有封上**。本地要一起回退：状态回到 RUNNING、
+                    # 修订重新打开，补报落回同一个修订；否则对象会停在 FINISHED（连补报都发不出去），
+                    # 或者补报开一个新修订、新修订只带着补报的那一个指标，同样封不上。
+                    self._undo_rejected_seal(record.revision)
                 raise rejection
             # 其它异常（例如路由尚未实现）是配置/编程错误，必须让调用方看见，
             # 不能被"0 条已发送"悄悄吞掉；此时记录同样保留在盘上。
             sent += 1
             return True
 
-        list(self._queue.drain(send))
+        list(self._queue.drain(send, drop_dead=self._is_dead_rejection))
         return sent
+
+    def _is_dead_rejection(self, exc: BaseException) -> bool:
+        return isinstance(exc, EvalServerRejection) and exc.code in self.DEAD_REJECTIONS
+
+    def _undo_rejected_seal(self, revision: int) -> None:
+        """撤销一次被服务端拒绝的封口：状态回到 ``RUNNING``，并把这个修订重新打开。
+
+        两件事必须一起做。只改状态不改修订，补报就会开新修订；只改修订不改状态，``log_sample``
+        连调用都会被"已经 FINISHED"挡下——用户明明什么都没封上，却已经动不了了。
+
+        只在它仍是本地最新修订时重开：更早的修订已经无法写入（水位只前进）。
+        """
+        self._state = RUNNING
+        if revision != self._revisions.last_revision:
+            return
+        self._current_revision = revision
+        self._revision_open = True
 
     @property
     def state(self) -> str:
