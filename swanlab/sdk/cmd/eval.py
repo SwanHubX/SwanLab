@@ -46,7 +46,9 @@ def create_eval(
     dataset: str,
     dataset_version: str,
     scoring_rule: str,
-    metric: str,
+    metric: Optional[str] = None,
+    metrics: Optional[list[str]] = None,
+    primary: Optional[str] = None,
     checkpoint: Optional[str] = None,
     total_samples: Optional[int] = None,
     run: Any = None,
@@ -60,7 +62,11 @@ def create_eval(
     :param dataset: 项目内数据集名
     :param dataset_version: 不可变版本串，必须已归一化（SDK 不做静默改写）
     :param scoring_rule: 计分规则引用，形如 ``exact_match@v1``
-    :param metric: 指标名（与 ``Series.key`` 规则一致）
+    :param metric: 指标名（与 ``Series.key`` 规则一致）；单指标时用它
+    :param metrics: 声明多个指标；与 ``metric`` 二选一
+    :param primary: 主指标。**多指标时必填**、且必须是 ``metrics`` 的成员；单指标时可省
+        （唯一那个即主指标）。主指标决定列表页展示哪个指标、列表排序按哪个，
+        以及 ``log()`` 不指定 metric 时记到哪个——所以它必须是显式字段，不能靠数组顺序
     :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
     :param total_samples: 目标题数（可选）
     :param run: 显式指定 run；省略时使用当前 run
@@ -89,6 +95,8 @@ def create_eval(
         dataset_version=dataset_version,
         scoring_rule=scoring_rule,
         metric=metric,
+        metrics=metrics,
+        primary=primary,
         checkpoint=checkpoint,
         total_samples=total_samples,
         eval_id=eval_id,
