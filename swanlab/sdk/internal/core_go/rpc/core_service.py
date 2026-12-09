@@ -44,6 +44,7 @@ from swanlab.sdk.internal.core_go.config import (
     RUN_START_TIMEOUT,
     STATS_TIMEOUT,
     TEARDOWN_TIMEOUT,
+    UPSERT_SAVES_TIMEOUT,
     UPSERT_TIMEOUT,
     CoreGoError,
     ReasonCode,
@@ -161,7 +162,7 @@ class CoreServiceRpc:
             _UPSERT_SAVES_PATH,
             UpsertSavesRequest(saves=saves, session_id=session_id),
             Empty,
-            timeout=UPSERT_TIMEOUT,
+            timeout=UPSERT_SAVES_TIMEOUT,
         )
 
     def deliver_run_finish(

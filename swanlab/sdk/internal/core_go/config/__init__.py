@@ -37,6 +37,7 @@ from .constants import (
     STDERR_TAIL_BYTES,
     TEARDOWN_TIMEOUT,
     TERMINATE_TIMEOUT,
+    UPSERT_SAVES_TIMEOUT,
     UPSERT_TIMEOUT,
     WAIT_TIMEOUT,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "STDERR_TAIL_BYTES",
     "TEARDOWN_TIMEOUT",
     "TERMINATE_TIMEOUT",
+    "UPSERT_SAVES_TIMEOUT",
     "UPSERT_TIMEOUT",
     "WAIT_TIMEOUT",
     "CoreGoError",

@@ -31,6 +31,7 @@ from swanlab.sdk.internal.core_go.config import (
     RUN_FINISH_TIMEOUT,
     RUN_START_TIMEOUT,
     STATS_TIMEOUT,
+    UPSERT_SAVES_TIMEOUT,
     UPSERT_TIMEOUT,
     CoreGoError,
     ReasonCode,
@@ -203,6 +204,7 @@ def test_method_timeouts_match_semantics(service):
 
     client.deliver_run_start(DeliverRunStartRequest())
     client.upsert_scalars([], "s-1")
+    client.upsert_saves([], "s-1")
     client.deliver_run_finish(DeliverRunFinishRequest(), "s-1")
     client.get_operation_stats("s-1")
     client.confirm_run_finish("s-1")
@@ -210,6 +212,7 @@ def test_method_timeouts_match_semantics(service):
     timeouts = {path: timeout for path, _, _, timeout in channel.calls}
     assert timeouts["/swanlab.grpc.core.v1.CoreService/DeliverRunStart"] == RUN_START_TIMEOUT
     assert timeouts["/swanlab.grpc.core.v1.CoreService/UpsertScalars"] == UPSERT_TIMEOUT
+    assert timeouts["/swanlab.grpc.core.v1.CoreService/UpsertSaves"] == UPSERT_SAVES_TIMEOUT
     assert timeouts["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] == RUN_FINISH_TIMEOUT
     assert timeouts["/swanlab.grpc.core.v1.CoreService/GetOperationStats"] == STATS_TIMEOUT
     assert timeouts["/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"] == CONFIRM_TIMEOUT

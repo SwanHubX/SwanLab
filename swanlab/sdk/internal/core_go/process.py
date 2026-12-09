@@ -131,7 +131,7 @@ def spawn_core(
         raise CoreGoError(
             Stage.SPAWN,
             ReasonCode.SPAWN_FAILED,
-            f"failed to spawn core: {exc}",
+            f"failed to spawn core: {exc}; set SWANLAB_REQUIRE=core_python to fall back to the built-in Python core",
             detail=stderr_tail(lease),
             cause=exc,
         ) from exc

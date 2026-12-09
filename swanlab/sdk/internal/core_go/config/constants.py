@@ -37,6 +37,7 @@ __all__ = [
     "RPC_TIMEOUT",
     "RUN_START_TIMEOUT",
     "UPSERT_TIMEOUT",
+    "UPSERT_SAVES_TIMEOUT",
     "RUN_FINISH_TIMEOUT",
     "STATS_TIMEOUT",
     "CONFIRM_TIMEOUT",
@@ -95,6 +96,9 @@ RPC_TIMEOUT = 10.0
 RUN_START_TIMEOUT = 30.0
 # Upsert：数据面单批转发，失败交给 consumer 重试。
 UPSERT_TIMEOUT = 5.0
+# UpsertSaves：不支持软链接的文件系统（SMB/CIFS、无开发者模式的 Windows）会退化为整文件拷贝，
+# 给更宽松的超时避免大文件拷贝反复触发 DEADLINE_EXCEEDED 重试。
+UPSERT_SAVES_TIMEOUT = 60.0
 # DeliverRunFinish：只提交终态，不等待上传排空。
 RUN_FINISH_TIMEOUT = 15.0
 # GetOperationStats：finish 阶段高频轮询，超时必须短。

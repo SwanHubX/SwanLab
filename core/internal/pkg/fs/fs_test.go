@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -167,11 +168,12 @@ func TestWriteAtomic(t *testing.T) {
 		t.Fatalf("ReadFile v2 = (%q, %v), want v2", got, err)
 	}
 
-	failWrite := func(fp *os.File, data []byte) error {
+	failOps := defaultAtomicOps(false)
+	failOps.write = func(fp *os.File, data []byte) error {
 		_, _ = fp.Write(data[:len(data)/2])
 		return errors.New("injected write failure")
 	}
-	if err = writeAtomic(path, []byte("v3-partial"), 0o644, true, failWrite); err == nil {
+	if err = writeAtomic(path, []byte("v3-partial"), 0o644, true, failOps); err == nil {
 		t.Fatal("writeAtomic with failing writer must return error")
 	}
 	after, err := os.ReadFile(path)
@@ -184,5 +186,60 @@ func TestWriteAtomic(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "state.json" {
 		t.Fatalf("unexpected temp files left in %s: %v", dir, entries)
+	}
+}
+
+func TestWriteAtomicBestEffortPermAndSyncFallback(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "checkpoint.json")
+
+	// bestEffortPerm=true 时，chmod 返回权限/不支持错误应降级放行（SMB/NFS root_squash/FUSE）。
+	for _, chmodErr := range []error{os.ErrPermission, errors.ErrUnsupported, syscall.EINVAL} {
+		ops := defaultAtomicOps(true)
+		ops.chmod = func(string, os.FileMode) error { return chmodErr }
+		if err := writeAtomic(path, []byte("ok-chmod"), 0o644, false, ops); err != nil {
+			t.Fatalf("bestEffortPerm should ignore chmod %v, got: %v", chmodErr, err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || string(got) != "ok-chmod" {
+			t.Fatalf("ReadFile = (%q, %v), want ok-chmod", got, err)
+		}
+	}
+
+	// bestEffortPerm=true 时，非权限类硬错误（如 EIO）仍应报错，不得吞掉。
+	ioOps := defaultAtomicOps(true)
+	ioOps.chmod = func(string, os.FileMode) error { return syscall.EIO }
+	if err := writeAtomic(path, []byte("should-fail"), 0o644, false, ioOps); err == nil {
+		t.Fatal("bestEffortPerm must not ignore EIO from chmod")
+	}
+
+	// 严格模式（WriteAtomic，用于 port-file 等 0600 文件）下 chmod 失败必须报错。
+	strictOps := defaultAtomicOps(false)
+	strictOps.chmod = func(string, os.FileMode) error { return os.ErrPermission }
+	if err := writeAtomic(path, []byte("strict-fail"), 0o600, false, strictOps); err == nil {
+		t.Fatal("strict WriteAtomic must fail on chmod permission error")
+	}
+
+	// 不支持 fsync 的文件系统（EINVAL/ErrUnsupported）应放行；真实 I/O 错误（EIO）必须报错。
+	for _, syncErr := range []error{errors.ErrUnsupported, syscall.EINVAL} {
+		ops := defaultAtomicOps(false)
+		ops.sync = func(*os.File) error { return syncErr }
+		if err := writeAtomic(path, []byte("ok-sync"), 0o644, true, ops); err != nil {
+			t.Fatalf("WriteAtomic should ignore unsupported sync %v, got: %v", syncErr, err)
+		}
+	}
+	syncIOOps := defaultAtomicOps(false)
+	syncIOOps.sync = func(*os.File) error { return syscall.EIO }
+	if err := writeAtomic(path, []byte("sync-io-fail"), 0o644, true, syncIOOps); err == nil {
+		t.Fatal("WriteAtomic must fail on sync EIO")
+	}
+
+	// 公开入口冒烟验证。
+	if err := WriteAtomicBestEffortPerm(path, []byte("public-ok"), 0o644, true); err != nil {
+		t.Fatalf("WriteAtomicBestEffortPerm: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != "public-ok" {
+		t.Fatalf("ReadFile = (%q, %v), want public-ok", got, err)
 	}
 }

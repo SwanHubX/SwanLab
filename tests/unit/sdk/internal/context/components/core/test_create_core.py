@@ -261,6 +261,25 @@ class TestDetachIgnoredForCorePython:
         assert "detach" not in warnings[0]
 
 
+def test_non_executable_binary_falls_back_to_core_python_and_warns_once(monkeypatch, tmp_path):
+    """二进制存在但不可执行（如 noexec 或无 +x 的 SMB 挂载）时，回退 CorePython 并告警一次。"""
+    helper.set_core_impl(CoreEnum.CORE)
+    binary = _write_binary(tmp_path / "swanlab-core")
+    monkeypatch.delenv("SWANLAB_CORE_BINARY", raising=False)
+    monkeypatch.setattr(runtime_module, "_PACKAGED_BINARY", binary)
+    monkeypatch.setattr(runtime_module.os, "access", lambda path, mode: False)
+    warnings = _capture_warnings(monkeypatch)
+
+    first = core_factory.create_core(_ctx("online"))
+    second = core_factory.create_core(_ctx("offline"))
+
+    assert isinstance(first, CorePython)
+    assert isinstance(second, CorePython)
+    assert len(warnings) == 1
+    assert "not executable" in warnings[0]
+    assert "falling back" in warnings[0]
+
+
 class TestLogDirRouting:
     """Owner Mode 下非 disabled/skip_store 写入 run debug_dir，其余情况交由 CoreLauncher 兜底或跳过。"""
 

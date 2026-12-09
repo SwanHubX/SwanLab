@@ -177,6 +177,7 @@ def test_windows_user_segment_matches_go_contract(env, expected):
 
 def _write_binary(path: Path) -> Path:
     path.write_text("#!/bin/sh\n")
+    path.chmod(0o755)
     return path
 
 
@@ -216,6 +217,21 @@ def test_locate_missing_packaged_binary_raises(monkeypatch, tmp_path):
 
     assert caught.value.reason is ReasonCode.BINARY_NOT_FOUND
     assert "platform wheel" in caught.value.message
+
+
+def test_locate_non_executable_binary_raises(monkeypatch, tmp_path):
+    """二进制所在盘为 noexec 或缺失 +x 权限时，locate_core_binary 应报错以便回退 CorePython。"""
+    packaged = _write_binary(tmp_path / "swanlab-core")
+    monkeypatch.delenv(CORE_BINARY_ENV, raising=False)
+    monkeypatch.setattr(runtime_module, "_PACKAGED_BINARY", packaged)
+    monkeypatch.setattr(runtime_module.os, "access", lambda path, mode: False)
+
+    with pytest.raises(CoreGoError) as caught:
+        locate_core_binary()
+
+    assert caught.value.stage is Stage.SPAWN
+    assert caught.value.reason is ReasonCode.SPAWN_FAILED
+    assert "not executable" in caught.value.message
 
 
 def test_packaged_binary_points_into_swanlab_bin():
