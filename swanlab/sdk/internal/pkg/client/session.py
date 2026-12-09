@@ -9,7 +9,7 @@
 import contextvars
 import copy
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from requests import Session
 from requests.adapters import HTTPAdapter
@@ -27,6 +27,8 @@ TRACE_ID = "swanlab.client"
 # 保留 2 次重试（最多 3 次请求）覆盖瞬时抖动，仍低于会话默认的 5 次，避免 Cloud 不可用时 init 阻塞过久。
 # 注意：启动业务请求仍使用会话默认 timeout（见 #1795），连接黑洞时最坏耗时会随重试次数放大。
 STARTUP_RETRIES = 2
+# 派生 adapter 缓存上限，只用于防止异常入参让缓存无限增长
+_MAX_RETRY_ADAPTER_CACHE = 16
 # 用于存储当前请求的重试次数，避免在请求中传递 retries 参数
 request_retries_ctx: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("request_retries", default=None)
 request_log_error_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("request_log_error", default=True)
@@ -58,6 +60,33 @@ class TimeoutHTTPAdapter(HTTPAdapter):
     def __init__(self, *args, **kwargs):
         self.timeout = kwargs.pop("timeout", None)
         super().__init__(*args, **kwargs)
+        # 按 retries 缓存的派生 adapter
+        self._retry_adapters: Dict[int, "TimeoutHTTPAdapter"] = {}
+
+    def __copy__(self):
+        """
+        拷贝时与原 adapter 共用连接池。
+
+        HTTPAdapter 实现了 __getstate__/__setstate__，copy.copy 会调用 __setstate__，
+        其中重新执行 init_poolmanager() 并清空 proxy_manager，副本因此拿不到共用连接池。
+        PoolManager 与 ProxyManager 都是线程安全的，可以直接共用。
+        """
+        clone = object.__new__(self.__class__)
+        clone.__dict__.update(self.__dict__)
+        # 新副本使用独立的缓存
+        clone._retry_adapters = {}
+        return clone
+
+    def _derive(self, retries: int) -> "TimeoutHTTPAdapter":
+        """返回 retries 对应的派生 adapter，同一 retries 只创建一次。"""
+        adapter = self._retry_adapters.get(retries)
+        if adapter is None:
+            adapter = copy.copy(self)
+            adapter.max_retries = self.max_retries.new(total=retries)
+            # 限制缓存规模，避免异常入参让缓存无限增长
+            if len(self._retry_adapters) < _MAX_RETRY_ADAPTER_CACHE:
+                self._retry_adapters[retries] = adapter
+        return adapter
 
     def send(self, request, *args, **kwargs):
         if self.timeout is not None and kwargs.get("timeout") is None:
@@ -66,15 +95,14 @@ class TimeoutHTTPAdapter(HTTPAdapter):
         # 2. 直接从上下文中读取 retries，无需触碰 request.headers
         retries = request_retries_ctx.get()
 
-        if retries is not None:
-            if not isinstance(retries, int) or retries < 0:
-                raise ValueError(f"Invalid retry count: '{retries}'. Must be a non-negative integer.")
+        if retries is None:
+            return super().send(request, *args, **kwargs)
 
-            adapter = copy.copy(self)
-            adapter.max_retries = self.max_retries.new(total=retries)
-            return super(TimeoutHTTPAdapter, adapter).send(request, **kwargs)
+        if not isinstance(retries, int) or retries < 0:
+            raise ValueError(f"Invalid retry count: '{retries}'. Must be a non-negative integer.")
 
-        return super().send(request, *args, **kwargs)
+        # 调用基类实现，避免在派生 adapter 上再次派生
+        return HTTPAdapter.send(self._derive(retries), request, *args, **kwargs)
 
 
 class SessionWithRetry(Session):
