@@ -51,21 +51,11 @@
    git checkout -b feat/define-metric
    ```
 
-   - **代码注释与 PR 描述**会进入仓库历史（本仓库以 squash 合并，提交正文不进 `main`，但会留在分支上），它们面向的是
-     **所有协作者**（包括没有接入我们内部协作工具的贡献者）。因此：
+   - **代码注释、PR 描述与提交正文**都会进入仓库历史（squash 合并会把提交正文一并写进 `main` 的提交信息），
+     它们面向的是**所有协作者**（包括没有接入我们内部协作工具的贡献者）。因此：
      - 不要写内部频道或任务编号（形如 `#channel:123`、`#123` 的内部编号），它们在仓库里只会被读成一个坏引用；
      - 跨仓库引用请带仓库前缀，例如 `SwanLab-House#316`、`SwanLab#1890`，避免被误认成本仓库的编号；
      - 长期决策与其背景写进 `docs/`（可搜索、可引用），代码注释只解释「为什么这样做」，不承担留痕职责。
-
-     已经写进提交正文的内部引用**不必为此改写历史**：squash 之下它不会进入 `main`，为一个不进仓库的位置重写分支要付一次
-     重评审，不划算。
-   - 当你取得进展时，在本地提交你的改动，提交信息遵循 Conventional Commits 风格（`feat`、`fix`、`chore`、`refactor`
-     等作为前缀），例如：
-
-   ```bash
-   git add changed-file.py tests/test-changed-file.py
-   git commit -m "feat(integrations): add integration with the `awesomepyml` library"
-   ```
 
 4. 发起贡献：
 
