@@ -252,6 +252,14 @@ class TestInputValidation:
 class TestDeviceFallback:
     """设备不支持 histc 时回退 CPU，并记忆该设备类型避免每步重复抛异常"""
 
+    def test_default_device_does_not_affect_edges(self):
+        tensor = torch.tensor([0.0, 1.0, 2.0, 3.0], device="cpu")
+        with torch.device("meta"):
+            h = _histogram(tensor, bins=2)
+
+        assert h.values == [2, 2]
+        assert h.bins == [0.0, 1.5, 3.0]
+
     @staticmethod
     def _stub_torch(real_histc, error):
         calls = []

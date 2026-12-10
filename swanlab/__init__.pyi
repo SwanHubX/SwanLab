@@ -729,10 +729,11 @@ def watch(
     :param kwargs: Any other keyword is treated as an unsupported collection option: it is
         reported once and ignored, so extra wandb arguments never break training.
     :raises RuntimeError: If called without an active run.
-    :raises ValueError: If the model is already watched, or ``log`` / ``log_freq`` /
-        ``bins`` is invalid.
+    :raises ValueError: If the model is already watched, its generated model prefix is already
+        in use, or ``log`` / ``log_freq`` / ``bins`` is invalid.
     :raises TypeError: If ``models`` is not a ``torch.nn.Module``.
-    :raises ImportError: If ``torch`` is not installed.
+    :raises ImportError: If ``torch`` or ``numpy`` is not installed. NumPy is available through
+        the ``swanlab[media]`` extra.
 
     Examples:
 

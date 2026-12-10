@@ -178,7 +178,7 @@ def _equal_width_edges(torch: Any, tmin: float, tmax: float, bins: int) -> Optio
 def _edges_with_scale(torch: Any, tmin: float, tmax: float, bins: int, scale: float) -> List[float]:
     """按给定缩放因子生成等宽边界，还原后把首尾精确锚定到原始极值。"""
     low, high = tmin / scale, tmax / scale
-    edges = [value * scale for value in torch.linspace(low, high, bins + 1, dtype=torch.float64).tolist()]
+    edges = [value * scale for value in torch.linspace(low, high, bins + 1, dtype=torch.float64, device="cpu").tolist()]
     edges[0], edges[-1] = tmin, tmax
     return edges
 

@@ -298,6 +298,61 @@ class TestDuplicate:
         with pytest.raises(ValueError):
             TorchWatcher().watch({"a": model, "b": model})
 
+    def test_idx_collision_is_rejected_and_rolls_back(self):
+        watcher = TorchWatcher()
+        models = [_model(), _model(), _model()]
+        watcher.watch(models[0], log="parameters", log_freq=1)
+        watcher.watch(models[1], log="parameters", log_freq=1)
+
+        with pytest.raises(ValueError, match="model prefix"):
+            watcher.watch(models[2], log="parameters", log_freq=1, idx=0)
+
+        assert watcher._model_counter == 2
+        assert len(watcher._models) == 2
+        assert _hook_count_forward(models[2]) == 0
+
+        watcher.watch(models[2], log="parameters", log_freq=1)
+        for model in models:
+            _forward(model)
+        keys = set(watcher.pop_pending())
+        assert len(keys) == 6
+        assert "parameters/model_2/weight" in keys
+
+    def test_duplicate_mapping_path_is_rejected(self):
+        watcher = TorchWatcher()
+        first, second = _model(), _model()
+        watcher.watch({"actor": first}, log="parameters", log_freq=1)
+
+        with pytest.raises(ValueError, match="model prefix"):
+            watcher.watch({"actor": second}, log="parameters", log_freq=1)
+
+        assert _hook_count_forward(second) == 0
+        _forward(first)
+        assert set(watcher.pop_pending()) == {"parameters/actor/weight", "parameters/actor/bias"}
+
+    def test_automatic_path_cannot_collide_with_mapping(self):
+        watcher = TorchWatcher()
+        models = [_model(), _model(), _model()]
+        watcher.watch({"model_1": models[0]}, log="parameters", log_freq=1)
+        watcher.watch(models[1], log="parameters", log_freq=1)
+
+        with pytest.raises(ValueError, match="model prefix"):
+            watcher.watch(models[2], log="parameters", log_freq=1)
+
+        assert watcher._model_counter == 1
+        assert _hook_count_forward(models[2]) == 0
+
+    def test_lower_nonconflicting_idx_does_not_reset_counter(self):
+        watcher = TorchWatcher()
+        models = [_model(), _model(), _model()]
+        watcher.watch(models[0], log="parameters", log_freq=1, idx=5)
+        watcher.watch(models[1], log="parameters", log_freq=1, idx=1)
+        assert watcher._model_counter == 6
+
+        watcher.watch(models[2], log="parameters", log_freq=1)
+        _forward(models[2])
+        assert set(watcher.pop_pending()) == {"parameters/model_6/weight", "parameters/model_6/bias"}
+
 
 class TestRollback:
     def test_multi_model_registration_is_atomic(self, monkeypatch):
@@ -452,6 +507,32 @@ class TestIsolation:
             _train_step(model)
 
         assert watcher.pop_pending() == {}
+
+    def test_missing_numpy_fails_before_registration(self, monkeypatch):
+        watcher = TorchWatcher()
+        model = _model()
+        vendor = watcher_module.vendor
+        real_import = vendor.importlib.import_module
+        monkeypatch.delattr(vendor, "np", raising=False)
+
+        def import_without_numpy(name, *args, **kwargs):
+            if name == "numpy":
+                raise ModuleNotFoundError("No module named 'numpy'", name="numpy")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(vendor.importlib, "import_module", import_without_numpy)
+        with pytest.raises(ImportError) as exc_info:
+            watcher.watch(model, log="all", log_freq=1)
+
+        assert 'pip install "swanlab[media]"' in str(exc_info.value)
+        assert _hook_count_forward(model) == 0
+        assert _hook_count(model.weight) == 0
+        assert watcher._models == {}
+        assert watcher._model_counter == 0
+
+        watcher.watch(model, log=None)
+        assert watcher.pop_pending() == {}
+        watcher.unwatch()
 
     def test_dead_run_skips_collection(self):
         """Run 结束后 hook 立即短路"""

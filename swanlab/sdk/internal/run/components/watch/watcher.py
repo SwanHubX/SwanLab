@@ -401,8 +401,10 @@ class TorchWatcher:
         :param kwargs: wandb 兼容参数：``log_graph`` 暂不支持（提示一次后忽略）、``num_bins``
             是 ``bins`` 的别名、``idx`` 用作起始模型编号、``criterion`` 静默忽略；其余未知
             参数按「暂不支持的采集能力」提示一次后忽略。
-        :raises ValueError: 模型已被 watch 且未 unwatch，或 ``log`` / ``log_freq`` / ``bins`` 非法。
+        :raises ValueError: 模型已被 watch 且未 unwatch、生成的模型前缀冲突，
+            或 ``log`` / ``log_freq`` / ``bins`` 非法。
         :raises TypeError: ``models`` 不是 ``torch.nn.Module``，或其它参数类型非法。
+        :raises ImportError: 未安装 ``torch``，或启用采集但未安装 ``numpy``。
         """
         log = validate_log(log)
         log_freq = validate_log_freq(log_freq)
@@ -414,14 +416,17 @@ class TorchWatcher:
         pairs = normalize_models(models)
         # torch 懒导入：未安装时给出清晰的 ImportError，也不让 Run 初始化阶段就拉起 torch
         _ensure_torch_models(vendor.torch, pairs)
+        if log is not None:
+            _ = vendor.np
         emit = self._emit(bins)
 
         with self._lock:
             self._ensure_not_watched(pairs)
             counter = self._model_counter
-            plans = self._plan(pairs, named=named, sequence=sequence, prefix=prefix, start=idx)
             registered: List[Tuple[Any, _WatchedModel]] = []
             try:
+                plans = self._plan(pairs, named=named, sequence=sequence, prefix=prefix, start=idx)
+                self._ensure_unique_paths(plans)
                 for model, path in plans:
                     registered.append((model, self._register(model, path, log, log_freq, emit)))
             except BaseException:
@@ -518,6 +523,18 @@ class TorchWatcher:
                 )
             seen.add(identity)
 
+    def _ensure_unique_paths(self, plans: List[Tuple[Any, str]]) -> None:
+        """拒绝与现有或同批模型重复的指标前缀，避免缓冲互相覆盖。"""
+        used = {entry.path for entry in self._models.values()}
+        for _, path in plans:
+            if path in used:
+                display_path = path or "<default>"
+                raise ValueError(
+                    f"watch() model prefix {display_path!r} is already in use; "
+                    "choose a different prefix, mapping name, or idx."
+                )
+            used.add(path)
+
     def _plan(
         self,
         pairs: List[Tuple[Optional[str], Any]],
@@ -550,7 +567,7 @@ class TorchWatcher:
                     segments.append(f"model_{index}")
             plans.append((model, _join(*segments)))
         if not named:
-            self._model_counter = base + len(pairs)
+            self._model_counter = max(self._model_counter, base + len(pairs))
         return plans
 
     def _register(
