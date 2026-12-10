@@ -199,7 +199,7 @@ class TestDisabledMode:
 
 class TestRuntimeMode:
     def test_hooks_follow_run_lifecycle(self):
-        """真实模式下 watch 挂上 hook，finish 后 hook 被摘掉"""
+        """真实模式下注册回调，finish 后移除回调"""
         run = init(mode="local")
         model = torch.nn.Linear(2, 3)
 
@@ -257,7 +257,7 @@ def _record_events(monkeypatch, run) -> list:
 
 class TestStepAlignment:
     def test_implicit_step_is_shared(self, monkeypatch):
-        """watch 采集的直方图与用户指标落在同一个（自增）step"""
+        """watch 直方图与用户指标使用相同的自增 step"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)
@@ -278,7 +278,7 @@ class TestStepAlignment:
         swanlab.finish()
 
     def test_explicit_step_has_no_offset(self, monkeypatch):
-        """用户显式传 step 时直方图不错位到上一个 step，也不把全局 step 推爆"""
+        """显式 step 不改变直方图归属，也不额外增加全局 step"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)
@@ -299,7 +299,7 @@ class TestStepAlignment:
         swanlab.finish()
 
     def test_multiple_backwards_in_one_step(self, monkeypatch):
-        """同一 step 内多次 forward/backward 只落一份，不产生冗余记录"""
+        """同一 step 多次前向和反向计算只保留一份直方图"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)
@@ -331,7 +331,7 @@ class TestStepAlignment:
 
 class TestPendingConsumption:
     def test_invalid_log_does_not_consume(self, monkeypatch):
-        """data / step 校验失败时不消费 pending，下一次有效 log 仍能带上"""
+        """data / step 校验失败时不清空 pending，下次有效 log 继续上报"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)
@@ -347,7 +347,7 @@ class TestPendingConsumption:
         swanlab.finish()
 
     def test_async_log_does_not_steal_pending(self, monkeypatch):
-        """async_log 后台回调不消费 pending，避免抢走主循环的直方图"""
+        """async_log 不读取 pending，避免提前上报主循环的直方图"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)
@@ -367,7 +367,7 @@ class TestPendingConsumption:
 
 class TestFinishFlush:
     def test_flush_without_any_log(self, monkeypatch):
-        """只 watch 从不 log：finish() 兜底上报，不丢数据"""
+        """只 watch 不调用 log 时，finish 也会上报数据"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)
@@ -391,7 +391,7 @@ class TestFinishFlush:
         assert events == []
 
     def test_second_run_restarts_numbering(self, monkeypatch):
-        """第二个 Run 无残留 hook，模型前缀从 0 重新计数"""
+        """第二个 Run 不保留旧回调，模型编号重新从 0 开始"""
         init(mode="local")
         swanlab.watch([torch.nn.Linear(2, 3), torch.nn.Linear(2, 3)], log="parameters", log_freq=1)
         swanlab.finish()
@@ -439,7 +439,7 @@ class TestKeySanitization:
         swanlab.finish()
 
     def test_invalid_key_dropped_in_finish_path(self, monkeypatch):
-        """兜底上报同样丢弃非法 key，且不会产生空记录"""
+        """finish 同样丢弃非法 key，且不会产生空记录"""
         run = init(mode="local")
         events = _record_events(monkeypatch, run)
         model = torch.nn.Linear(2, 3)

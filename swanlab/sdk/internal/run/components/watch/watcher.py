@@ -2,7 +2,7 @@
 @author: Nexisato
 @file: watcher.py
 @time: 2026/12/9
-@description: watch 组件主体：模型 hook 注册、key 命名与待上报缓冲
+@description: watch 模型回调注册、指标命名和待上报数据
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from .stats import tensor_to_histogram, validate_bins
 __all__ = ["WatcherProtocol", "TorchWatcher", "NullWatcher", "WATCH_LOG_TYPES"]
 
 WATCH_LOG_TYPES = ("gradients", "parameters", "all")
-"""``watch(log=...)`` 的合法取值；``None`` 表示不挂直方图 hook。"""
+"""``watch(log=...)`` 的合法取值；``None`` 表示不注册采集回调。"""
 
 _GRADIENTS = "gradients"
 _PARAMETERS = "parameters"
@@ -69,8 +69,8 @@ def normalize_prefix(prefix: Any) -> Optional[str]:
 def normalize_models(models: Any) -> List[Tuple[Optional[str], Any]]:
     """把 ``models`` 归一为 ``[(映射名或 None, 模型)]``。
 
-    这里只做结构校验：判断 ``torch.nn.Module`` 需要导入 torch，权威校验留在
-    :class:`TorchWatcher` 内完成，这样 ``disabled`` 模式的空实现也能零依赖地校验入参。
+    这里只做结构校验；``TorchWatcher`` 再检查是否为 ``torch.nn.Module``，
+    因此 ``disabled`` 模式不需要导入 torch。
     """
     if isinstance(models, MappingABC):
         if not models:
@@ -116,10 +116,10 @@ def resolve_compat_options(bins: int, prefix: Optional[str], extras: Dict[str, A
       为准并 warning（与 :class:`~swanlab.sdk.internal.run.transforms.histogram.Histogram`
       的别名规则一致）；
     * ``idx``：作用同起始模型编号，仅在未传 ``prefix`` 时生效；
-    * ``criterion``：wandb 自身也不使用它，静默忽略；
+    * ``criterion``：wandb 自身也不使用它，直接忽略；
     * 其余未知参数：视为当前无法支持的采集能力，打印一次 warning 后忽略。
 
-    无法支持的能力一律降级为“提示 + 忽略”，不让调用方因为多传一个 wandb 参数而崩掉。
+    不支持的参数提示后忽略，不影响训练。
     """
     log_graph = extras.pop("log_graph", False)
     num_bins = extras.pop("num_bins", None)
@@ -171,7 +171,7 @@ def _resolve_num_bins(bins: int, num_bins: Any) -> int:
 
 
 def _resolve_idx(idx: Any) -> Optional[int]:
-    """``idx`` 只接受非负整数，其它形态（如 wandb 的列表）降级为忽略。"""
+    """``idx`` 只接受非负整数，其它类型会提示并忽略。"""
     if isinstance(idx, bool) or not isinstance(idx, Integral):
         _warn_once(
             "idx_type",
@@ -186,7 +186,7 @@ def _resolve_idx(idx: Any) -> Optional[int]:
 
 
 def _warn_once(reason: str, message: str) -> None:
-    """同一提示在同一进程内只打印一次，避免每个 step 刷屏。"""
+    """同一提示在每个进程中只打印一次。"""
     if reason in _WARNED_COMPAT:
         return
     _WARNED_COMPAT.add(reason)
@@ -235,8 +235,7 @@ class WatcherProtocol(Protocol):
 class NullWatcher:
     """``disabled`` 模式的空实现。
 
-    入参校验照旧执行，便于尽早暴露调用错误；但不注册任何 PyTorch hook、不产生待上报
-    数据，保证被动模式下零运行时开销。
+    仍然校验入参，但不注册回调或生成数据。
     """
 
     def watch(
@@ -287,11 +286,10 @@ class _WatchedModel:
 
 
 class _GradientProbe:
-    """单个参数的梯度 hook：按 backward 次数计数，命中 ``log_freq`` 时上报直方图。
+    """达到 ``log_freq`` 指定的反向传播次数时，采集单个参数的梯度直方图。
 
-    ``eval()`` 期间同样跳过且不消耗计数：验证集、对抗样本等场景仍可能对模型求导，
-    但它们反映的不是训练状态。训练态以根模型为准（``model.eval()`` 会递归切换子模块），
-    因此这里只持有根模型的弱引用，既不延长模型生命周期，也不写入任何模型属性。
+    ``eval()`` 期间不采集也不计数。训练状态以根模型为准；这里只持有根模型的弱引用，
+    不会延长模型生命周期。
     """
 
     __slots__ = ("_key", "_log_freq", "_count", "_emit", "_model_ref")
@@ -356,20 +354,18 @@ class _ParameterProbe:
 
 
 class TorchWatcher:
-    """PyTorch 模型权重/梯度直方图采集器。
+    """PyTorch 模型权重和梯度直方图采集器。
 
-    采集结果先写入线程安全的 ``_pending`` 缓冲，再由 ``Run.log()`` 取出、与用户指标合并进
-    同一条日志事件，因此直方图与用户指标天然共享同一个 step，也不会推进全局步数。
-
-    同一个 key 在缓冲内互相覆盖，所以同一 step 内多次 forward/backward 只会留下最新一份。
+    采集结果先进入线程安全缓冲，再由 ``Run.log()`` 与用户指标合并到同一条日志，
+    使用同一个 step，不额外增加全局步数。同一个 key 只保留最新一份直方图。
     """
 
     def __init__(self, is_alive: Optional[Callable[[], bool]] = None) -> None:
         """
-        :param is_alive: Run 存活判定；返回 ``False`` 时 hook 立即短路，不再采集也不分桶。
+        :param is_alive: Run 存活判定；返回 ``False`` 时不再采集或分桶。
         """
         self._is_alive = is_alive or _always_alive
-        # 可重入：模型的弱引用回调在 GC 时机触发，可能与持锁线程同线程，重入不会死锁
+        # 弱引用回调可能与持锁代码在同一线程运行，因此使用可重入锁
         self._lock = threading.RLock()
         self._pending: Dict[str, Histogram] = {}
         self._models: Dict[int, _WatchedModel] = {}
@@ -394,12 +390,12 @@ class TorchWatcher:
 
         :param models: 单个模型、模型序列或 ``{名字: 模型}`` 映射。
         :param log: ``"gradients"`` 记录梯度、``"parameters"`` 记录权重、``"all"`` 两者都记，
-            ``None`` 不挂直方图 hook。
+            ``None`` 不注册采集回调。
         :param log_freq: 采集频率，以 forward / backward 次数为单位，默认 1000。
         :param bins: 直方图桶数，取值 ``1..512``。
         :param prefix: 可选自定义前缀，出现在 ``gradients/`` 之后，首尾 ``/`` 与空白会被清洗。
         :param kwargs: wandb 兼容参数：``log_graph`` 暂不支持（提示一次后忽略）、``num_bins``
-            是 ``bins`` 的别名、``idx`` 用作起始模型编号、``criterion`` 静默忽略；其余未知
+            是 ``bins`` 的别名、``idx`` 用作起始模型编号、``criterion`` 直接忽略；其余未知
             参数按「暂不支持的采集能力」提示一次后忽略。
         :raises ValueError: 模型已被 watch 且未 unwatch、生成的模型前缀冲突，
             或 ``log`` / ``log_freq`` / ``bins`` 非法。
@@ -414,7 +410,7 @@ class TorchWatcher:
         named = isinstance(models, MappingABC)
         sequence = _is_model_sequence(models)
         pairs = normalize_models(models)
-        # torch 懒导入：未安装时给出清晰的 ImportError，也不让 Run 初始化阶段就拉起 torch
+        # 在注册前检查依赖，避免训练过程中才发现缺少 torch 或 numpy
         _ensure_torch_models(vendor.torch, pairs)
         if log is not None:
             _ = vendor.np
@@ -430,7 +426,7 @@ class TorchWatcher:
                 for model, path in plans:
                     registered.append((model, self._register(model, path, log, log_freq, emit)))
             except BaseException:
-                # 本次调用已挂上的 hook 全部回滚，追踪表与编号复位，不留半残状态
+                # 移除本次已注册的回调，并恢复模型编号
                 for _, entry in registered:
                     _remove_handles(entry.handles)
                 self._model_counter = counter
@@ -473,7 +469,7 @@ class TorchWatcher:
                 return None
             self._models.pop(id(model), None)
             if not self._models:
-                # 追踪表清空后编号归零，避免「watch → unwatch → watch」莫名变成 model_1
+                # 所有模型都移除后，下次从 0 重新编号
                 self._model_counter = 0
             return entry
 
@@ -512,7 +508,7 @@ class TorchWatcher:
     # ----------------------------------
 
     def _ensure_not_watched(self, pairs: List[Tuple[Optional[str], Any]]) -> None:
-        """同一 Run 内不允许重复 watch 同一模型实例，避免静默叠加双份 hook。"""
+        """同一 Run 内不允许重复 watch 同一模型，避免重复注册回调。"""
         seen = set()
         for _, model in pairs:
             identity = id(model)
@@ -524,7 +520,7 @@ class TorchWatcher:
             seen.add(identity)
 
     def _ensure_unique_paths(self, plans: List[Tuple[Any, str]]) -> None:
-        """拒绝与现有或同批模型重复的指标前缀，避免缓冲互相覆盖。"""
+        """确保模型前缀唯一，避免不同模型使用同一个指标名。"""
         used = {entry.path for entry in self._models.values()}
         for _, path in plans:
             if path in used:
@@ -544,16 +540,14 @@ class TorchWatcher:
         prefix: Optional[str],
         start: Optional[int] = None,
     ) -> List[Tuple[Any, str]]:
-        """按方案第 3 节的前缀规则为每个模型分配 key 前缀。
+        """为每个模型生成指标前缀。
 
-        映射自带名字，不消耗自动编号；序列与单模型的编号挂在 Run 实例上，因此多次
-        ``watch()`` 与一次传入多个模型的编号结果一致。
+        映射使用 key，不占用自动编号；序列和单模型共用 Run 级编号，因此多次
+        ``watch()`` 与一次传入多个模型的结果一致。
 
-        ``model_{n}`` 的规则：
-
-        * 映射：用 key 作段，不带编号；
-        * 单模型：只在编号不为 0（前面已 watch 过）时带上编号，``prefix`` 不参与；
-        * 序列：带 ``prefix`` 时全部编号（从 ``model_0`` 起），否则与单模型一致。
+        * 映射：使用 key，不加编号；
+        * 单模型：编号为 0 时不加编号，否则添加 ``model_<n>``；
+        * 序列：有 ``prefix`` 时从 ``model_0`` 开始编号，否则与单模型一致。
         """
         plans: List[Tuple[Any, str]] = []
         base = self._model_counter if start is None else start
@@ -573,7 +567,7 @@ class TorchWatcher:
     def _register(
         self, model: Any, path: str, log: Optional[str], log_freq: int, emit: Callable[[str, Any], None]
     ) -> _WatchedModel:
-        """挂载 hook；失败时回滚本模型已挂上的 handle，异常继续上抛给调用方。"""
+        """注册回调；失败时移除本模型已注册的回调，并继续抛出异常。"""
         entry = _WatchedModel(model, path, self._on_collected(id(model)))
         model_ref = weakref.ref(model)
         try:
@@ -623,7 +617,7 @@ def _join(*parts: Optional[str]) -> str:
 
 
 def _ensure_torch_models(torch: Any, pairs: List[Tuple[Optional[str], Any]]) -> None:
-    """权威的模块类型校验，需要 torch 才能判断 ``nn.Module``。"""
+    """使用 ``torch.nn.Module`` 校验模型类型。"""
     for _, model in pairs:
         if not isinstance(model, torch.nn.Module):
             raise TypeError(f"watch() expects torch.nn.Module instances, got {type(model).__name__}")

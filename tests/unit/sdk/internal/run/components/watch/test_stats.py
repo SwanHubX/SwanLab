@@ -2,7 +2,7 @@
 @author: Nexisato
 @file: test_stats.py
 @time: 2026/12/9
-@description: 测试 watch 分桶模块 tensor_to_histogram，覆盖 plan 第 8.1 节边界情况表
+@description: tensor_to_histogram 测试
 """
 
 import math
@@ -20,7 +20,7 @@ from swanlab.sdk.internal.run.transforms.histogram import Histogram
 
 torch = pytest.importorskip("torch")
 
-# 直方图边界若出现零宽桶，Histogram 会通过这个模块的 console 打出 warning
+# Histogram 会对零宽桶发出 warning
 _WARN_PATH = "swanlab.sdk.internal.run.transforms.histogram.console.warning"
 
 
@@ -49,7 +49,7 @@ class TestShape:
         assert len(h.values) == 8
 
     def test_edges_anchor_to_extremes(self):
-        """首尾边界精确锚定到张量极值，不因浮点误差漂移"""
+        """首尾边界等于张量的最小值和最大值"""
         t = torch.randn(64)
         h = _histogram(t, bins=16)
         assert h.bins[0] == float(t.min())
@@ -76,7 +76,7 @@ class TestConstantTensor:
         ids=["zeros", "negative", "positive"],
     )
     def test_constant_gets_symmetric_pad(self, tensor, expected_bins):
-        """常量张量（如全 0 初始化的 bias）落到单桶对称区间，不产生零宽桶"""
+        """常量张量使用单桶对称区间，避免零宽桶"""
         with patch(_WARN_PATH) as warning:
             h = _histogram(tensor)
         warning.assert_not_called()
@@ -85,7 +85,7 @@ class TestConstantTensor:
 
     @pytest.mark.parametrize("value", [1e308, -1e308, sys.float_info.max, -sys.float_info.max])
     def test_huge_constant_keeps_finite_edges(self, value):
-        """极大浮点数常量：value ± pad 会溢出，需退回 nextafter 邻域"""
+        """极大浮点数常量使用 nextafter 避免边界溢出"""
         t = torch.full((5,), value, dtype=torch.float64)
         with patch(_WARN_PATH) as warning:
             h = _histogram(t)
@@ -162,7 +162,7 @@ class TestSparse:
             (2, 2),
         )
         h = _histogram(sparse, bins=3)
-        # 存储值 -1.0 落首桶、2.0 落末桶，2 个隐式零落中间桶
+        # -1.0 在第一个桶，2.0 在最后一个桶，两个隐式零在中间桶
         assert h.values == [1, 2, 1]
         assert h.bins == [-1.0, 0.0, 1.0, 2.0]
 
@@ -179,7 +179,7 @@ class TestSparse:
         assert tensor_to_histogram(sparse) is None
 
     def test_zero_outside_stored_range(self):
-        """隐式零把区间扩展到 0.0，避免把零算进首桶或末桶"""
+        """隐式零把区间扩展到 0.0，避免零被错误计入边缘桶"""
         sparse = torch.sparse_coo_tensor(torch.tensor([[0, 0], [0, 1]]), torch.tensor([-5.0, -3.0]), (1, 4))
         h = _histogram(sparse, bins=5)
         _assert_valid_histogram(h, total=4)
@@ -244,13 +244,13 @@ class TestInputValidation:
         "data", [[1.0, 2.0], np.array([1.0, 2.0]), None, "tensor"], ids=["list", "numpy", "none", "str"]
     )
     def test_non_tensor_rejected(self, data):
-        """非张量入参直接报 TypeError，不静默返回 None"""
+        """非张量输入直接抛出 TypeError"""
         with pytest.raises(TypeError):
             tensor_to_histogram(data)
 
 
 class TestDeviceFallback:
-    """设备不支持 histc 时回退 CPU，并记忆该设备类型避免每步重复抛异常"""
+    """设备不支持 histc 时改用 CPU，并记录设备类型"""
 
     def test_default_device_does_not_affect_edges(self):
         tensor = torch.tensor([0.0, 1.0, 2.0, 3.0], device="cpu")
@@ -267,7 +267,7 @@ class TestDeviceFallback:
 
         def histc(input_tensor, bins, tmin, tmax):
             calls.append(input_tensor.device.type)
-            # 仅首次调用模拟“设备不支持 histc”，回退路径必须成功
+            # 第一次调用模拟不支持 histc，第二次调用必须成功
             if not failed:
                 failed.append(True)
                 raise error
@@ -288,7 +288,7 @@ class TestDeviceFallback:
         assert sum(counts) == 16
         assert stats._NO_HISTC_DEVICES == {"cpu"}
 
-        # 命中缓存后不再尝试原地分桶，只调用一次 histc
+        # 使用缓存后不再尝试原设备，只调用一次 histc
         calls.clear()
         stats._bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
         assert calls == ["cpu"]
@@ -309,7 +309,7 @@ class TestDeviceFallback:
 
 
 class TestExtremeRange:
-    """histc 在小量大区间上会因浮点溢出丢失样本，必须保证总数守恒"""
+    """极值区间必须保留所有样本"""
 
     @pytest.mark.parametrize(
         ("values", "bins"),
@@ -326,20 +326,20 @@ class TestExtremeRange:
         _assert_valid_histogram(_histogram(tensor, bins=bins), total=tensor.numel())
 
     def test_upper_end_is_not_lost(self):
-        """最大有限值必须落在末桶，而不是被整体漏计或错分到首桶"""
+        """最大有限值必须计入最后一个桶"""
         t = torch.tensor([0.0, torch.finfo(torch.float32).max])
         h = _histogram(t, bins=4)
         assert h.values == [1, 0, 0, 1]
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
     def test_symmetric_extremes_keep_all_buckets(self, dtype):
-        """边界生成同样要缩放：linspace 溢出会退化成单桶，丢失分布信息"""
+        """linspace 溢出时仍保留全部桶，避免丢失分布信息"""
         limit = float(torch.finfo(dtype).max)
         t = torch.tensor([-limit, 0.0, limit], dtype=dtype)
         h = _histogram(t, bins=4)
 
         assert len(h.values) == 4
-        # 三个样本分别落在首桶、中间桶、末桶
+        # 三个样本分别在第一个桶、中间桶和最后一个桶
         assert h.values == [1, 0, 1, 1]
         assert h.bins[0] == -limit
         assert h.bins[-1] == limit
@@ -359,7 +359,7 @@ class TestExtremeRange:
         _assert_valid_histogram(_histogram(t, bins=4), total=2)
 
     def test_wide_range_still_bins_normally(self):
-        """普通量级不受兜底路径影响，仍然按桶分布"""
+        """普通区间仍使用 histc 分桶，不调用缩放算法"""
         t = torch.tensor([0.0, 1.0, 2.0, 3.0])
         h = _histogram(t, bins=4)
         assert h.values == [1, 1, 1, 1]
@@ -374,7 +374,7 @@ class TestExtremeRange:
         ids=["zero-to-max", "symmetric-float32", "symmetric-float64"],
     )
     def test_histc_not_called_for_wide_ranges(self, monkeypatch, tensor):
-        """区间过宽时根本不调用 histc：它既会误分桶，也会在部分平台上中断进程"""
+        """区间有溢出风险时不调用 histc，避免错桶或进程中止"""
         calls = []
         real = stats._histc
 
@@ -387,7 +387,7 @@ class TestExtremeRange:
         assert calls == []
 
     def test_histc_still_used_for_normal_range(self, monkeypatch):
-        """普通量级仍走设备原地分桶"""
+        """普通区间仍在原设备分桶"""
         calls = []
         real = stats._histc
 

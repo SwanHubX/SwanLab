@@ -60,7 +60,7 @@ class Components:
     def __init__(self, ctx: RunContext, *, is_alive: Optional[Callable[[], bool]] = None) -> None:
         """
         :param ctx: Run 上下文
-        :param is_alive: Run 存活判定，透传给 watch 组件用于 hook 短路
+        :param is_alive: 供 watch 回调检查 Run 是否存活
         """
         self._ctx = ctx
         self._init_pid = fork.current_pid()
@@ -121,7 +121,7 @@ class Components:
 
         :param async_log_timeout: async_log 任务等待超时
         """
-        # 0. 先摘掉 watch 的 PyTorch hook，避免停止过程中继续产生待上报直方图
+        # 0. 先移除 watch 回调，避免停止过程中继续采集
         with safe.block(level="debug", message="watch unwatch failed during run stop"):
             self._watcher.unwatch()
         # 1. 等待异步任务完成

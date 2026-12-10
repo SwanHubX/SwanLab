@@ -2,7 +2,7 @@
 @author: Nexisato
 @file: test_watcher.py
 @time: 2026/12/9
-@description: 测试 watch 组件主体 TorchWatcher / NullWatcher，覆盖 plan 第 8.2 节边界情况表
+@description: TorchWatcher 和 NullWatcher 测试
 """
 
 import gc
@@ -29,7 +29,7 @@ def _model() -> "nn.Module":
 
 
 def _train_step(model) -> None:
-    """一次完整的 forward + backward，梯度 hook 与参数 hook 都会命中"""
+    """执行一次前向和反向计算，触发梯度与参数回调"""
     model(torch.randn(4, *_INPUT_SHAPE)).sum().backward()
 
 
@@ -81,7 +81,7 @@ class TestLogModes:
         ],
     )
     def test_histogram_kinds(self, log, expected):
-        """log 决定挂哪几族 hook"""
+        """log 决定注册哪些采集回调"""
         watcher = TorchWatcher()
         model = _model()
         watcher.watch(model, log=log, log_freq=1)
@@ -89,7 +89,7 @@ class TestLogModes:
         assert set(watcher.pop_pending()) == expected
 
     def test_log_none_registers_no_hook(self):
-        """log=None 兼容 wandb：不挂直方图 hook，但仍登记模型"""
+        """log=None 时不注册采集回调，但仍登记模型"""
         watcher = TorchWatcher()
         model = _model()
         watcher.watch(model, log=None, log_freq=1)
@@ -97,7 +97,7 @@ class TestLogModes:
         assert watcher.pop_pending() == {}
         assert model._forward_hooks == {}
         assert _hook_count(model.weight) == 0
-        # 仍然算“已 watch”，重复注册要拦截
+        # 仍视为已 watch，重复注册应报错
         with pytest.raises(ValueError):
             watcher.watch(model, log=None)
 
@@ -149,7 +149,7 @@ class TestEvalSkip:
         assert watcher.pop_pending() == {}
 
     def test_eval_does_not_consume_log_freq(self):
-        """eval 期间不消耗 log_freq 计数，切回 train 后节奏不变"""
+        """eval 不消耗 log_freq 计数，切回 train 后按原次数采集"""
         watcher = TorchWatcher()
         model = _model()
         watcher.watch(model, log="parameters", log_freq=2)
@@ -225,7 +225,7 @@ class TestNaming:
         }
 
     def test_gradient_key_order(self):
-        """key 形如 gradients/<prefix>/<param>，首段是族名"""
+        """梯度指标 key 以 gradients 开头"""
         watcher = TorchWatcher()
         model1, model2 = _model(), _model()
         watcher.watch([model1, model2], log="gradients", log_freq=1)
@@ -356,7 +356,7 @@ class TestDuplicate:
 
 class TestRollback:
     def test_multi_model_registration_is_atomic(self, monkeypatch):
-        """第二个模型注册失败时，第一个模型的 hook 与追踪表都要回滚"""
+        """第二个模型注册失败时，清理第一个模型的回调和追踪信息"""
         watcher = TorchWatcher()
         model1, model2 = _model(), _model()
         real = nn.Linear.register_forward_hook
@@ -376,7 +376,7 @@ class TestRollback:
         assert model1._forward_hooks == {}
         assert watcher._models == {}
         assert watcher._model_counter == 0
-        # 回滚干净后可以重新 watch，key 不残留
+        # 清理后可以重新 watch，不保留旧 key
         assert _collect(watcher, [model1, model2]) == {
             "parameters/weight",
             "parameters/bias",
@@ -385,7 +385,7 @@ class TestRollback:
         }
 
     def test_partial_gradient_hooks_are_removed(self, monkeypatch):
-        """同一模型内挂到一半失败，已挂上的梯度 hook 也要摘掉"""
+        """部分梯度回调注册失败时，移除已注册的回调"""
         watcher = TorchWatcher()
         model = nn.Sequential(nn.Linear(2, 3), nn.Linear(3, 1))
         real = torch.Tensor.register_hook
@@ -494,7 +494,7 @@ class TestPendingBuffer:
 
 class TestIsolation:
     def test_hook_failure_does_not_break_training(self, monkeypatch):
-        """分桶异常被吞掉，forward/backward 不受影响"""
+        """分桶异常不影响前向和反向计算"""
         watcher = TorchWatcher()
         model = _model()
         watcher.watch(model, log="all", log_freq=1)
@@ -535,7 +535,7 @@ class TestIsolation:
         watcher.unwatch()
 
     def test_dead_run_skips_collection(self):
-        """Run 结束后 hook 立即短路"""
+        """Run 结束后回调不再采集"""
         watcher = TorchWatcher(is_alive=lambda: False)
         model = _model()
         watcher.watch(model, log="all", log_freq=1)
@@ -543,7 +543,7 @@ class TestIsolation:
         assert watcher.pop_pending() == {}
 
     def test_model_can_be_collected(self):
-        """watcher 不持有模型强引用，模型被回收后条目自动清理"""
+        """模型回收后自动清理追踪信息，不延长模型生命周期"""
         watcher = TorchWatcher()
         model = _model()
         watcher.watch(model, log="all", log_freq=1)
@@ -604,7 +604,7 @@ class TestFactory:
 
 
 class TestWandbCompat:
-    """wandb 兼容参数：能支持的映射过来，不能支持的提示一次后忽略"""
+    """支持的 wandb 参数直接映射，不支持的参数提示后忽略"""
 
     @pytest.fixture(autouse=True)
     def _reset_warnings(self, monkeypatch):
@@ -677,7 +677,7 @@ class TestWandbCompat:
         assert _collect(TorchWatcher(), _model(), idx=0) == {"parameters/weight", "parameters/bias"}
 
     def test_idx_sequence_is_ignored(self, monkeypatch):
-        """wandb 允许传索引列表，这里暂不支持，提示后回落到 Run 级编号"""
+        """不支持索引列表，提示后使用 Run 自动编号"""
         warning = self._capture_warnings(monkeypatch)
         keys = _collect(TorchWatcher(), _model(), idx=[0, 1])
         assert keys == {"parameters/weight", "parameters/bias"}
@@ -696,7 +696,7 @@ class TestWandbCompat:
         warning.assert_called_once()
 
     def test_unknown_kwargs_warn_and_ignore(self, monkeypatch):
-        """暂不支持的采集能力（如激活值直方图）降级为提示 + 忽略"""
+        """不支持的采集选项（如激活值直方图）提示后忽略"""
         warning = self._capture_warnings(monkeypatch)
         watcher = TorchWatcher()
         model = _model()

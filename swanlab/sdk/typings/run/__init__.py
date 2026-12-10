@@ -56,8 +56,8 @@ WatchLogType = Literal["gradients", "parameters", "all"]
 """
 `watch()` 的采集内容
 
-* `gradients`: 只采集梯度直方图，落为 `gradients/<模型前缀><参数名>`
-* `parameters`: 只采集权重直方图，落为 `parameters/<模型前缀><参数名>`
+* `gradients`: 采集梯度直方图，指标名为 `gradients/<模型前缀><参数名>`
+* `parameters`: 采集权重直方图，指标名为 `parameters/<模型前缀><参数名>`
 * `all`: 两者都采集
 
 传 `None` 可完全不挂直方图 hook（兼容 wandb 的同名参数）。

@@ -176,7 +176,7 @@ class Run:
         self._api_lock = threading.RLock()
         # skip_store 下 live 策略降级为 now 的告警是否已发出（每 Run 一次）
         self._skip_store_live_warned = False
-        # 运行时组件（watch 的 hook 需要 Run 存活判定，避免 Run 结束后继续采集）
+        # watch 回调通过 Run 存活状态决定是否继续采集
         self._components = Components(ctx, is_alive=lambda: self.alive)
         # 回调器
         self._callbacker = self._ctx.callbacker
@@ -594,9 +594,8 @@ class Run:
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None, *, flush_watch: bool = False):
         """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。
 
-        :param flush_watch: 是否把 watch 缓冲里的直方图并入本次事件。只有 ``Run.log()`` 主路径
-            传 ``True``；``async_log`` 后台回调不消费缓冲，避免抢走主训练循环尚未 backward
-            完的直方图。
+        :param flush_watch: 是否把 watch 缓冲中的直方图并入本次事件。只有 ``Run.log()``
+            传 ``True``；``async_log`` 不读取该缓冲，避免提前上报主训练循环尚未完成采集的数据。
         """
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
@@ -1231,9 +1230,8 @@ class Run:
             self._sync_cloud_status()
         had_cloud_path = bool(self._path)
         greeting.goodbye(self._ctx, self)
-        # 1.5 兜底上报 watch 缓冲里剩余的直方图
-        # 必须放在状态切换之前、组件停止之前：状态变更后 hook 会立即短路，组件停止后队列
-        # 不再接收事件；且只能直接调 _log_impl（log 带 must_alive 守卫此时会报错）
+        # 1.5 上报 watch 缓冲中剩余的直方图
+        # 必须在状态切换和组件停止前执行；_log_impl 不受 log 的存活检查限制
         with safe.block(level="debug", message="watch flush failed during run finish"):
             self._flush_watch()
         # 2. 运行结束，清理组件
@@ -1291,11 +1289,7 @@ class Run:
         console.reset()
 
     def _flush_watch(self) -> None:
-        """把 watch 缓冲里剩余的直方图并入一次上报，避免末轮未 log 时丢数据。
-
-        用户从没调用过 ``log()``、或最后一轮 forward/backward 之后没有 log 时，
-        这些直方图只在 ``finish()`` 里兜底上报，step 沿用自动自增。
-        """
+        """在 ``finish()`` 时上报剩余的 watch 直方图，step 使用自动自增值。"""
         pending = self._components.watcher.pop_pending()
         if not pending:
             return
