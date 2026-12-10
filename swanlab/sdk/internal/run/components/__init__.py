@@ -7,9 +7,11 @@
 
 from __future__ import annotations
 
+from typing import Callable, Optional
+
 from swanlab.sdk.internal.bus import EmitterProtocol, RunEmitter
 from swanlab.sdk.internal.context import RunContext
-from swanlab.sdk.internal.pkg import console, fork
+from swanlab.sdk.internal.pkg import console, fork, safe
 from swanlab.sdk.internal.run.components.asynctask import AsyncTaskManager
 from swanlab.sdk.internal.run.components.config import (
     Config,
@@ -26,17 +28,21 @@ from swanlab.sdk.internal.run.components.consumer import (
 )
 from swanlab.sdk.internal.run.components.null import NullConsumer, NullEmitter, NullTerminalProxy
 from swanlab.sdk.internal.run.components.terminal import TerminalProxy, TerminalProxyProtocol
+from swanlab.sdk.internal.run.components.watch import NullWatcher, TorchWatcher, WatcherProtocol
 
 __all__ = [
     "Components",
     "Config",
     "ConsumerProtocol",
     "TerminalProxyProtocol",
+    "WatcherProtocol",
     "AsyncTaskManager",
     "BackgroundConsumer",
     "NullConsumer",
     "NullEmitter",
     "NullTerminalProxy",
+    "NullWatcher",
+    "TorchWatcher",
 ]
 
 
@@ -51,7 +57,11 @@ class Components:
     Run 只持有 Components 引用，通过属性访问需要的组件。
     """
 
-    def __init__(self, ctx: RunContext) -> None:
+    def __init__(self, ctx: RunContext, *, is_alive: Optional[Callable[[], bool]] = None) -> None:
+        """
+        :param ctx: Run 上下文
+        :param is_alive: 供 watch 回调检查 Run 是否存活
+        """
         self._ctx = ctx
         self._init_pid = fork.current_pid()
 
@@ -61,6 +71,7 @@ class Components:
         self._consumer = _factory_consumer(ctx, self._emitter)
         self._config = _factory_config(ctx, self._emitter)
         self._terminal: TerminalProxyProtocol = _factory_terminal(ctx, self._emitter, self._init_pid)
+        self._watcher: WatcherProtocol = _factory_watcher(ctx, is_alive)
 
     # ----------------------------------
     # 组件访问
@@ -86,6 +97,10 @@ class Components:
     def terminal(self) -> TerminalProxyProtocol:
         return self._terminal
 
+    @property
+    def watcher(self) -> WatcherProtocol:
+        return self._watcher
+
     # ----------------------------------
     # 生命周期：启动
     # ----------------------------------
@@ -106,6 +121,9 @@ class Components:
 
         :param async_log_timeout: async_log 任务等待超时
         """
+        # 0. 先移除 watch 回调，避免停止过程中继续采集
+        with safe.block(level="debug", message="watch unwatch failed during run stop"):
+            self._watcher.unwatch()
         # 1. 等待异步任务完成
         console.debug("Waiting for async_log tasks to complete...")
         self._asynctask.shutdown(timeout=async_log_timeout)
@@ -170,3 +188,9 @@ def _factory_terminal(ctx: RunContext, e: EmitterProtocol, init_pid: int) -> Ter
         max_log_length=settings.terminal.max_length,
         init_pid=init_pid,
     )
+
+
+def _factory_watcher(ctx: RunContext, is_alive: Optional[Callable[[], bool]]) -> WatcherProtocol:
+    if ctx.config.settings.mode == "disabled":
+        return NullWatcher()
+    return TorchWatcher(is_alive=is_alive)

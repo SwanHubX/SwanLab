@@ -28,6 +28,8 @@ from .cmd.run import (
     log_text,
     log_video,
     save,
+    unwatch,
+    watch,
 )
 from .cmd.sync import build_sync_range, sync
 from .internal import impl, pkg
@@ -62,6 +64,8 @@ __all__ = [
     "log_echarts",
     "log_html",
     "log_histogram",
+    "watch",
+    "unwatch",
     "log_object3d",
     "log_molecule",
     "async_log",

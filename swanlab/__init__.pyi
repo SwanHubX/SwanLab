@@ -40,6 +40,8 @@ from .sdk.typings.run import (
     ParallelType,
     ResumeType,
     SaveType,
+    WatchLogType,
+    WatchModelsType,
 )
 from .sdk.typings.run.transforms import CaptionsType
 from .sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
@@ -70,6 +72,8 @@ __all__ = [
     "log_echarts",
     "log_html",
     "log_histogram",
+    "watch",
+    "unwatch",
     "log_object3d",
     "log_molecule",
     "define_metric",
@@ -686,6 +690,78 @@ def log_histogram(
         >>> import swanlab
         >>> swanlab.init(mode="offline")
         >>> swanlab.log_histogram(key="weights", data=[0.1, 0.2, 0.3], bins=16)
+        >>> swanlab.finish()
+    """
+    ...
+
+def watch(
+    models: WatchModelsType,
+    log: Optional[WatchLogType] = "gradients",
+    log_freq: int = 1000,
+    bins: int = 64,
+    prefix: Optional[str] = None,
+    **kwargs: Any,
+) -> None:
+    """Collect weight and gradient histograms of PyTorch models automatically.
+
+    Registers hooks on *models*; nothing is emitted until the next forward / backward.
+    Collected histograms are merged into the next :func:`log` event, so they share the
+    same step as the user's metrics and never advance the global step themselves.
+
+    Keys are ``gradients/<prefix><param>`` and ``parameters/<prefix><param>``, which the
+    web UI groups into two sections. A single model has no prefix by default; several
+    models get ``model_<n>`` (or the mapping key) so they stay distinguishable.
+
+    :param models: One model, a sequence of models, or a ``{name: model}`` mapping.
+    :param log: ``"gradients"`` for gradient histograms, ``"parameters"`` for weight
+        histograms, ``"all"`` for both, ``None`` to register no histogram hook.
+    :param log_freq: Frequency in forward / backward calls. Defaults to ``1000``.
+    :param bins: Number of histogram buckets, ``1..512``. Defaults to ``64``.
+    :param prefix: Optional custom prefix placed right after ``gradients/`` /
+        ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
+    :param log_graph: wandb-compatible flag. Model topology graphs are not supported yet, so it
+        is reported once via ``console.warning`` and ignored.
+    :param num_bins: wandb-compatible alias for ``bins``. It applies while ``bins`` keeps its
+        default value; when both are customized and differ, ``bins`` wins with a warning.
+    :param idx: Starting index for the automatic ``model_<n>`` prefix. Ignored when ``prefix``
+        is given.
+    :param criterion: Accepted for wandb compatibility and ignored, exactly like wandb itself.
+    :param kwargs: Any other keyword is treated as an unsupported collection option: it is
+        reported once and ignored, so extra wandb arguments never break training.
+    :raises RuntimeError: If called without an active run.
+    :raises ValueError: If the model is already watched, its generated model prefix is already
+        in use, or ``log`` / ``log_freq`` / ``bins`` is invalid.
+    :raises TypeError: If ``models`` is not a ``torch.nn.Module``.
+    :raises ImportError: If ``torch`` or ``numpy`` is not installed. NumPy is available through
+        the ``swanlab[media]`` extra.
+
+    Examples:
+
+        >>> import swanlab, torch
+        >>> model = torch.nn.Linear(10, 2)
+        >>> swanlab.init(mode="offline")
+        >>> swanlab.watch(model, log="all", log_freq=100)
+        >>> model(torch.randn(4, 10)).sum().backward()
+        >>> swanlab.log({"loss": 0.5})
+        >>> swanlab.finish()
+    """
+    ...
+
+def unwatch(models: Optional[WatchModelsType] = None) -> None:
+    """Remove the weight / gradient histogram hooks registered by :func:`watch`.
+
+    :param models: Models to unwatch. ``None`` removes every hook registered by the current
+        run and clears its model registry. Models that were never watched are a safe no-op.
+    :raises RuntimeError: If called without an active run.
+
+    Examples:
+
+        >>> import swanlab, torch
+        >>> model = torch.nn.Linear(10, 2)
+        >>> swanlab.init(mode="offline")
+        >>> swanlab.watch(model)
+        >>> swanlab.unwatch(model)  # one model
+        >>> swanlab.unwatch()       # every watched model
         >>> swanlab.finish()
     """
     ...
