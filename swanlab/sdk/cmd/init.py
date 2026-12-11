@@ -122,7 +122,7 @@ def init(
 ) -> Run:
     """Initialize a new SwanLab run to track experiments.
 
-    This function starts a new run for logging metrics, artifacts, and metadata.
+    This function starts a new run for logging metrics, sources, and metadata.
     After calling this, use `swanlab.log()` to log data and `swanlab.finish()` to
     close the run. SwanLab automatically finishes runs at program exit.
 
