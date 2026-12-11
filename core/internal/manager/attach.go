@@ -265,12 +265,13 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 	}
 
 	res, err := s.buildCloudResources(cloudAttachParams{
-		http:         httpClient,
-		api:          apiClient,
-		workspace:    workspace,
-		project:      projectName,
-		projectID:    project.CUID,
-		experimentID: experiment.CUID,
+		http:           httpClient,
+		api:            apiClient,
+		workspace:      workspace,
+		project:        projectName,
+		projectID:      project.CUID,
+		projectVersion: int32(project.Version),
+		experimentID:   experiment.CUID,
 	})
 	if err != nil {
 		return fmt.Errorf("attach: build resources: %w", err)
