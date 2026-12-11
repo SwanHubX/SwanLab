@@ -2,7 +2,7 @@
 @author: Nexisato
 @file: test_create_core.py
 @time: 2026/11/9
-@description: create_core 的默认 CorePython 路由、Go core 启用与缺失回退测试。
+@description: create_core 的 CoreGo 路由、core_python 切回与缺失回退测试。
 """
 
 from pathlib import Path
@@ -55,19 +55,7 @@ def _capture_warnings(monkeypatch) -> List[str]:
     return warnings
 
 
-def test_default_uses_core_python_without_locating_binary(monkeypatch):
-    def fail() -> Path:
-        raise AssertionError("default core_python path must not locate the core binary")
-
-    monkeypatch.setattr(runtime_module, "locate_core_binary", fail)
-
-    core = core_factory.create_core(_ctx("online"))
-
-    assert helper.get_core_impl() == "python"
-    assert isinstance(core, CorePython)
-
-
-def test_core_go_opt_in_uses_core_go_when_binary_available(monkeypatch, tmp_path):
+def test_core_impl_uses_core_go_when_binary_available(monkeypatch, tmp_path):
     helper.set_core_impl(CoreEnum.CORE)
     binary = _write_binary(tmp_path / "swanlab-core")
     monkeypatch.setattr(runtime_module, "locate_core_binary", lambda: binary)
@@ -271,6 +259,25 @@ class TestDetachIgnoredForCorePython:
         assert len(warnings) == 1
         assert "falling back" in warnings[0]
         assert "detach" not in warnings[0]
+
+
+def test_non_executable_binary_falls_back_to_core_python_and_warns_once(monkeypatch, tmp_path):
+    """二进制存在但不可执行（如 noexec 或无 +x 的 SMB 挂载）时，回退 CorePython 并告警一次。"""
+    helper.set_core_impl(CoreEnum.CORE)
+    binary = _write_binary(tmp_path / "swanlab-core")
+    monkeypatch.delenv("SWANLAB_CORE_BINARY", raising=False)
+    monkeypatch.setattr(runtime_module, "_PACKAGED_BINARY", binary)
+    monkeypatch.setattr(runtime_module.os, "access", lambda path, mode: False)
+    warnings = _capture_warnings(monkeypatch)
+
+    first = core_factory.create_core(_ctx("online"))
+    second = core_factory.create_core(_ctx("offline"))
+
+    assert isinstance(first, CorePython)
+    assert isinstance(second, CorePython)
+    assert len(warnings) == 1
+    assert "not executable" in warnings[0]
+    assert "falling back" in warnings[0]
 
 
 class TestLogDirRouting:

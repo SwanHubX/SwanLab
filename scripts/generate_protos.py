@@ -8,7 +8,6 @@
 
 1. 前往页面安装protobuf 35.1: https://github.com/protocolbuffers/protobuf/releases/tag/v35.1，与仓库内生成产物版本保持一致
 2. go install google.golang.org/protobuf/cmd/protoc-gen-go@v1.36.11
-3. go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@v1.6.1
 
 """
 
@@ -99,8 +98,6 @@ def generate_go_protos(proto_dir: Path, output_dir: Path):
         f"-I{proto_dir}",
         f"--go_out={output_dir}",
         "--go_opt=paths=source_relative",
-        f"--go-grpc_out={output_dir}",
-        "--go-grpc_opt=paths=source_relative",
     ]
 
     proto_files = [p.relative_to(proto_dir).as_posix() for p in proto_dir.glob("**/*.proto")]

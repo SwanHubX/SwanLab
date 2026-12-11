@@ -235,6 +235,22 @@ def test_spawn_core_rejects_negative_idle_timeout(tmp_path, runtime_lease):
         spawn_core(binary, runtime_lease, detach=True, idle_timeout=-1.0)
 
 
+def test_spawn_core_oserror_includes_core_python_hint(tmp_path, monkeypatch, runtime_lease):
+    binary = _make_binary(tmp_path)
+
+    def fail_popen(*args, **kwargs):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(process_module.subprocess, "Popen", fail_popen)
+
+    with pytest.raises(CoreGoError) as caught:
+        spawn_core(binary, runtime_lease)
+
+    assert caught.value.stage is Stage.SPAWN
+    assert caught.value.reason is ReasonCode.SPAWN_FAILED
+    assert "SWANLAB_REQUIRE=core_python" in caught.value.message
+
+
 def test_spawn_core_resolves_relative_log_dir_into_argv(tmp_path, monkeypatch, runtime_lease):
     binary = _make_binary(tmp_path)
     captured = _capture_popen(monkeypatch)

@@ -7,6 +7,7 @@ import (
 )
 
 // ProjectSpec 描述假云端项目查询响应与元信息。
+// Legacy 为 true 时模拟多视图上线前的历史项目，响应不带 version（等于 0）。
 type ProjectSpec struct {
 	Owner       string
 	Name        string
@@ -15,6 +16,7 @@ type ProjectSpec struct {
 	GroupOwner  string
 	Version     int
 	Experiments int
+	Legacy      bool
 }
 
 // ExperimentSpec 描述假云端实验创建/续传响应。
@@ -43,6 +45,7 @@ type RunSpec struct {
 	ServerUp    *atomic.Bool
 	HouseUp     *atomic.Bool
 	DownStatus  int
+	Legacy      bool
 }
 
 func orDefault(v, fallback string) string {
@@ -100,15 +103,21 @@ func (c *Cloud) ServeProject(spec ProjectSpec) {
 	owner := orDefault(spec.Owner, "alice")
 	name := orDefault(spec.Name, "demo")
 	groupOwner := orDefault(spec.GroupOwner, owner)
-	c.ServeJSON(http.MethodGet, "/api/project/"+owner+"/"+name, http.StatusOK, map[string]any{
+	project := map[string]any{
 		"cuid":       orDefault(spec.Cuid, "proj-1"),
 		"name":       name,
 		"path":       orDefault(spec.Path, "/"+owner+"/"+name),
 		"visibility": "PRIVATE",
-		"version":    orDefaultInt(spec.Version, 2),
 		"_count":     map[string]any{"experiments": orDefaultInt(spec.Experiments, 1)},
 		"group":      map[string]any{"username": groupOwner},
-	})
+	}
+	if spec.Legacy {
+		// 历史项目：后端不返回 version，等于 0。
+		project["version"] = 0
+	} else {
+		project["version"] = orDefaultInt(spec.Version, 1)
+	}
+	c.ServeJSON(http.MethodGet, "/api/project/"+owner+"/"+name, http.StatusOK, project)
 }
 
 // ServeExperiment 注册实验创建/续传路由，回显请求中的 name。
@@ -186,6 +195,7 @@ func (c *Cloud) ServeRun(spec RunSpec) {
 		GroupOwner:  groupOwner,
 		Version:     spec.Version,
 		Experiments: spec.Experiments,
+		Legacy:      spec.Legacy,
 	})
 	c.ServeExperiment(ExperimentSpec{
 		Owner:     groupOwner,

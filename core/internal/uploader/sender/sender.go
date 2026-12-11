@@ -24,6 +24,7 @@ const (
 	// columnChunk 是 /series 单次请求的列数上限。
 	columnChunk = 3000
 	// columnTypeSystem 是系统列的云端类型标签，优先于真实类型。
+	// 历史项目的 class 和 sectionType 也用它。
 	columnTypeSystem = "SYSTEM"
 	// 本地校验失败时的确定性错误文案。
 	scalarBlockedMessage   = "scalar record without value or timestamp"
@@ -90,8 +91,13 @@ type Options struct {
 	Project      string
 	ProjectID    string
 	ExperimentID string
-	Files        FileOptions
+	// ProjectVersion 是云端项目版本号，决定列定义上报到新接口还是旧接口。
+	ProjectVersion int32
+	Files          FileOptions
 }
+
+// multiView 判断项目是否使用多视图，历史项目（版本 0）不使用。
+func (o Options) multiView() bool { return o.ProjectVersion >= api.ProjectVersionMultiView }
 
 // validateFileOptions 校验文件类 sender 的必需依赖，避免漏装配后运行期空指针或永久重试。
 func validateFileOptions(opts Options) error {
@@ -125,6 +131,9 @@ func NewAll(opts Options) (map[record.Type]uploader.Sender, error) {
 }
 
 // ColumnSender 上报列定义：先全量编码，再按 3000 条切分提交。
+//
+// 多视图项目上报到 /projects/{username}/{project}/series，历史项目（版本 0）
+// 只能上报到 /experiment/{id}/columns。两者字段不同，分别编码。
 type ColumnSender struct{ opts Options }
 
 // NewColumn 构造列 sender。
@@ -135,32 +144,52 @@ func (s *ColumnSender) Upload(ctx context.Context, records []*recordv1.Record) u
 	if len(records) == 0 {
 		return uploader.Result{}
 	}
+	if !s.opts.multiView() {
+		return s.uploadLegacy(ctx, records)
+	}
+
 	columns := make([]api.ColumnUpload, 0, len(records))
 	for _, rec := range records {
 		column, err := encodeColumn(rec.GetColumn())
 		if err != nil {
-			return uploader.Result{
-				Confirmed: records,
-				Failures: []uploader.Failure{{
-					Message:  "failed to encode column: " + err.Error(),
-					Records:  records,
-					Err:      err,
-					Rejected: true,
-				}},
-			}
+			return columnEncodeFailure(records, err)
 		}
 		columns = append(columns, column)
 	}
+	return uploadColumnBatches(ctx, records, func(ctx context.Context, start, end int) error {
+		return s.opts.API.UploadColumns(ctx, s.opts.Username, s.opts.Project, columns[start:end])
+	})
+}
 
+// uploadLegacy 为历史项目上报列定义。
+func (s *ColumnSender) uploadLegacy(ctx context.Context, records []*recordv1.Record) uploader.Result {
+	columns := make([]api.LegacyColumn, 0, len(records))
+	for _, rec := range records {
+		column, err := encodeLegacyColumn(rec.GetColumn())
+		if err != nil {
+			return columnEncodeFailure(records, err)
+		}
+		columns = append(columns, column)
+	}
+	return uploadColumnBatches(ctx, records, func(ctx context.Context, start, end int) error {
+		return s.opts.API.UploadLegacyColumns(ctx, s.opts.ExperimentID, columns[start:end])
+	})
+}
+
+// uploadColumnBatches 按 columnChunk 分片提交，submit 收到的是 records 的下标区间。
+func uploadColumnBatches(
+	ctx context.Context,
+	records []*recordv1.Record,
+	submit func(ctx context.Context, start, end int) error,
+) uploader.Result {
 	var confirmed []*recordv1.Record
 	var failures []uploader.Failure
 	for start := 0; start < len(records); start += columnChunk {
 		end := min(start+columnChunk, len(records))
-		batch := records[start:end]
-		if err := s.opts.API.UploadColumns(ctx, s.opts.Username, s.opts.Project, columns[start:end]); err != nil {
+		if err := submit(ctx, start, end); err != nil {
 			failures = append(failures, uploader.Failure{
 				Message:  err.Error(),
-				Records:  batch,
+				Records:  records[start:end],
 				Err:      err,
 				Rejected: !isRetryable(err),
 			})
@@ -177,9 +206,22 @@ func (s *ColumnSender) Upload(ctx context.Context, records []*recordv1.Record) u
 				Failures:  failures,
 			}
 		}
-		confirmed = append(confirmed, batch...)
+		confirmed = append(confirmed, records[start:end]...)
 	}
 	return uploader.Result{Confirmed: confirmed, Failures: failures}
+}
+
+// columnEncodeFailure 构造编码失败的结果：整批标记为不可重试。
+func columnEncodeFailure(records []*recordv1.Record, err error) uploader.Result {
+	return uploader.Result{
+		Confirmed: records,
+		Failures: []uploader.Failure{{
+			Message:  "failed to encode column: " + err.Error(),
+			Records:  records,
+			Err:      err,
+			Rejected: true,
+		}},
+	}
 }
 
 // encodeColumn 把列记录转成云端 DTO；未知类型返回错误。
@@ -205,6 +247,39 @@ func encodeColumn(record *columnv1.ColumnRecord) (api.ColumnUpload, error) {
 	}
 	if record.GetHidden() {
 		column.Hidden = true
+	}
+	return column, nil
+}
+
+// encodeLegacyColumn 把列记录转成历史项目的上报格式，
+// 字段取舍与 Python 端的 encode_desprecated_column 一致。
+func encodeLegacyColumn(record *columnv1.ColumnRecord) (api.LegacyColumn, error) {
+	if record == nil {
+		return api.LegacyColumn{}, errors.New("missing column payload")
+	}
+	typ, ok := columnTypeNames[record.GetColumnType()]
+	if !ok {
+		return api.LegacyColumn{}, fmt.Errorf("unsupported column type %s", record.GetColumnType())
+	}
+	column := api.LegacyColumn{
+		Key:         record.GetColumnKey(),
+		Type:        typ,
+		Name:        record.GetColumnName(),
+		SectionName: record.GetSectionName(),
+		ChartIndex:  record.GetChartIndex(),
+		ChartName:   record.GetChartName(),
+		MetricName:  record.GetMetricName(),
+	}
+	if record.GetColumnClass() == columnv1.ColumnClass_COLUMN_CLASS_SYSTEM {
+		column.Class = columnTypeSystem
+		column.SectionType = columnTypeSystem
+	}
+	// yRange 只对数值列生效，且必须成对上报（缺省的一侧为 nil，序列化为 null）。
+	if yRange := record.GetYRange(); yRange != nil && record.GetColumnType() == columnv1.ColumnType_COLUMN_TYPE_SCALAR {
+		column.YRange = &[2]*float64{yRange.Min, yRange.Max}
+	}
+	if colors := record.GetMetricColors(); colors != nil {
+		column.MetricColors = &[2]string{colors.GetLight(), colors.GetDark()}
 	}
 	return column, nil
 }

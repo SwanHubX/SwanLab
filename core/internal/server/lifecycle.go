@@ -2,7 +2,7 @@ package server
 
 import "sync"
 
-// ServiceState 表示 gRPC 服务的进程级生命周期状态。
+// ServiceState 表示 Core 服务的进程级生命周期状态。
 type ServiceState int32
 
 const (

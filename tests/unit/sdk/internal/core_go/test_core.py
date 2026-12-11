@@ -115,7 +115,7 @@ def test_unknown_exception_is_wrapped_as_terminal():
     with pytest.raises(CoreGoError) as caught:
         core.upsert_scalars([ScalarRecord(key="loss", step=1)])
 
-    assert caught.value.reason is ReasonCode.GRPC_ERROR
+    assert caught.value.reason is ReasonCode.RPC_ERROR
     assert caught.value.retryable is False
     assert isinstance(caught.value.__cause__, RuntimeError)
 
@@ -159,7 +159,7 @@ def test_core_go_does_not_log_on_upsert_failure(monkeypatch):
 
 
 def test_default_protocol_swallows_upsert_error(monkeypatch):
-    """默认实现（CorePython 路径）保持吞异常语义。"""
+    """基类默认实现（CorePython 路径）保持吞异常语义。"""
     monkeypatch.setattr(pkg_console, "trace", lambda *args, **kwargs: None)
 
     class BoomCore(NullCoreProtocol):
@@ -170,7 +170,7 @@ def test_default_protocol_swallows_upsert_error(monkeypatch):
 
 
 def test_default_protocol_swallows_histogram_error(monkeypatch):
-    """默认实现（CorePython 路径）对直方图同样吞异常。"""
+    """基类默认实现（CorePython 路径）对直方图同样吞异常。"""
     monkeypatch.setattr(pkg_console, "trace", lambda *args, **kwargs: None)
 
     class BoomCore(NullCoreProtocol):
@@ -188,10 +188,10 @@ def test_core_protocol_error_carries_retryable():
 @pytest.mark.parametrize(
     "message, expected",
     [
-        ("[RPC/SESSION_NOT_FOUND] gone (grpc=NOT_FOUND)", True),
+        ("[RPC/SESSION_NOT_FOUND] gone (status=NOT_FOUND)", True),
         ("[RPC/NOT_STARTED] run is not running", True),
         ("[RPC/CLOSED] channel closed", True),
-        ("[RPC/GRPC_UNAVAILABLE] connect failed", False),
+        ("[RPC/RPC_UNAVAILABLE] connect failed", False),
         ("plain failure", False),
     ],
 )
@@ -293,7 +293,7 @@ def test_disabled_start_is_noop_without_binary():
 
 @pytest.mark.parametrize(
     "reason",
-    [ReasonCode.GRPC_UNAVAILABLE, ReasonCode.DEADLINE_EXCEEDED, ReasonCode.CHANNEL_TIMEOUT],
+    [ReasonCode.RPC_UNAVAILABLE, ReasonCode.DEADLINE_EXCEEDED, ReasonCode.CHANNEL_TIMEOUT],
 )
 def test_owned_core_process_exit_makes_any_retryable_error_terminal(fake_launcher_cls, reason):
     """独占进程已退出时，所有可重试错误都止损，不必只看 UNAVAILABLE。"""
@@ -437,7 +437,7 @@ def test_core_go_rejects_negative_idle_timeout():
         CoreGo("online", detach=True, idle_timeout=-1.0)
 
 
-@pytest.mark.parametrize("reason", [ReasonCode.FAILED_PRECONDITION, ReasonCode.GRPC_UNAVAILABLE])
+@pytest.mark.parametrize("reason", [ReasonCode.FAILED_PRECONDITION, ReasonCode.RPC_UNAVAILABLE])
 def test_detached_reuse_dying_core_spinup_retries_and_recovers(install_fake_launcher, monkeypatch, tmp_path, reason):
     """复用正在空闲退出的 Core 导致 spinup 失败时，应关闭旧通道并重试拉起。"""
     binary = tmp_path / "swanlab-core"
@@ -515,20 +515,20 @@ def test_detached_reuse_non_retryable_spinup_error_does_not_retry(install_fake_l
 
 
 @pytest.mark.parametrize(
-    "stage, reason, grpc_name, expected_kind",
+    "stage, reason, status_name, expected_kind",
     [
-        (Stage.RUN_START, ReasonCode.GRPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_TRANSIENT),
-        (Stage.RUN_START, ReasonCode.GRPC_ERROR, "UNAUTHENTICATED", CORE_ERROR_KIND_AUTH),
+        (Stage.RUN_START, ReasonCode.RPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_TRANSIENT),
+        (Stage.RUN_START, ReasonCode.RPC_ERROR, "UNAUTHENTICATED", CORE_ERROR_KIND_AUTH),
         (Stage.RUN_START, ReasonCode.INVALID_ARGUMENT, "INVALID_ARGUMENT", CORE_ERROR_KIND_OTHER),
-        (Stage.SPINUP, ReasonCode.GRPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_OTHER),
+        (Stage.SPINUP, ReasonCode.RPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_OTHER),
     ],
 )
 def test_deliver_run_start_populates_error_kind(
-    install_fake_launcher, monkeypatch, tmp_path, stage, reason, grpc_name, expected_kind
+    install_fake_launcher, monkeypatch, tmp_path, stage, reason, status_name, expected_kind
 ):
     binary = tmp_path / "swanlab-core"
     install_fake_launcher(core_module, owns_process=True, abort_increments_closed=True)
-    raised = CoreGoError(stage, reason, "start failed", grpc_name=grpc_name)
+    raised = CoreGoError(stage, reason, "start failed", status_name=status_name)
 
     class StartErrorRpc(FakeRpc):
         def __init__(self, _channel) -> None:
@@ -603,7 +603,7 @@ def test_confirm_run_finish_clears_stale_last_error():
     assert core_ok.last_error is None
 
     # 3. confirm 自身抛出新的可重试错误时记录新错误
-    fresh = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "transient confirm")
+    fresh = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "transient confirm")
     rpc_err = ConfirmRpc(ConfirmRunFinishResponse(success=True), err=fresh)
     core_err = _running_core(rpc_err)
     core_err._state = CoreState.FINISHED  # noqa: SLF001
@@ -646,7 +646,7 @@ def _finished_core(rpc: FakeFinishRpc) -> CoreGo:
 
 
 def test_deliver_finish_rpc_error_is_retryable_and_keeps_running_state():
-    error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "core unreachable")
+    error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "core unreachable")
     rpc = FakeFinishRpc()
     rpc.deliver_error = error
     core = _running_core(cast(FakeRpc, rpc))
@@ -673,7 +673,7 @@ def test_deliver_finish_rejection_is_terminal():
 
 
 def test_confirm_rpc_error_is_retryable_and_keeps_session():
-    error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "stop experiment failed")
+    error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "stop experiment failed")
     rpc = FakeFinishRpc()
     rpc.confirm_error = error
     core = _finished_core(rpc)
@@ -698,7 +698,7 @@ def test_confirm_success_releases_session():
 
 def test_confirm_retry_after_retryable_failure_succeeds():
     rpc = FakeFinishRpc()
-    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "503")
+    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "503")
     core = _finished_core(rpc)
 
     assert core.confirm_run_finish().success is False
@@ -710,7 +710,7 @@ def test_confirm_retry_after_retryable_failure_succeeds():
 
 def test_close_after_confirm_failure_tears_down():
     rpc = FakeFinishRpc()
-    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "503")
+    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "503")
     core = _finished_core(rpc)
     core.confirm_run_finish()
 

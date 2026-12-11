@@ -86,7 +86,7 @@ class CoreGoBase(Generic[_StateT]):
     def _as_core_error(exc: BaseException, stage: Stage) -> CoreGoError:
         if isinstance(exc, CoreGoError):
             return exc
-        return CoreGoError(stage, ReasonCode.GRPC_ERROR, str(exc), cause=exc)
+        return CoreGoError(stage, ReasonCode.RPC_ERROR, str(exc), cause=exc)
 
     def _owned_by_current_process(self) -> bool:
         # 只拦真正的 os.fork()；macOS 默认 spawn，不会继承本对象。

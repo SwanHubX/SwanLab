@@ -290,11 +290,12 @@ func (s *syncSession) flush(ctx context.Context, factory *client.Factory) (Flush
 	tracker.SetState(operationv1.CoreState_CORE_STATE_RUNNING)
 
 	senderOpts := sender.Options{
-		API:          apiClient,
-		Username:     workspace,
-		Project:      projectName,
-		ProjectID:    project.CUID,
-		ExperimentID: experiment.CUID,
+		API:            apiClient,
+		Username:       workspace,
+		Project:        projectName,
+		ProjectID:      project.CUID,
+		ProjectVersion: int32(project.Version),
+		ExperimentID:   experiment.CUID,
 		Files: sender.FileOptions{
 			MediaDir:  run.MediaDir(),
 			FilesDir:  run.FilesDir(),

@@ -181,9 +181,12 @@ func (u *Uploader) confirm(records []*recordv1.Record) {
 	if len(records) == 0 {
 		return
 	}
+	// 汇总后一次归还；逐条归还会每次都重建等待通道并唤醒等待者。
+	total := int64(0)
 	for _, rec := range records {
-		u.budget.Release(1, record.Size(rec))
+		total += record.Size(rec)
 	}
+	u.budget.Release(int64(len(records)), total)
 	u.tracker.AdvanceRecords(int64(len(records)))
 	if u.onConfirm != nil {
 		u.onConfirm(records)

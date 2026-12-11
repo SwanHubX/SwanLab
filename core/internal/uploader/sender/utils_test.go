@@ -1,14 +1,21 @@
 package sender
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
 	"errors"
+	"fmt"
 	"io/fs"
+	"math/rand"
 	"net/http"
+	"os"
 	"path/filepath"
 	"testing"
 
 	"golang.org/x/sync/semaphore"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/uploader"
@@ -39,6 +46,97 @@ func TestFileMD5(t *testing.T) {
 	}
 	if _, err := fileMD5(filepath.Join(t.TempDir(), "missing")); err == nil {
 		t.Fatal("fileMD5 on a missing file should fail")
+	}
+
+	// 大文件跨多个读取块：确保整个文件参与哈希而不只是首块。
+	large := bytes.Repeat([]byte("swanlab"), 1<<14)
+	largePath := writeSaveFile(t, t.TempDir(), "large.bin", large)
+	want := fmt.Sprintf("%x", md5.Sum(large))
+	if got, err := fileMD5(largePath); err != nil || got != want {
+		t.Fatalf("fileMD5(large) = %q, %v; want %q", got, err, want)
+	}
+}
+
+// TestEncodeTimestamp 覆盖合法边界、越界值与非法纳秒。
+func TestEncodeTimestamp(t *testing.T) {
+	cases := []struct {
+		name string
+		ts   *timestamppb.Timestamp
+		want string
+		ok   bool
+	}{
+		{"nil", nil, "", false},
+		{"epoch", &timestamppb.Timestamp{}, "1970-01-01T00:00:00Z", true},
+		{"1ns", &timestamppb.Timestamp{Nanos: 1}, "1970-01-01T00:00:00.000000001Z", true},
+		{"100ns", &timestamppb.Timestamp{Nanos: 100}, "1970-01-01T00:00:00.000000100Z", true},
+		{"1us", &timestamppb.Timestamp{Nanos: 1_000}, "1970-01-01T00:00:00.000001Z", true},
+		{"1ms", &timestamppb.Timestamp{Nanos: 1_000_000}, "1970-01-01T00:00:00.001Z", true},
+		{"trailing zero ms", &timestamppb.Timestamp{Nanos: 120_000_000}, "1970-01-01T00:00:00.120Z", true},
+		{"max nanos", &timestamppb.Timestamp{Nanos: 999_999_999}, "1970-01-01T00:00:00.999999999Z", true},
+		{"before epoch", &timestamppb.Timestamp{Seconds: -1, Nanos: 500_000_000}, "1969-12-31T23:59:59.500Z", true},
+		{"min", &timestamppb.Timestamp{Seconds: minTimestampSeconds}, "0001-01-01T00:00:00Z", true},
+		{"below min", &timestamppb.Timestamp{Seconds: minTimestampSeconds - 1}, "", false},
+		{"max", &timestamppb.Timestamp{Seconds: maxTimestampSeconds, Nanos: 999_999_999}, "9999-12-31T23:59:59.999999999Z", true},
+		{"above max", &timestamppb.Timestamp{Seconds: maxTimestampSeconds + 1}, "", false},
+		{"nanos at second", &timestamppb.Timestamp{Nanos: nanoPerSecond}, "", false},
+		{"negative nanos", &timestamppb.Timestamp{Nanos: -1}, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := encodeTimestamp(tc.ts)
+			if ok != tc.ok || got != tc.want {
+				t.Fatalf("encodeTimestamp(%v) = %q, %v; want %q, %v", tc.ts, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// TestEncodeTimestampMatchesProtojson 以 protojson 为真值做差分，防止排版规则漂移。
+func TestEncodeTimestampMatchesProtojson(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	for i := 0; i < 20000; i++ {
+		ts := &timestamppb.Timestamp{
+			Seconds: rng.Int63n(maxTimestampSeconds-minTimestampSeconds+1) + minTimestampSeconds,
+			Nanos:   rng.Int31n(nanoPerSecond),
+		}
+		raw, err := protojson.Marshal(ts)
+		if err != nil {
+			t.Fatalf("protojson.Marshal(%v): %v", ts, err)
+		}
+		want := string(raw[1 : len(raw)-1])
+		if got, ok := encodeTimestamp(ts); !ok || got != want {
+			t.Fatalf("encodeTimestamp(%v) = %q, %v; want %q", ts, got, ok, want)
+		}
+	}
+}
+
+// BenchmarkEncodeTimestamp 钉住时间戳格式化基准，改动需同机同 Go 版本对照。
+func BenchmarkEncodeTimestamp(b *testing.B) {
+	ts := &timestamppb.Timestamp{Seconds: 1_700_000_000, Nanos: 123_456_000}
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, ok := encodeTimestamp(ts); !ok {
+			b.Fatal("encodeTimestamp failed")
+		}
+	}
+}
+
+// BenchmarkFileMD5 覆盖小文件与大文件两种读取规模。
+func BenchmarkFileMD5(b *testing.B) {
+	dir := b.TempDir()
+	for _, size := range []int{4 << 10, 1 << 20} {
+		path := filepath.Join(dir, fmt.Sprintf("%d.bin", size))
+		if err := os.WriteFile(path, bytes.Repeat([]byte("s"), size), 0o600); err != nil {
+			b.Fatal(err)
+		}
+		b.Run(fmt.Sprintf("%dKiB", size>>10), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if _, err := fileMD5(path); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 
