@@ -8,6 +8,7 @@
 from swanlab.sdk.internal.run.components.config import config
 
 from .cmd import utils as cmd_utils
+from .cmd.eval import create_eval
 from .cmd.init import init
 from .cmd.login import login, login_cli
 from .cmd.merge_callbacks import merge_callbacks
@@ -72,6 +73,7 @@ __all__ = [
     "merge_settings",
     "merge_callbacks",
     "require",
+    "create_eval",
     "cmd_utils",
     # run
     "has_run",

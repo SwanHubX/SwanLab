@@ -1,0 +1,146 @@
+"""`swanlab.create_eval()`：创建一次评测。
+
+这一层做四件事：参数校验、把状态目录定位到当前 run 的目录下（没有 run 时退回工作目录）、
+**解析这次运行在服务端的身份**（实验 CUID、工作区、项目）、按身份选传输层，然后返回
+:class:`EvalRun`。
+
+**创建本身不发网络请求**：上报先落盘进离线队列，`flush()` 时才交给传输层。默认传输层是
+:class:`HttpEvalTransport`（复用 SDK 已登录客户端：同一套续期、重试与错误语义）；离线、本地
+模式或身份未知时退回 :class:`UnavailableTransport`，此时 `flush()` 明确说明"不会上传"，
+而不是让调用方误以为已经上传。
+"""
+
+import pathlib
+from typing import Any, Optional
+
+from swanlab.sdk.internal.core_python import client as sdk_client
+from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
+from swanlab.sdk.internal.core_python.eval.run import FAILED, FINISHED, EvalRun
+from swanlab.sdk.internal.core_python.eval.transport import EvalTransport
+from swanlab.sdk.internal.run import get_run, has_run
+
+__all__ = ["create_eval", "UnavailableTransport"]
+
+
+class UnavailableTransport:
+    """路由未定稿时的默认传输层：明确失败，不伪装成功。"""
+
+    def _fail(self) -> None:
+        raise NotImplementedError(
+            "SwanLab eval upload routes are not available yet: this build can create an "
+            "evaluation, validate it and queue its records locally, but cannot send them. "
+            "Records stay in the local queue and will be replayed once the routes ship."
+        )
+
+    def create(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def log_summary(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def log_sample(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def finish(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+
+def create_eval(
+    *,
+    step: int,
+    dataset: str,
+    dataset_version: str,
+    scoring_rule: str,
+    metric: Optional[str] = None,
+    metrics: Optional[list[str]] = None,
+    primary: Optional[str] = None,
+    checkpoint: Optional[str] = None,
+    total_samples: Optional[int] = None,
+    manifest_digest: Optional[str] = None,
+    run: Any = None,
+    eval_id: Optional[str] = None,
+    state_dir: Any = None,
+    transport: Optional[EvalTransport] = None,
+) -> EvalRun:
+    """创建一次评测，返回可上报的句柄。
+
+    :param step: 被评的 step
+    :param dataset: 项目内数据集名
+    :param dataset_version: 不可变版本串，必须已归一化（SDK 不做静默改写）
+    :param scoring_rule: 计分规则引用，形如 ``exact_match@v1``
+    :param metric: 指标名（与 ``Series.key`` 规则一致）；单指标时用它
+    :param metrics: 声明多个指标；与 ``metric`` 二选一
+    :param primary: 主指标。**多指标时必填**、且必须是 ``metrics`` 的成员；单指标时可省
+        （唯一那个即主指标）。主指标决定列表页展示哪个指标、列表排序按哪个，
+        以及 ``log()`` 不指定 metric 时记到哪个——所以它必须是显式字段，不能靠数组顺序
+    :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
+    :param total_samples: 目标题数（可选）
+    :param manifest_digest: 数据集内容摘要（64 位小写 hex）。服务端用它把数据集版本做成内容寻址的
+        实体，**创建时必填**；没有打包流程时不能静默编造一个，所以这里不做默认值
+    :param run: 显式指定 run；省略时使用当前 run
+    :param eval_id: 复用既有评测时传入，默认新生成 32 位 hex
+    :param state_dir: 队列与修订号状态目录，默认在 run 目录下
+    :param transport: 传输层。默认按当前运行自动选择：在线且能取到工作区/项目时用
+        :class:`HttpEvalTransport`（复用 SDK 已认证的会话），否则用 :class:`UnavailableTransport`
+        ——后者不会上传，``flush()`` 会明确说明这一点，而不是假装成功
+
+    **续传与恢复语义**（传 ``eval_id`` 复用既有评测时）：
+
+    - 队列里还没确认的记录会按序重放，已登记的 ``(metric, sample_id)`` 会回填进本地查重集合；
+    - 修订号**只前进**：进程重启后新上报会落到新的修订；
+    - 因此**跨进程恢复时，新修订里必须把声明的指标全部报齐**再 ``finish()``——服务端按修订
+      校验完整性，只补报缺的那一个指标，新修订里仍然缺其余指标（会得到带缺项的拒绝，而不是静默通过）；
+    - 同一个进程内不需要这样：``finish()`` 被封口拒绝时（例如缺指标）本地状态会回退到
+      ``RUNNING`` 并把那个修订重新打开，补报落回**同一个**修订后可以再封。
+    """
+    target_run = run
+    if target_run is None and has_run():
+        target_run = get_run()
+    if target_run is None:
+        raise RuntimeError("create_eval() needs an active run: call swanlab.init() first, or pass run=...")
+
+    # 服务端按 `Experiment.cuid` 查实验，`Run.id` 是展示用 ID（发过去只会 404）。取不到 CUID 时
+    # **不猜**：猜错的后果是创建失败在服务端、错误信息离根因很远。
+    run_id = getattr(target_run, "experiment_id", None)
+    if not run_id:
+        raise RuntimeError(
+            "create_eval() needs the experiment CUID of an online run: the server looks experiments up by "
+            "cuid, and Run.id is only the display id. Call swanlab.init() in online mode first (a local or "
+            "offline run has no server-side experiment). If you use a non-default core, note that the "
+            "identity is only exposed by the built-in Python core."
+        )
+
+    if state_dir is None:
+        base = getattr(target_run, "dir", None)
+        state_dir = pathlib.Path(base) / "eval" if base else pathlib.Path.cwd() / ".swanlab" / "eval"
+
+    return EvalRun(
+        run_id=str(run_id),
+        manifest_digest=manifest_digest,
+        step=step,
+        dataset=dataset,
+        dataset_version=dataset_version,
+        scoring_rule=scoring_rule,
+        metric=metric,
+        metrics=metrics,
+        primary=primary,
+        checkpoint=checkpoint,
+        total_samples=total_samples,
+        eval_id=eval_id,
+        state_dir=state_dir,
+        transport=transport or _default_transport(target_run),
+    )
+
+
+def _default_transport(target_run: Any) -> EvalTransport:
+    """按当前运行选择默认传输层：能拿到在线身份就用 HTTP，否则明确不可上传。"""
+    live = sdk_client.current()
+    workspace = getattr(target_run, "workspace", None)
+    project = getattr(target_run, "project", None)
+    if live is None or not workspace or not project:
+        return UnavailableTransport()
+    # 走客户端而不是裸会话：每次请求都经过 `Client.request()`，登录态续期与重试策略都生效。
+    return HttpEvalTransport.from_client(live, username=workspace, project=project)
+
+
+_ = (FINISHED, FAILED)  # re-exported for callers that need the status constants
