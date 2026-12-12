@@ -120,6 +120,16 @@ class Client:
         # 写入登录响应到上下文，由调用者判断是否需要使用
         scope.set_context("login_resp", login_resp)
 
+    @property
+    def base_url(self) -> str:
+        """服务地址（含 ``/api`` 前缀），供需要按同一约定拼路由的调用方复用。"""
+        return self._base_url
+
+    @property
+    def session(self) -> session.SessionWithRetry:
+        """已带好鉴权与重试策略的会话；复用它可以少一次登录握手，也能继承同一套重试策略。"""
+        return self._session
+
     def _refresh_auth(
         self,
         timeout: int = 10,

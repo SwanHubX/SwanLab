@@ -201,12 +201,21 @@ class HttpEvalTransport:
 
     def create(self, payload: dict[str, Any]) -> None:
         eval_id = payload["eval_id"]
+        digest = payload.get("manifest_digest")
+        # 服务端的创建契约要求 `manifestDigest` 是非空字符串（内容寻址的一部分）。缺失时**在本地
+        # 拒绝**：发 `null` 只会换回一个指向字段名的 400，而这个字段该由调用方提供，SDK 不编造。
+        if not isinstance(digest, str) or not digest:
+            raise ValueError(
+                "this evaluation has no manifest_digest: the server requires manifestDigest when creating "
+                "an evaluation. Pass manifest_digest=<64 lowercase hex> to create_eval()/EvalRun — it is the "
+                "content hash of the dataset version and must not be invented."
+            )
         body = {
             "evalId": eval_id,
             "runId": payload["run_id"],
             "step": payload["step"],
             "datasetVersion": payload["dataset_version"],
-            "manifestDigest": payload["manifest_digest"],
+            "manifestDigest": digest,
             "scoringRuleRef": payload["scoring_rule"],
             # 契约：`metrics` 是全集（非空、去重），`primaryMetric` 是显式主指标
             # （多指标必填、必须 ∈ metrics）；单指标时省略，服务端取唯一那个。

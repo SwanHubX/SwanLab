@@ -376,6 +376,34 @@ class Run:
         assert self._ctx.config.settings.run.id is not None, "Run id is not set."
         return self._ctx.config.settings.run.id
 
+    @property
+    def online_context(self) -> Optional[Any]:
+        """当前运行在服务端的身份上下文（工作区/项目/实验 CUID），离线或未知时为 None。"""
+        return getattr(self._core, "online_context", None)
+
+    @property
+    def experiment_id(self) -> Optional[str]:
+        """服务端的实验 CUID。
+
+        评测上报按 CUID 定位实验（``id`` 是展示用的 run ID，服务端查不到），所以需要它的调用方
+        用这里，而不是 ``id``。内置 Python core 之外（例如 Go core 在独立进程里持有身份）时返回
+        ``None``——调用方应据此明确拒绝，而不是猜一个值。
+        """
+        context = self.online_context
+        return getattr(context, "experiment_id", None) if context is not None else None
+
+    @property
+    def workspace(self) -> Optional[str]:
+        """工作区（用户名）；离线或未知时为 None。"""
+        context = self.online_context
+        return getattr(context, "username", None) if context is not None else None
+
+    @property
+    def project(self) -> Optional[str]:
+        """项目名；离线或未知时为 None。"""
+        context = self.online_context
+        return getattr(context, "project", None) if context is not None else None
+
     @cached_property
     def mode(self) -> ModeType:
         """

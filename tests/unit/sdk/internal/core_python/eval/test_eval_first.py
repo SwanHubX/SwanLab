@@ -1258,3 +1258,99 @@ class TestUnknownOutcomeKeepsTheRecord:
         with pytest.raises(EvalServerRejection):
             run.flush()
         assert [r.kind for r in run._queue.pending()] == ["summary"]
+
+
+class TestQueuedFinishSurvivesRestart:
+    """finish 已入队、进程在确认前退出：重启后本地终态必须与那条记录一致。
+
+    否则对象以 RUNNING 对外（还能写入），而服务端可能已经封口；重放成功后状态也得跟着对上。
+    """
+
+    def _run(self, tmp_path, transport=None, **kw):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=transport or RecordingTransport(),
+            **kw,
+        )
+
+    def test_restart_adopts_the_queued_terminal_status(self, tmp_path):
+        first = self._run(tmp_path)
+        first.log(score=0.5, correct=1, incorrect=0)
+        first.finish()
+        # 进程在这里退出：finish 还在队列里，服务端没确认
+        assert [r.kind for r in first._queue.pending()] == ["create", "summary", "finish"]
+
+        restarted = self._run(tmp_path, eval_id=first.eval_id)
+        assert restarted.state == "FINISHED"
+        assert restarted.revision_open is False
+        with pytest.raises(RuntimeError, match="already FINISHED"):
+            restarted.log(score=0.6)
+
+    def test_replaying_the_queued_finish_keeps_the_state_in_sync(self, tmp_path):
+        first = self._run(tmp_path)
+        first.log(score=0.5, correct=1, incorrect=0)
+        first.finish()
+        transport = RecordingTransport()
+        restarted = self._run(tmp_path, transport=transport, eval_id=first.eval_id)
+        assert restarted.flush() == 3
+        assert restarted.state == "FINISHED"  # 重放成功 = 服务端确已封口
+        assert [name for name, _ in transport.calls] == ["create", "log_summary", "finish"]
+
+
+class TestLocalStateCommitsOnlyAfterEnqueue:
+    """入队失败时本地状态不能前进：否则一次失败的写入会变成一次假冲突/假终态。"""
+
+    def _run(self, tmp_path, transport=None):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=transport or RecordingTransport(),
+        )
+
+    def test_failed_sample_enqueue_does_not_register_the_sample(self, tmp_path, monkeypatch):
+        run = self._run(tmp_path)
+        real_enqueue = type(run._queue).enqueue
+
+        def boom(self, kind, revision, payload):
+            if kind == "sample":
+                raise OSError("disk full")
+            return real_enqueue(self, kind, revision, payload)
+
+        monkeypatch.setattr(type(run._queue), "enqueue", boom)
+        with pytest.raises(OSError):
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct")
+
+        monkeypatch.setattr(type(run._queue), "enqueue", real_enqueue)
+        # 重试不能被误报成重复
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct")
+        assert [r.kind for r in run._queue.pending() if r.kind == "sample"] == ["sample"]
+
+    def test_failed_finish_enqueue_leaves_the_eval_running(self, tmp_path, monkeypatch):
+        run = self._run(tmp_path)
+        run.log(score=0.5, correct=1, incorrect=0)
+        real_enqueue = type(run._queue).enqueue
+
+        def boom(self, kind, revision, payload):
+            if kind == "finish":
+                raise OSError("disk full")
+            return real_enqueue(self, kind, revision, payload)
+
+        monkeypatch.setattr(type(run._queue), "enqueue", boom)
+        with pytest.raises(OSError):
+            run.finish()
+        assert run.state == "RUNNING"  # 服务端永远不会知道的终态不能留在本地
+
+        monkeypatch.setattr(type(run._queue), "enqueue", real_enqueue)
+        run.finish()
+        assert run.state == "FINISHED"
