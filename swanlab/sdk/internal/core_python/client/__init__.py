@@ -11,7 +11,19 @@ from swanlab.sdk.internal.pkg import client, console
 from swanlab.sdk.internal.pkg.client import STARTUP_RETRIES
 from swanlab.sdk.typings.pkg.client import JSONBody, JSONDict
 
-__all__ = ["exists", "reset", "new", "current_api_key", "get", "post", "put", "patch", "delete", "STARTUP_RETRIES"]
+__all__ = [
+    "exists",
+    "reset",
+    "new",
+    "current",
+    "current_api_key",
+    "get",
+    "post",
+    "put",
+    "patch",
+    "delete",
+    "STARTUP_RETRIES",
+]
 
 # ==============================================================================
 # 模块级全局状态与代理快捷函数
@@ -32,6 +44,11 @@ def new(api_key: str, base_url: str, timeout: int = 10, *, quiet_transient: bool
         timeout=timeout,
         quiet_transient=quiet_transient,
     )
+    return _default_client
+
+
+def current() -> Optional[client.Client]:
+    """返回当前存活客户端；未初始化时返回 None（不抛错：调用方要能据此降级）。"""
     return _default_client
 
 
