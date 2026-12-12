@@ -1,10 +1,13 @@
 """`swanlab.create_eval()`：创建一次评测。
 
-这一层只做三件事：参数校验、把状态目录定位到当前 run 的目录下（没有 run 时退回工作目录）、
-返回 :class:`EvalRun`。**它不发网络请求**——上报按离线队列先落盘，`flush()` 时交给传输层。
+这一层做四件事：参数校验、把状态目录定位到当前 run 的目录下（没有 run 时退回工作目录）、
+**解析这次运行在服务端的身份**（实验 CUID、工作区、项目）、按身份选传输层，然后返回
+:class:`EvalRun`。
 
-路由定稿前，传输层是 :class:`UnavailableTransport`：`flush()` 会给出明确错误，而不是让调用方
-误以为已经上传。Server 路由合入后把默认传输层换掉即可，调用方代码不变。
+**创建本身不发网络请求**：上报先落盘进离线队列，`flush()` 时才交给传输层。默认传输层是
+:class:`HttpEvalTransport`（复用 SDK 已登录客户端：同一套续期、重试与错误语义）；离线、本地
+模式或身份未知时退回 :class:`UnavailableTransport`，此时 `flush()` 明确说明"不会上传"，
+而不是让调用方误以为已经上传。
 """
 
 import pathlib
@@ -136,12 +139,8 @@ def _default_transport(target_run: Any) -> EvalTransport:
     project = getattr(target_run, "project", None)
     if live is None or not workspace or not project:
         return UnavailableTransport()
-    return HttpEvalTransport(
-        live.session,
-        live.base_url,
-        username=workspace,
-        project=project,
-    )
+    # 走客户端而不是裸会话：每次请求都经过 `Client.request()`，登录态续期与重试策略都生效。
+    return HttpEvalTransport.from_client(live, username=workspace, project=project)
 
 
 _ = (FINISHED, FAILED)  # re-exported for callers that need the status constants

@@ -15,6 +15,7 @@ class FakeResponse:
     def __init__(self, status_code=200, body=None):
         self.status_code = status_code
         self._body = body if body is not None else {}
+        self.url = "http://fake.test/request"
 
     def json(self):
         return self._body
@@ -29,6 +30,10 @@ class FakeSession:
     def post(self, url, json=None, headers=None, timeout=None):  # noqa: A002 - requests 的签名
         self.calls.append((url, json or {}))
         self.headers_seen.append(headers)
+        return self._responses.pop(0) if self._responses else FakeResponse(200)
+
+    def request(self, method, url, **kwargs):  # noqa: ANN001 - requests 的签名
+        self.calls.append((url, kwargs.get("json") or {}))
         return self._responses.pop(0) if self._responses else FakeResponse(200)
 
 
@@ -504,3 +509,94 @@ def test_create_refuses_a_missing_manifest_digest_instead_of_sending_null():
     with pytest.raises(ValueError, match="manifest_digest"):
         transport(session).create(create_payload(manifest_digest=None))
     assert session.calls == []  # 一个请求都不该发出去
+
+
+class _ApiResponse:
+    def __init__(self, raw):
+        self.raw = raw
+        self.data = None
+
+
+class _ClientLike:
+    """`Client` 的形状：`request()` 是唯一入口（登录态续期就在它里面），非 2xx 抛 `ApiError`。"""
+
+    def __init__(self, session, base_url="http://localhost:8000/api"):
+        self.session = session
+        self.base_url = base_url
+        self.calls = []
+
+    def request(self, method, path, **kwargs):
+        self.calls.append((method, path))
+        response = self.session.request(method, f"{self.base_url}/{path.lstrip('/')}", **kwargs)
+        return _ApiResponse(response)
+
+
+def test_client_mode_posts_through_the_client_request_entry_point():
+    """走客户端时每次 POST 都经过 `Client.request()`——登录态续期与重试策略只在那里发生。"""
+    client = _ClientLike(FakeSession())
+    transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
+    transport.finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
+    assert client.calls == [("POST", "projects/alice/mnist/evals/" + "5" * 32 + "/finish")]
+
+
+def test_api_error_raised_by_the_sdk_session_is_translated():
+    """SDK 会话把非 2xx 抛成 `ApiError`；传输层必须取回响应按契约翻译，而不是把异常漏给调用方。"""
+    from swanlab.exceptions import ApiError
+
+    class _Raising(FakeSession):
+        def request(self, method, url, **kwargs):  # noqa: ANN001
+            response = FakeResponse(
+                409,
+                {
+                    "status": 409,
+                    "message": "相反终态正在封口",
+                    "code": "SEAL_IN_PROGRESS",
+                    "revision": 1,
+                    "sealingStatus": "FAILED",
+                },
+            )
+            raise ApiError(response, method=method, code="SEAL_IN_PROGRESS", message="相反终态正在封口")
+
+    client = _ClientLike(_Raising())
+    transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport.finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
+    assert excinfo.value.code is EvalErrorCode.SEAL_IN_PROGRESS
+    assert excinfo.value.retryable is True
+
+
+def test_real_session_with_retry_contract_is_understood():
+    """用**真的** `SessionWithRetry` 打一个真 HTTP 服务：它确实会把 400 抛成 `ApiError`，
+    而传输层仍然给出带码的拒绝——这条用例证明契约是按会话类型验的，不是按替身。"""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from swanlab.sdk.internal.pkg.client.session import SessionWithRetry
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server 的接口
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            payload = _json.dumps({"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 1}).encode()
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):  # noqa: D102 - 静音
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        session = SessionWithRetry()
+        client = _ClientLike(session, base_url=f"http://127.0.0.1:{server.server_port}")
+        transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
+        with pytest.raises(EvalServerRejection) as excinfo:
+            transport.finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
+        assert excinfo.value.code is EvalErrorCode.METRIC_NOT_REPORTED
+        assert excinfo.value.missing_metrics == ["f1"]
+    finally:
+        server.shutdown()
+        server.server_close()

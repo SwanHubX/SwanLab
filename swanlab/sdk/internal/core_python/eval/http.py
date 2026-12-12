@@ -24,6 +24,8 @@ from typing import Any, Optional
 
 from requests import Session
 
+from swanlab.exceptions import ApiError
+
 from .errors import EvalErrorCode, EvalServerRejection
 
 #: ``output``/``reason`` 的单字段上限（SwanArchitect 2026-12-08 定，Server 侧 Joi ``max(4096)``）。
@@ -42,22 +44,32 @@ _ENDPOINT_SUFFIX = {
 class HttpEvalTransport:
     """把队列记录发到 Server 的评测路由。
 
-    :param session: 已带好鉴权与重试策略的 ``requests.Session``
-    :param base_url: 例如 ``http://localhost:8000/api``
+    两种用法，区别只在"请求怎么发出去"，路由形状完全一样：
+
+    - **走客户端**（生产路径，推荐）：``HttpEvalTransport.from_client(client, ...)``。每次请求都经过
+      ``Client.request()``，所以登录态续期（``_before_request``）与重试策略都生效；非 2xx 会由
+      ``SessionWithRetry`` 抛成 ``ApiError``，这里把它的响应取回来交给 :meth:`_handle` 翻译。
+    - **走裸会话**（测试、无网关的本地联调）：直接给 ``session`` 与 ``base_url``。SDK 自己的会话
+      对非 2xx 会抛异常，所以这一路径要求传入的会话**返回响应而不抛**（``requests.Session`` 就是）。
+
     :param username: 项目所属用户名（``POST /projects/:u/:p/evals`` 需要）
     :param project: 项目名
     """
 
     def __init__(
         self,
-        session: Session,
-        base_url: str,
+        session: Optional[Session] = None,
+        base_url: str = "",
         *,
         username: str,
         project: str,
         timeout: float = 30.0,
         headers: Optional[dict[str, str]] = None,
+        client: Any = None,
     ) -> None:
+        if client is None and (session is None or not base_url):
+            raise ValueError("HttpEvalTransport needs either a client= or a session= with base_url=")
+        self._client = client
         self._session = session
         self._base = base_url.rstrip("/")
         self._username = username
@@ -69,10 +81,12 @@ class HttpEvalTransport:
         #: create 需要的、队列记录里没有的运行时上下文由调用方补齐
         self._created: set[str] = set()
 
-    # ------------------------------------------------------------------ helpers
+    @classmethod
+    def from_client(cls, client: Any, *, username: str, project: str, timeout: float = 30.0) -> "HttpEvalTransport":
+        """用 SDK 的已登录客户端发请求：续期、重试与错误语义都沿用客户端那一套。"""
+        return cls(None, "", username=username, project=project, timeout=timeout, client=client)
 
-    def _url(self, path: str) -> str:
-        return f"{self._base}/{path.lstrip('/')}"
+    # ------------------------------------------------------------------ helpers
 
     def _eval_path(self, eval_id: str, action: str) -> str:
         """评测相关端点**都是项目作用域的**（``/projects/:u/:p/evals/...``）。
@@ -82,8 +96,29 @@ class HttpEvalTransport:
         """
         return f"projects/{self._username}/{self._project}/evals/{eval_id}/{action}"
 
-    def _post(self, url: str, body: dict[str, Any]) -> Any:
-        return self._session.post(url, json=body, headers=self._headers or None, timeout=self._timeout)
+    def _post(self, path: str, body: dict[str, Any]) -> Any:
+        """发一次 POST，返回**响应对象**（成功或失败都返回，由 :meth:`_handle` 翻译）。
+
+        ``path`` 是相对路径：走客户端时由 ``Client.request`` 拼服务地址，走裸会话时由这里拼。
+        """
+        if self._client is not None:
+            try:
+                return self._client.request("POST", path, json=body, timeout=self._timeout).raw
+            except ApiError as exc:
+                # SDK 的会话把非 2xx 抛成 ApiError：响应还在里面，取回来按契约翻译。
+                # 没有响应（请求没发出去）才是真异常，原样抛。
+                response = getattr(exc, "response", None)
+                if response is None:
+                    raise
+                return response
+        session = self._session
+        assert session is not None  # 构造时已保证：要么有 client，要么有 session + base_url
+        return session.post(
+            f"{self._base}/{path.lstrip('/')}",
+            json=body,
+            headers=self._headers or None,
+            timeout=self._timeout,
+        )
 
     def _handle(self, response: Any) -> dict[str, Any]:
         """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。"""
@@ -237,7 +272,7 @@ class HttpEvalTransport:
             body["checkpointId"] = checkpoint
         if payload.get("total_samples") is not None:
             body["targetSamples"] = payload["total_samples"]
-        url = self._url(f"projects/{self._username}/{self._project}/evals")
+        url = f"projects/{self._username}/{self._project}/evals"
         self._handle(self._post(url, body))
         self._created.add(eval_id)
 
@@ -252,7 +287,7 @@ class HttpEvalTransport:
             "unjudged": payload["unjudged"],
             "total": payload["total"],
         }
-        url = self._url(self._eval_path(payload["eval_id"], "summary"))
+        url = self._eval_path(payload["eval_id"], "summary")
         self._handle(self._post(url, body))
 
     def log_sample(self, payload: dict[str, Any]) -> None:
@@ -275,12 +310,12 @@ class HttpEvalTransport:
         if payload.get("reason") is not None:
             sample["reason"] = payload["reason"]
         body = {"revision": payload["revision"], "samples": [sample]}
-        url = self._url(self._eval_path(payload["eval_id"], "samples"))
+        url = self._eval_path(payload["eval_id"], "samples")
         self._handle(self._post(url, body))
 
     def finish(self, payload: dict[str, Any]) -> None:
         body = {"revision": payload["revision"], "status": payload["status"]}
-        url = self._url(self._eval_path(payload["eval_id"], "finish"))
+        url = self._eval_path(payload["eval_id"], "finish")
         self._handle(self._post(url, body))
 
 
