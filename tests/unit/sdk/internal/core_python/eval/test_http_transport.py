@@ -584,7 +584,7 @@ def test_real_session_with_retry_contract_is_understood():
             self.end_headers()
             self.wfile.write(payload)
 
-        def log_message(self, *args):  # noqa: D102 - 静音
+        def log_message(self, format, *args):  # noqa: A002 - 与基类签名一致，仅用于静音
             return
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
