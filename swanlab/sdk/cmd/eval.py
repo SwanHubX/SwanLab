@@ -10,6 +10,8 @@
 import pathlib
 from typing import Any, Optional
 
+from swanlab.sdk.internal.core_python import client as sdk_client
+from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
 from swanlab.sdk.internal.core_python.eval.run import FAILED, FINISHED, EvalRun
 from swanlab.sdk.internal.core_python.eval.transport import EvalTransport
 from swanlab.sdk.internal.run import get_run, has_run
@@ -51,6 +53,7 @@ def create_eval(
     primary: Optional[str] = None,
     checkpoint: Optional[str] = None,
     total_samples: Optional[int] = None,
+    manifest_digest: Optional[str] = None,
     run: Any = None,
     eval_id: Optional[str] = None,
     state_dir: Any = None,
@@ -69,10 +72,14 @@ def create_eval(
         以及 ``log()`` 不指定 metric 时记到哪个——所以它必须是显式字段，不能靠数组顺序
     :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
     :param total_samples: 目标题数（可选）
+    :param manifest_digest: 数据集内容摘要（64 位小写 hex）。服务端用它把数据集版本做成内容寻址的
+        实体，**创建时必填**；没有打包流程时不能静默编造一个，所以这里不做默认值
     :param run: 显式指定 run；省略时使用当前 run
     :param eval_id: 复用既有评测时传入，默认新生成 32 位 hex
     :param state_dir: 队列与修订号状态目录，默认在 run 目录下
-    :param transport: 传输层，默认 :class:`UnavailableTransport`
+    :param transport: 传输层。默认按当前运行自动选择：在线且能取到工作区/项目时用
+        :class:`HttpEvalTransport`（复用 SDK 已认证的会话），否则用 :class:`UnavailableTransport`
+        ——后者不会上传，``flush()`` 会明确说明这一点，而不是假装成功
 
     **续传与恢复语义**（传 ``eval_id`` 复用既有评测时）：
 
@@ -89,9 +96,16 @@ def create_eval(
     if target_run is None:
         raise RuntimeError("create_eval() needs an active run: call swanlab.init() first, or pass run=...")
 
-    run_id = getattr(target_run, "id", None) or getattr(target_run, "cuid", None)
+    # 服务端按 `Experiment.cuid` 查实验，`Run.id` 是展示用 ID（发过去只会 404）。取不到 CUID 时
+    # **不猜**：猜错的后果是创建失败在服务端、错误信息离根因很远。
+    run_id = getattr(target_run, "experiment_id", None)
     if not run_id:
-        raise RuntimeError("cannot determine the run id for this evaluation")
+        raise RuntimeError(
+            "create_eval() needs the experiment CUID of an online run: the server looks experiments up by "
+            "cuid, and Run.id is only the display id. Call swanlab.init() in online mode first (a local or "
+            "offline run has no server-side experiment). If you use a non-default core, note that the "
+            "identity is only exposed by the built-in Python core."
+        )
 
     if state_dir is None:
         base = getattr(target_run, "dir", None)
@@ -99,6 +113,7 @@ def create_eval(
 
     return EvalRun(
         run_id=str(run_id),
+        manifest_digest=manifest_digest,
         step=step,
         dataset=dataset,
         dataset_version=dataset_version,
@@ -110,7 +125,22 @@ def create_eval(
         total_samples=total_samples,
         eval_id=eval_id,
         state_dir=state_dir,
-        transport=transport or UnavailableTransport(),
+        transport=transport or _default_transport(target_run),
+    )
+
+
+def _default_transport(target_run: Any) -> EvalTransport:
+    """按当前运行选择默认传输层：能拿到在线身份就用 HTTP，否则明确不可上传。"""
+    live = sdk_client.current()
+    workspace = getattr(target_run, "workspace", None)
+    project = getattr(target_run, "project", None)
+    if live is None or not workspace or not project:
+        return UnavailableTransport()
+    return HttpEvalTransport(
+        live.session,
+        live.base_url,
+        username=workspace,
+        project=project,
     )
 
 

@@ -9,9 +9,21 @@ from swanlab.sdk.internal.core_python.eval import RecordingTransport
 
 
 class FakeRun:
-    def __init__(self, run_id: str = "run-abc", directory: Any = None) -> None:
+    """真实 ``Run`` 的形状：``id`` 是展示用 run ID，服务端按 ``experiment_id``（CUID）定位实验。"""
+
+    def __init__(
+        self,
+        run_id: str = "run-abc",
+        directory: Any = None,
+        experiment_id: Any = "exp-cuid-abc",
+        workspace: Any = "alice",
+        project: Any = "mnist",
+    ) -> None:
         self.id = run_id
         self.dir = directory
+        self.experiment_id = experiment_id
+        self.workspace = workspace
+        self.project = project
 
 
 def _kwargs(**over: Any) -> dict[str, Any]:
@@ -30,8 +42,22 @@ def test_returns_running_eval_bound_to_the_run(tmp_path):
     run = FakeRun(directory=tmp_path)
     ev = create_eval(run=run, transport=RecordingTransport(), **_kwargs())
     assert ev.state == "RUNNING"
-    assert ev.run_id == "run-abc"
     assert (tmp_path / "eval" / "queue").exists()
+
+
+def test_binds_to_the_experiment_cuid_not_the_display_run_id(tmp_path):
+    """服务端按 `Experiment.cuid` 查实验；用 `Run.id`（展示用 run ID）只会 404。"""
+    run = FakeRun(run_id="k8eyu347", directory=tmp_path, experiment_id="xdy9r91az18e71qaus69sbva")
+    ev = create_eval(run=run, transport=RecordingTransport(), **_kwargs())
+    assert ev.run_id == "xdy9r91az18e71qaus69sbva"
+    assert ev.run_id != run.id
+
+
+def test_refuses_to_guess_when_the_cuid_is_unknown(tmp_path):
+    """拿不到 CUID 时不退回 slug 去猜：那只会把失败推迟到服务端，且错误信息离根因很远。"""
+    run = FakeRun(directory=tmp_path, experiment_id=None)
+    with pytest.raises(RuntimeError, match="CUID"):
+        create_eval(run=run, transport=RecordingTransport(), **_kwargs())
 
 
 def test_needs_a_run():
@@ -40,6 +66,7 @@ def test_needs_a_run():
 
 
 def test_unknown_transport_fails_loudly_instead_of_pretending(tmp_path):
+    # 没有登录客户端/工作区时默认传输层是"不可上传"，而不是伪装成功
     ev = create_eval(run=FakeRun(directory=tmp_path), **_kwargs())
     assert isinstance(ev._transport, UnavailableTransport)
     assert ev.pending == 1
@@ -47,6 +74,33 @@ def test_unknown_transport_fails_loudly_instead_of_pretending(tmp_path):
     with pytest.raises(NotImplementedError, match="routes are not available yet"):
         ev.flush()
     assert ev.pending == 1  # 抛错也不丢记录，路由上线后可重放
+
+
+def test_manifest_digest_is_forwarded_to_the_run(tmp_path):
+    """创建请求必须带非空 digest（服务端的内容寻址要求）；公开入口要能把它传进来。"""
+    digest = "a" * 64
+    ev = create_eval(
+        run=FakeRun(directory=tmp_path), transport=RecordingTransport(), manifest_digest=digest, **_kwargs()
+    )
+    assert ev.manifest_digest == digest
+    create = [r for r in ev._queue.pending() if r.kind == "create"][0]
+    assert create.payload["manifest_digest"] == digest
+
+
+def test_default_transport_is_http_when_the_run_is_online(tmp_path, monkeypatch):
+    """在线身份齐备时，公共入口默认给出真正的 HTTP 传输层（复用 SDK 已认证的会话）。"""
+    import requests
+
+    from swanlab.sdk.cmd import eval as cmd_eval
+    from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
+
+    class _Live:
+        base_url = "https://api.example.test/api"
+        session = requests.Session()
+
+    monkeypatch.setattr(cmd_eval.sdk_client, "current", lambda: _Live())
+    ev = create_eval(run=FakeRun(directory=tmp_path), **_kwargs())
+    assert isinstance(ev._transport, HttpEvalTransport)
 
 
 def test_dataset_version_is_rejected_not_rewritten(tmp_path):

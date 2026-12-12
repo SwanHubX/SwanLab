@@ -131,12 +131,33 @@ class EvalRun:
 
         # 续传：把队列里还没确认的 (metric, sample_id) 回填进查重集合，否则重启后同一对在本地
         # 能通过、到服务端却撞上同一行键（服务端按 (sampleId, metric) 唯一）。
-        self._adopt_queued_samples(self._queue.pending())
+        pending = self._queue.pending()
+        self._adopt_queued_samples(pending)
+
+        # 上一次进程已经把 finish 入队却没拿到确认：服务端可能已封口（也可能没有），本地初始状态
+        # 应当与那条记录一致，否则对象会以 RUNNING 对外、而重放成功后状态仍停在 RUNNING。
+        self._adopt_queued_finish(pending)
 
         # 复用一个既有评测（同一 evalId 再来一次，例如进程重启后续传）时，不再重复入队 create：
         # 创建在服务端本就幂等，但重复入队会让队列里出现两条 create，且掩盖"这是续传"这件事。
         if not self._queue.pending() and self._revisions.last_revision == 0:
             self._queue.enqueue("create", 0, self._create_payload())
+
+    def _adopt_queued_finish(self, pending: list[QueueRecord]) -> None:
+        """队列里若有尚未确认的 ``finish``，本地初始终态取它。
+
+        这条记录的含义是"这个修订已被要求封口，但没拿到确认"。以 RUNNING 开局会让对象在服务端
+        可能已经封口的情况下继续接收写入；而以它记录的终态开局，重放成功后状态就是对的。
+        """
+        for record in reversed(pending):
+            if record.kind != "finish":
+                continue
+            status = record.payload.get("status")
+            if status in (FINISHED, FAILED):
+                self._state = status
+                self._current_revision = record.revision
+                self._revision_open = False
+            return
 
     # ---------------------------------------------------------------- payloads
 
@@ -327,7 +348,8 @@ class EvalRun:
         resolved_metric = self._resolve_metric(metric)
         self._validate_sample_shape(sample_id, value, judged)
         self._validate_free_text(sample_id, output=output, reason=reason)
-        self._samples.register(resolved_metric, sample_id)
+        # 先校验（不改集合）→ 入队 → 再登记：入队失败时本地状态不动，调用方原样重试不会被误报重复。
+        self._samples.check(resolved_metric, sample_id)
         # 逐题判分不独立成修订：它属于当前修订，直到一次 log() 把它收尾。
         revision = self._open_revision()
         self._queue.enqueue(
@@ -344,6 +366,7 @@ class EvalRun:
                 "reason": reason,
             },
         )
+        self._samples.adopt(resolved_metric, sample_id)
         return revision
 
     def _validate_free_text(self, sample_id: str, *, output: Optional[str], reason: Optional[str]) -> None:
@@ -403,13 +426,14 @@ class EvalRun:
             if self._state == status:
                 return
             raise RuntimeError(f"evaluation already finished as {self._state}, cannot become {status}")
-        self._state = status
         # 封口必须封**已经承载数据的那一个修订**。
         # 曾经这里调用 `_open_revision()`：如果一次 log() 刚好收尾了上一个修订，它会另开一个新修订，
         # 于是"样本在修订 N、封口却标记 N+1 已完成"——而 House 的读侧只认最新已完成修订，
         # 结果是 summary 永远为空（2026-12-08 由 Cindy 在库里比对定位）。
         revision = self._current_revision or self._open_revision()
+        # 先入队再改本地终态：写入失败时对象不能停在一个"服务端永远不会知道"的终态上。
         self._queue.enqueue("finish", revision, {"status": status, "complete": True})
+        self._state = status
         self._revision_open = False
 
     # ---------------------------------------------------------------- transport
@@ -479,6 +503,13 @@ class EvalRun:
             }[record.kind]
             try:
                 method(record.to_payload())
+                if record.kind == "finish":
+                    # 重放成功 = 服务端确已封口：把状态对齐到这条记录（重启后 local 可能是 RUNNING）
+                    status = record.payload.get("status")
+                    if status in (FINISHED, FAILED) and record.revision == self._revisions.last_revision:
+                        self._state = status
+                        self._current_revision = record.revision
+                        self._revision_open = False
             except (ConnectionError, TimeoutError, OSError):
                 # 只把"网络类失败"当作可重试：记录保留，下次重放同一条。
                 return False

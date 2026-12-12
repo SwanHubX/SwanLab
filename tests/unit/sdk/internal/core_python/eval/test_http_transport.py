@@ -496,3 +496,11 @@ def test_the_same_body_at_400_and_elsewhere_means_different_things():
         assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN, status
         assert excinfo.value.retryable is True, status
         assert "METRIC_NOT_REPORTED" in str(excinfo.value)  # 上游原话仍然带出来
+
+
+def test_create_refuses_a_missing_manifest_digest_instead_of_sending_null():
+    """服务端要非空 `manifestDigest`；缺失时在本地报错，而不是发 null 换一个 400。"""
+    session = FakeSession()
+    with pytest.raises(ValueError, match="manifest_digest"):
+        transport(session).create(create_payload(manifest_digest=None))
+    assert session.calls == []  # 一个请求都不该发出去

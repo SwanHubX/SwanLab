@@ -35,13 +35,21 @@ class SampleRegistry:
     def __init__(self) -> None:
         self._seen: set[tuple[str, str]] = set()
 
-    def register(self, metric: str, sample_id: str) -> str:
-        """校验并登记；同一指标下重复则报错。"""
+    def check(self, metric: str, sample_id: str) -> None:
+        """只校验、不登记：给"先落盘再提交本地状态"的调用方用。
+
+        分成两步是因为**入队可能失败**：先登记再落盘的话，写入失败会让这个样本被记成"已上报"，
+        调用方重试时反而被报成重复——一个失败的写入变成了一次假冲突。
+        """
         validate_sample_id(sample_id)
         key = (metric, sample_id)
         if key in self._seen:
             raise ValueError(f"duplicate sample_id {sample_id!r} for metric {metric!r} in this evaluation")
-        self._seen.add(key)
+
+    def register(self, metric: str, sample_id: str) -> str:
+        """校验并登记；同一指标下重复则报错。"""
+        self.check(metric, sample_id)
+        self._seen.add((metric, sample_id))
         return sample_id
 
     def adopt(self, metric: str, sample_id: str) -> None:

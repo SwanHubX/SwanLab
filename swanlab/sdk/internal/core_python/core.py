@@ -96,6 +96,16 @@ class CorePython(CoreProtocol):
         self._pending_end_saves: List[Record] = []
 
     @property
+    def online_context(self) -> Optional[CoreContext]:
+        """已激活时的运行上下文（含工作区/项目/实验 CUID）；未启动或未在线时为 None。
+
+        调用方（例如评测上报）需要"这次运行在服务端是谁"时用它，而不是自己再解析设置。
+        """
+        if not self._active:
+            return None
+        return self._run_ctx
+
+    @property
     def _ctx(self) -> CoreContext:
         assert self._run_ctx, "run context not set"
         return self._run_ctx
