@@ -42,6 +42,7 @@ from swanlab.sdk.internal.pkg import adapter, console, fork, helper, safe, throt
 from swanlab.sdk.internal.run import greeting
 from swanlab.sdk.internal.run.components import Components
 from swanlab.sdk.internal.run.components.config import Config
+from swanlab.sdk.internal.run.components.watch import DEFAULT_MAX_SAMPLES
 from swanlab.sdk.internal.run.finish_retry import retry_finish_call
 from swanlab.sdk.internal.run.progress import run_with_progress
 from swanlab.sdk.internal.run.transforms import (
@@ -56,7 +57,15 @@ from swanlab.sdk.internal.run.transforms import (
     Video,
     normalize_media_input,
 )
-from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType, WatchLogType, WatchModelsType
+from swanlab.sdk.typings.run import (
+    AsyncLogType,
+    FinishType,
+    ModeType,
+    SaveType,
+    WatchLogType,
+    WatchModelsType,
+    WatchPatternsType,
+)
 from swanlab.sdk.typings.run.transforms import CaptionsType
 from swanlab.sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
 from swanlab.sdk.typings.run.transforms.echarts import EChartsDatasType
@@ -910,6 +919,11 @@ class Run:
         log_freq: int = 1000,
         bins: Optional[int] = None,
         prefix: Optional[str] = None,
+        *,
+        include: Optional[WatchPatternsType] = None,
+        exclude: Optional[WatchPatternsType] = None,
+        max_params: Optional[int] = None,
+        max_samples: Optional[int] = DEFAULT_MAX_SAMPLES,
         **kwargs: Any,
     ) -> None:
         """Collect weight and gradient histograms of PyTorch models automatically.
@@ -929,6 +943,15 @@ class Run:
         :param bins: Number of histogram buckets, ``1..512``. ``None`` defaults to ``64``.
         :param prefix: Optional custom prefix placed right after ``gradients/`` /
             ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
+        :param include: Optional glob pattern or sequence of patterns matched against raw
+            parameter names (from ``named_parameters()``) before registering hooks.
+        :param exclude: Optional glob pattern or sequence of patterns excluded from watching.
+            Takes precedence over ``include``.
+        :param max_params: Optional maximum number of parameters registered by this ``watch()``
+            call. When more parameters match, an evenly spaced subset is selected at registration
+            time. ``None`` keeps all matched parameters.
+        :param max_samples: Maximum number of elements sampled per tensor before binning,
+            defaults to ``262_144``. Pass ``None`` to bin every element without subsampling.
         :param log_graph: wandb-compatible flag. Model topology graphs are not supported yet, so it
             is reported once via ``console.warning`` and ignored.
         :param num_bins: wandb-compatible alias for ``bins``. Used when ``bins`` is ``None``;
@@ -941,8 +964,8 @@ class Run:
         :raises RuntimeError: If called without an active run.
         :raises ValueError: If the model is already watched, its generated model prefix or
             sanitized metric key is invalid or already in use, or ``log`` / ``log_freq`` /
-            ``bins`` is invalid.
-        :raises TypeError: If ``models`` is not a ``torch.nn.Module``.
+            ``bins`` / ``include`` / ``exclude`` / ``max_params`` / ``max_samples`` is invalid.
+        :raises TypeError: If ``models`` is not a ``torch.nn.Module`` or option types are invalid.
         :raises ImportError: If ``torch`` or ``numpy`` is not installed. NumPy is available through
             the ``swanlab[media]`` extra.
 
@@ -955,7 +978,18 @@ class Run:
             >>> model(torch.randn(4, 10)).sum().backward()
             >>> run.log({"loss": 0.5})
         """
-        self._components.watcher.watch(models, log=log, log_freq=log_freq, bins=bins, prefix=prefix, **kwargs)
+        self._components.watcher.watch(
+            models,
+            log=log,
+            log_freq=log_freq,
+            bins=bins,
+            prefix=prefix,
+            include=include,
+            exclude=exclude,
+            max_params=max_params,
+            max_samples=max_samples,
+            **kwargs,
+        )
 
     @with_api("run.unwatch()")
     def unwatch(self, models: Optional[WatchModelsType] = None) -> None:

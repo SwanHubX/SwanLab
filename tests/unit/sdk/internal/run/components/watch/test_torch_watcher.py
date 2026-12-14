@@ -6,6 +6,8 @@
 """
 
 import gc
+import threading
+import time
 import weakref
 from types import SimpleNamespace
 from typing import Any, cast
@@ -15,7 +17,7 @@ import pytest
 
 from swanlab.sdk.internal.context import RunContext
 from swanlab.sdk.internal.run.components import _factory_watcher
-from swanlab.sdk.internal.run.components.watch import NullWatcher, TorchWatcher, WatcherProtocol
+from swanlab.sdk.internal.run.components.watch import NullWatcher, TorchWatcher, WatcherProtocol, utils
 from swanlab.sdk.internal.run.components.watch import watcher as watcher_module
 
 torch = pytest.importorskip("torch")
@@ -685,8 +687,8 @@ class TestIsolation:
         watcher.watch(model, log="parameters", log_freq=1)
         real_to_histogram = watcher_mod.tensor_to_histogram
 
-        def close_mid_binning(tensor, bins):
-            hist = real_to_histogram(tensor, bins)
+        def close_mid_binning(tensor, bins, **kwargs):
+            hist = real_to_histogram(tensor, bins, **kwargs)
             watcher.close()
             return hist
 
@@ -763,12 +765,12 @@ class TestWandbCompat:
     @pytest.fixture(autouse=True)
     def _reset_warnings(self, monkeypatch):
         # 告警是进程级去重，逐例重置才能观察“只提示一次”
-        monkeypatch.setattr(watcher_module, "_WARNED_COMPAT", set())
+        monkeypatch.setattr(utils, "ONCE_LOGGED_REASONS", set())
 
     @staticmethod
     def _capture_warnings(monkeypatch):
         warning = MagicMock()
-        monkeypatch.setattr(watcher_module.console, "warning", warning)
+        monkeypatch.setattr(utils.console, "warning", warning)
         return warning
 
     def test_log_graph_warns_once_per_process(self, monkeypatch):
@@ -933,3 +935,346 @@ class TestEvalSkipGradients:
         model.train()
         _train_step(model)
         assert set(watcher.pop_pending()) == {"gradients/weight", "gradients/bias"}
+
+
+class _LayeredModel(nn.Module):
+    """带多层与模拟 MoE 专家结构的测试模型，便于验证 glob 过滤与静态预算"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            [
+                nn.ModuleDict(
+                    {
+                        "attention": nn.Linear(2, 2),
+                        "mlp": nn.Linear(2, 2),
+                    }
+                )
+                for _ in range(3)
+            ]
+        )
+        self.experts = nn.ModuleList([nn.Linear(2, 2) for _ in range(4)])
+
+    def forward(self, x):
+        out = x
+        for layer in self.layers:
+            out = layer["mlp"](layer["attention"](out))
+        for expert in self.experts:
+            out = out + expert(x)
+        return out
+
+
+class TestFilteringAndBudget:
+    """include / exclude 过滤与 max_params 注册期预算在注册 hook 前生效"""
+
+    def test_include_and_exclude_filter_before_hook_registration(self):
+        watcher = TorchWatcher()
+        model = _LayeredModel()
+        watcher.watch(
+            model,
+            log="gradients",
+            log_freq=1,
+            include=["layers.*.attention.*", "experts.0.*"],
+            exclude="*.bias",
+        )
+
+        # 未命中的参数不得注册任何 backward hook
+        for name, param in model.named_parameters():
+            expected_hook = (
+                1
+                if (name.startswith(("layers.", "experts.0.")) and "attention" in name or name == "experts.0.weight")
+                and not name.endswith(".bias")
+                else 0
+            )
+            assert _hook_count(param) == expected_hook, f"unexpected hook count for {name}"
+
+        _train_step(model)
+        assert set(watcher.pop_pending()) == {
+            "gradients/layers.0.attention.weight",
+            "gradients/layers.1.attention.weight",
+            "gradients/layers.2.attention.weight",
+            "gradients/experts.0.weight",
+        }
+
+    def test_excluded_colliding_param_does_not_fail_watch(self):
+        """被 exclude 排除的参数不会进入 key 清洗查重，不触发重名报错"""
+        watcher = TorchWatcher()
+        model = nn.Linear(2, 3)
+        # 超长前缀下 weight 与 bias 截断会撞名；排除 bias 后应正常注册
+        watcher.watch(model, log="parameters", log_freq=1, prefix="a" * 600, exclude="bias")
+        _forward(model)
+        assert len(watcher.pop_pending()) == 1
+
+    def test_zero_match_emits_warning(self, monkeypatch):
+        warning = MagicMock()
+        monkeypatch.setattr(watcher_module.console, "warning", warning)
+        watcher = TorchWatcher()
+        model = _model()
+
+        watcher.watch(model, log="gradients", log_freq=1, include="nonexistent.*")
+
+        assert any("matched 0 parameters" in call.args[0] for call in warning.call_args_list)
+        assert all(_hook_count(p) == 0 for p in model.parameters())
+        _train_step(model)
+        assert watcher.pop_pending() == {}
+
+    def test_max_params_selects_evenly_and_stays_consistent_across_steps(self, monkeypatch):
+        """超出 max_params 时按层序均匀抽取固定子集，覆盖首尾且跨 step key 连续"""
+        warning = MagicMock()
+        monkeypatch.setattr(watcher_module.console, "warning", warning)
+        watcher = TorchWatcher()
+        model = _LayeredModel()  # 共 20 个参数
+        all_names = [name for name, _ in model.named_parameters()]
+
+        watcher.watch(model, log="gradients", log_freq=1, max_params=4)
+
+        hooked = [name for name, p in model.named_parameters() if _hook_count(p) == 1]
+        assert len(hooked) == 4
+        assert hooked[0] == all_names[0]
+        assert hooked[-1] == all_names[-1]
+        assert any("truncated to max_params=4" in call.args[0] for call in warning.call_args_list)
+
+        _train_step(model)
+        first_keys = set(watcher.pop_pending())
+        _train_step(model)
+        second_keys = set(watcher.pop_pending())
+        assert first_keys == second_keys == {f"gradients/{name}" for name in hooked}
+
+    def test_max_params_counts_parameters_not_double_in_all_mode(self):
+        """log='all' 下 max_params 按参数个数计数，保证权重与梯度对应同一批参数"""
+        watcher = TorchWatcher()
+        model = _LayeredModel()
+        watcher.watch(model, log="all", log_freq=1, max_params=3)
+        _train_step(model)
+        keys = set(watcher.pop_pending())
+        grad_names = {k.removeprefix("gradients/") for k in keys if k.startswith("gradients/")}
+        param_names = {k.removeprefix("parameters/") for k in keys if k.startswith("parameters/")}
+        assert len(grad_names) == 3
+        assert grad_names == param_names
+
+    def test_high_param_count_warns_when_max_params_unset(self, monkeypatch):
+        warning = MagicMock()
+        monkeypatch.setattr(watcher_module.console, "warning", warning)
+        monkeypatch.setattr(watcher_module, "HIGH_PARAM_WARNING_THRESHOLD", 4)
+        watcher = TorchWatcher()
+        model = _LayeredModel()
+
+        watcher.watch(model, log="gradients", log_freq=1)
+        assert any("consider passing" in call.args[0] for call in warning.call_args_list)
+
+    def test_dynamic_params_respect_filters_and_budget_and_excluded_stay_skipped(self):
+        """watch 后动态新增的参数必须遵守 include/exclude 与剩余 max_params 预算，已被排除的旧参数不会回流"""
+
+        class _DynamicModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.keep_a = nn.Parameter(torch.randn(4))
+                self.skip_b = nn.Parameter(torch.randn(4))
+
+            def forward(self, x):
+                return x
+
+        watcher = TorchWatcher()
+        model = _DynamicModel()
+        # 仅允许 keep_*，预算 2（已用 1，余 1）
+        watcher.watch(model, log="parameters", log_freq=1, include="keep_*", max_params=2)
+
+        model.skip_dynamic = nn.Parameter(torch.randn(4))  # 不匹配 include
+        model.keep_c = nn.Parameter(torch.randn(4))  # 匹配 include 且消耗最后 1 个预算
+        model.keep_d = nn.Parameter(torch.randn(4))  # 匹配 include 但超出预算
+        model(torch.randn(1))
+
+        assert set(watcher.pop_pending()) == {"parameters/keep_a", "parameters/keep_c"}
+
+    def test_max_samples_forwarded_to_tensor_to_histogram(self, monkeypatch):
+        seen_max_samples = []
+        real = watcher_module.tensor_to_histogram
+
+        def spy(tensor, bins, *, max_samples=watcher_module.DEFAULT_MAX_SAMPLES):
+            seen_max_samples.append(max_samples)
+            return real(tensor, bins, max_samples=max_samples)
+
+        monkeypatch.setattr(watcher_module, "tensor_to_histogram", spy)
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1, max_samples=128)
+        _forward(model)
+        assert seen_max_samples == [128, 128]
+
+    @pytest.mark.parametrize("bad_patterns", [123, "", ["valid", ""], ["valid", 42]])
+    def test_invalid_patterns_rejected(self, bad_patterns):
+        with pytest.raises((TypeError, ValueError)):
+            TorchWatcher().watch(_model(), include=bad_patterns)
+        with pytest.raises((TypeError, ValueError)):
+            NullWatcher().watch(_model(), exclude=bad_patterns)
+
+    @pytest.mark.parametrize("bad_limit", [0, -1, True, 1.5, "10"])
+    def test_invalid_max_params_and_max_samples_rejected(self, bad_limit):
+        with pytest.raises((TypeError, ValueError)):
+            TorchWatcher().watch(_model(), max_params=bad_limit)
+        with pytest.raises((TypeError, ValueError)):
+            NullWatcher().watch(_model(), max_params=bad_limit)
+        with pytest.raises((TypeError, ValueError)):
+            TorchWatcher().watch(_model(), max_samples=bad_limit)
+        with pytest.raises((TypeError, ValueError)):
+            NullWatcher().watch(_model(), max_samples=bad_limit)
+
+
+class TestConcurrencyAndSparseGrad:
+    """多线程计数安全、并发采集上限与真实稀疏梯度回归测试"""
+
+    def test_gradient_probe_count_is_thread_safe(self):
+        emitted = []
+        emitted_lock = threading.Lock()
+        model = _model()
+
+        def emit(key, grad):
+            with emitted_lock:
+                emitted.append(key)
+
+        probe = watcher_module.GradientProbe("gradients/w", log_freq=5, emit=emit, model_ref=weakref.ref(model))
+        grad = torch.randn(4)
+        barrier = threading.Barrier(8)
+
+        def worker():
+            barrier.wait()
+            for _ in range(50):
+                probe(grad)
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        # 8 线程 × 50 次 = 400 次触发，log_freq=5 → 精确发射 80 次，无丢失更新
+        assert len(emitted) == 80
+
+    def test_concurrency_semaphore_caps_parallel_binning(self, monkeypatch):
+        """多线程并发触发采集时，同时执行 tensor_to_histogram 的线程数不超过 max_concurrency"""
+        active = 0
+        max_active = 0
+        state_lock = threading.Lock()
+        real = watcher_module.tensor_to_histogram
+
+        def slow_binning(tensor, bins, *, max_samples=watcher_module.DEFAULT_MAX_SAMPLES):
+            nonlocal active, max_active
+            with state_lock:
+                active += 1
+                max_active = max(max_active, active)
+            try:
+                time.sleep(0.02)
+                return real(tensor, bins, max_samples=max_samples)
+            finally:
+                with state_lock:
+                    active -= 1
+
+        monkeypatch.setattr(watcher_module, "tensor_to_histogram", slow_binning)
+        watcher = TorchWatcher(max_concurrency=2)
+        emit = watcher._emit(bins=8, max_samples=256)
+        barrier = threading.Barrier(8)
+
+        def worker(idx: int):
+            barrier.wait()
+            emit(f"gradients/p_{idx}", torch.randn(64))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert max_active <= 2
+        assert len(watcher.pop_pending()) == 8
+
+    def test_concurrent_emit_pop_and_close_does_not_deadlock(self):
+        watcher = TorchWatcher(max_concurrency=2)
+        model = _model()
+        watcher.watch(model, log="all", log_freq=1)
+        errors = []
+
+        def trainer():
+            try:
+                for _ in range(20):
+                    _train_step(model)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def flusher():
+            try:
+                for _ in range(20):
+                    watcher.pop_pending()
+                    time.sleep(0.001)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=trainer), threading.Thread(target=flusher)]
+        for t in threads:
+            t.start()
+        time.sleep(0.01)
+        watcher.close()
+        for t in threads:
+            t.join(timeout=5)
+            assert not t.is_alive()
+
+        assert errors == []
+
+    def test_sparse_embedding_gradient_hook(self):
+        """nn.Embedding(sparse=True) 反向传播产生的混合稀疏 COO 梯度可正常采集"""
+        watcher = TorchWatcher()
+        emb = nn.Embedding(num_embeddings=64, embedding_dim=8, sparse=True)
+        watcher.watch(emb, log="gradients", log_freq=1)
+
+        out = emb(torch.tensor([1, 3, 1, 7]))
+        out.sum().backward()
+
+        pending = watcher.pop_pending()
+        assert set(pending) == {"gradients/weight"}
+        hist = pending["gradients/weight"]
+        assert hist.is_valid
+        assert sum(hist.values) == 64 * 8
+
+    def test_real_dtensor_parameter_and_gradient_hooks_issue_no_collectives(self):
+        """真实 2-rank DeviceMesh + DTensor 参数在 forward/backward hook 中零通信采集本地分片"""
+        dist = pytest.importorskip("torch.distributed")
+        dtensor_mod = pytest.importorskip("torch.distributed.tensor")
+        fake_pg = pytest.importorskip("torch.testing._internal.distributed.fake_pg")
+        dispatch_mod = pytest.importorskip("torch.utils._python_dispatch")
+
+        class _ShardedModule(nn.Module):
+            def __init__(self, mesh) -> None:
+                super().__init__()
+                # 全局形状 (4, 3) = 12 元素；当前 rank 0 分片形状 (2, 3) = 6 元素
+                self.weight = nn.Parameter(
+                    dtensor_mod.DTensor.from_local(torch.randn(2, 3), mesh, [dtensor_mod.Shard(0)])
+                )
+
+            def forward(self, x):
+                return x @ self.weight.to_local().T
+
+        dist.init_process_group("fake", store=fake_pg.FakeStore(), rank=0, world_size=2)
+        try:
+            mesh = dtensor_mod.init_device_mesh("cpu", (2,))
+            model = _ShardedModule(mesh)
+            watcher = TorchWatcher()
+            watcher.watch(model, log="all", log_freq=1)
+
+            collectives = []
+
+            class CatchCollective(dispatch_mod.TorchDispatchMode):
+                def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                    if "c10d" in str(func):
+                        collectives.append(str(func))
+                    return func(*args, **(kwargs or {}))
+
+            with CatchCollective():
+                model(torch.randn(4, 3)).sum().backward()
+
+            pending = watcher.pop_pending()
+            assert collectives == []
+            assert set(pending) == {"parameters/weight", "gradients/weight"}
+            assert sum(pending["parameters/weight"].values) == 6
+            assert sum(pending["gradients/weight"].values) == 6
+            watcher.close()
+        finally:
+            dist.destroy_process_group()

@@ -14,8 +14,14 @@ from unittest.mock import MagicMock
 import pytest
 
 import swanlab
+from swanlab.proto.swanlab.record.v1.record_pb2 import Record
 from swanlab.sdk.cmd.init import init
 from swanlab.sdk.internal.bus import MetricLogEvent
+from swanlab.sdk.internal.core_go import CoreGo
+from swanlab.sdk.internal.core_go.config import CoreGoError
+from swanlab.sdk.internal.core_go.runtime import locate_core_binary
+from swanlab.sdk.internal.core_python.store import DataStoreReader
+from swanlab.sdk.internal.run.components.watch import DEFAULT_MAX_SAMPLES
 
 torch = pytest.importorskip("torch")
 
@@ -44,7 +50,11 @@ def _stub_all(tree: ast.Module) -> list:
 def _stub_defaults(node: ast.FunctionDef) -> dict:
     args = node.args.args
     positional = args[len(args) - len(node.args.defaults) :]
-    return {argument.arg: ast.literal_eval(default) for argument, default in zip(positional, node.args.defaults)}
+    defaults = {argument.arg: ast.literal_eval(default) for argument, default in zip(positional, node.args.defaults)}
+    for argument, default in zip(node.args.kwonlyargs, node.args.kw_defaults):
+        if default is not None:
+            defaults[argument.arg] = ast.literal_eval(default)
+    return defaults
 
 
 class TestExports:
@@ -83,11 +93,18 @@ class TestTypeStub:
         assert "watch" in exported and "unwatch" in exported
 
     def test_watch_signature_matches_implementation(self):
-        """存根签名与默认值必须与 Run.watch 的实现一致，避免两处漂移"""
+        """存根签名与默认值（含仅关键字参数）必须与 Run.watch 的实现一致，避免两处漂移"""
         node = _stub_functions(_stub_tree())["watch"]
         params = inspect.signature(swanlab.Run.watch).parameters
-        named = [name for name, param in params.items() if param.kind is not inspect.Parameter.VAR_KEYWORD]
-        assert [argument.arg for argument in node.args.args] == [name for name in named if name != "self"]
+        positional = [
+            name
+            for name, param in params.items()
+            if name != "self"
+            and param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        kwonly = [name for name, param in params.items() if param.kind is inspect.Parameter.KEYWORD_ONLY]
+        assert [argument.arg for argument in node.args.args] == positional
+        assert [argument.arg for argument in node.args.kwonlyargs] == kwonly
         assert node.args.kwarg is not None and node.args.kwarg.arg == "kwargs"
 
         defaults = _stub_defaults(node)
@@ -109,10 +126,30 @@ class TestDelegation:
         run._components._watcher = MagicMock()
         model = torch.nn.Linear(2, 3)
 
-        run.watch(model, log="parameters", log_freq=2, bins=8, prefix="enc", log_graph=True)
+        run.watch(
+            model,
+            log="parameters",
+            log_freq=2,
+            bins=8,
+            prefix="enc",
+            include=["*.weight"],
+            exclude=["*.bias"],
+            max_params=16,
+            max_samples=1024,
+            log_graph=True,
+        )
 
         run._components._watcher.watch.assert_called_once_with(
-            model, log="parameters", log_freq=2, bins=8, prefix="enc", log_graph=True
+            model,
+            log="parameters",
+            log_freq=2,
+            bins=8,
+            prefix="enc",
+            include=["*.weight"],
+            exclude=["*.bias"],
+            max_params=16,
+            max_samples=1024,
+            log_graph=True,
         )
 
     def test_top_level_watch_reaches_watcher(self):
@@ -123,7 +160,15 @@ class TestDelegation:
         swanlab.watch(model)
 
         run._components._watcher.watch.assert_called_once_with(
-            model, log="gradients", log_freq=1000, bins=None, prefix=None
+            model,
+            log="gradients",
+            log_freq=1000,
+            bins=None,
+            prefix=None,
+            include=None,
+            exclude=None,
+            max_params=None,
+            max_samples=DEFAULT_MAX_SAMPLES,
         )
 
     @pytest.mark.parametrize("models", [None], ids=["all"])
@@ -498,3 +543,68 @@ class TestKeySanitization:
 
         assert events[0].data["gradients/weight"] is custom
         swanlab.finish()
+
+
+def _read_persisted_records(run_dir: Path) -> list:
+    files = sorted(run_dir.glob("run-*.swanlab"))
+    assert len(files) == 1
+    reader = DataStoreReader()
+    reader.open(files[0])
+    records = []
+    for raw in reader:
+        record = Record()
+        record.ParseFromString(raw)
+        records.append(record)
+    reader.close()
+    return records
+
+
+class TestCoreIntegration:
+    """不拦截 emitter，走通 watch → Run.log → BackgroundConsumer → Histogram.transform → Core 落盘全链路"""
+
+    def test_core_python_persists_watch_histograms_and_coexists_with_define_metric(self):
+        run = init(mode="offline")
+        run_dir = run._ctx.run_dir
+        model = torch.nn.Linear(4, 3)
+        swanlab.define_metric("loss", step_metric="epoch")
+        swanlab.watch(model, log="all", log_freq=1, bins=8, exclude="bias", max_samples=64)
+
+        model(torch.randn(5, 4)).sum().backward()
+        swanlab.log({"loss": 0.42, "epoch": 1})
+        swanlab.finish()
+
+        records = _read_persisted_records(run_dir)
+        histograms = {
+            rec.histogram.key: rec.histogram for rec in records if rec.WhichOneof("record_type") == "histogram"
+        }
+        assert set(histograms) == {"gradients/weight", "parameters/weight"}
+        for key, rec in histograms.items():
+            assert rec.step == 0, key
+            assert len(rec.value.bins) == len(rec.value.values) + 1
+            assert sum(rec.value.values) == 12
+
+    def test_core_go_persists_watch_histograms(self):
+        try:
+            locate_core_binary()
+        except CoreGoError:
+            pytest.skip("swanlab-core binary not available")
+        swanlab.require("core")
+        run = init(mode="offline")
+        assert isinstance(run._ctx.core, CoreGo)
+        run_dir = run._ctx.run_dir
+        model = torch.nn.Linear(4, 3)
+        swanlab.watch(model, log="gradients", log_freq=1, bins=8, include="weight")
+
+        model(torch.randn(5, 4)).sum().backward()
+        swanlab.log({"loss": 0.25})
+        swanlab.finish()
+
+        records = _read_persisted_records(run_dir)
+        histograms = {
+            rec.histogram.key: rec.histogram for rec in records if rec.WhichOneof("record_type") == "histogram"
+        }
+        assert set(histograms) == {"gradients/weight"}
+        rec = histograms["gradients/weight"]
+        assert rec.step == 0
+        assert len(rec.value.bins) == len(rec.value.values) + 1
+        assert sum(rec.value.values) == 12

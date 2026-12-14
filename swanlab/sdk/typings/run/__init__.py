@@ -71,3 +71,8 @@ WatchModelsType = Union[
 """
 `watch()` 接受的模型入参：单个模型、模型序列或 `{名字: 模型}` 映射
 """
+
+WatchPatternsType = Union[str, Sequence[str]]
+"""
+`watch()` 的参数名过滤模式：单个 glob 字符串或其序列，按原始参数名匹配
+"""

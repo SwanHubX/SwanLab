@@ -5,7 +5,15 @@
 @description: watch 组件：模型权重/梯度采集与分桶
 """
 
-from .stats import tensor_to_histogram, validate_bins
-from .watcher import NullWatcher, TorchWatcher, WatcherProtocol
+from .stats import DEFAULT_MAX_SAMPLES, tensor_to_histogram, validate_bins
+from .watcher import DEFAULT_MAX_CONCURRENCY, NullWatcher, TorchWatcher, WatcherProtocol
 
-__all__ = ["tensor_to_histogram", "validate_bins", "WatcherProtocol", "TorchWatcher", "NullWatcher"]
+__all__ = [
+    "DEFAULT_MAX_SAMPLES",
+    "DEFAULT_MAX_CONCURRENCY",
+    "tensor_to_histogram",
+    "validate_bins",
+    "WatcherProtocol",
+    "TorchWatcher",
+    "NullWatcher",
+]

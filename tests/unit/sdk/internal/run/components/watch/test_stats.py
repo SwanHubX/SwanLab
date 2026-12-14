@@ -14,7 +14,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
-from swanlab.sdk.internal.run.components.watch import stats
+from swanlab.sdk.internal.run.components.watch import stats, utils
 from swanlab.sdk.internal.run.components.watch.stats import tensor_to_histogram
 from swanlab.sdk.internal.run.transforms.histogram import Histogram
 
@@ -145,9 +145,9 @@ class TestDtype:
     @pytest.mark.parametrize("dtype", [torch.complex64, torch.complex128], ids=["complex64", "complex128"])
     def test_complex_returns_none_and_logs_once(self, dtype, monkeypatch):
         """复数没有全序关系，返回 None；同一原因只 debug 一次"""
-        monkeypatch.setattr(stats, "_LOGGED_REASONS", set())
+        monkeypatch.setattr(utils, "ONCE_LOGGED_REASONS", set())
         t = torch.tensor([1 + 2j, 3 + 4j], dtype=dtype)
-        with patch("swanlab.sdk.internal.run.components.watch.stats.console.debug") as debug:
+        with patch("swanlab.sdk.internal.run.components.watch.utils.console.debug") as debug:
             assert tensor_to_histogram(t) is None
             assert tensor_to_histogram(t) is None
         debug.assert_called_once()
@@ -201,8 +201,8 @@ class TestSparse:
 
         assert _histogram(sparse, bins=4).values == _histogram(sparse.to_dense(), bins=4).values
 
-    def test_csr_falls_back_to_dense(self):
-        """CSR 等非 COO 布局无法 reshape，转稠密后分桶"""
+    def test_csr_reads_values_without_densifying(self, monkeypatch):
+        """CSR / CSC 直接读取存储值并回填隐式零，不调用 to_dense()"""
         with warnings.catch_warnings():
             # CSR 目前仍是 beta API，创建时会打一条 PyTorch 自己的 UserWarning
             warnings.simplefilter("ignore", UserWarning)
@@ -212,7 +212,84 @@ class TestSparse:
                 torch.tensor([1.0, 2.0, 3.0]),
                 (2, 3),
             )
-        _assert_valid_histogram(_histogram(csr, bins=4), total=6)
+            dense_ref = _histogram(csr.to_dense(), bins=4)
+            monkeypatch.setattr(
+                torch.Tensor,
+                "to_dense",
+                lambda self, *args, **kwargs: (_ for _ in ()).throw(AssertionError("to_dense should not be called")),
+            )
+            h = _histogram(csr, bins=4)
+        _assert_valid_histogram(h, total=6)
+        assert h.values == dense_ref.values
+        assert h.bins == dense_ref.bins
+
+    def test_hybrid_and_uncoalesced_sparse_coo(self):
+        """支持含重复索引与混合稠密维（如 Embedding 稀疏梯度）的 COO 张量"""
+        # 含重复索引 [0] -> coalesce 后合并为 1 行非零、2 行隐式零
+        indices = torch.tensor([[0, 0]])
+        values = torch.tensor([[1.0, 2.0], [3.0, -1.0]])
+        sparse = torch.sparse_coo_tensor(indices, values, (3, 2))
+        h = _histogram(sparse, bins=4)
+        dense_h = _histogram(sparse.to_dense(), bins=4)
+        _assert_valid_histogram(h, total=6)
+        assert h.values == dense_h.values
+
+    def test_unsupported_sparse_layout_is_skipped_without_densifying(self, monkeypatch):
+        """不支持免稠密化读取的稀疏布局（如 BSR）应跳过，绝不调用 to_dense()"""
+        monkeypatch.setattr(utils, "ONCE_LOGGED_REASONS", set())
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            bsr = torch.sparse_bsr_tensor(
+                torch.tensor([0, 1]),
+                torch.tensor([0]),
+                torch.tensor([[[1.0, 2.0], [3.0, 4.0]]]),
+                (2, 2),
+            )
+        monkeypatch.setattr(
+            torch.Tensor,
+            "to_dense",
+            lambda self, *args, **kwargs: (_ for _ in ()).throw(AssertionError("to_dense should not be called")),
+        )
+        assert tensor_to_histogram(bsr, bins=4) is None
+
+    def test_sparse_coo_subsampling_scales_implicit_zeros(self):
+        """稀疏 COO 非零元素超过 max_samples 时，隐式零按相同采样率缩放以保持零/非零比例"""
+        # 200 个非零值 + 200 个隐式零，各占 50%（整数期望，精确落到 50）
+        indices = torch.tensor([[0] * 200, list(range(200))])
+        values = torch.full((200,), 5.0)
+        sparse = torch.sparse_coo_tensor(indices, values, (1, 400))
+
+        h = tensor_to_histogram(sparse, bins=2, max_samples=50)
+        assert h is not None
+        assert h.values == [50, 50]
+        _assert_valid_histogram(h, total=100)
+
+    def test_sparse_coo_rare_implicit_zero_not_inflated(self):
+        """100 万存储值 + 1 个隐式零在 max_samples=1000 下期望 0.001，不应被强制放大为 1"""
+        # 1) 直接验证无偏随机舍入：期望 0.001 跑 2000 次，均值应远小于 1（绝不是每次都返回 1）
+        rare_draws = [utils.scale_implicit_zeros(torch, 1, 1_000, 1_000_000) for _ in range(2_000)]
+        assert sum(rare_draws) < 20
+        assert rare_draws.count(0) > 1_980
+
+        # 2) 验证分数期望 0.5 无偏：均值接近 0.5
+        half_draws = [utils.scale_implicit_zeros(torch, 5, 10, 100) for _ in range(400)]
+        assert 0.35 <= sum(half_draws) / len(half_draws) <= 0.65
+
+        # 3) 端到端 COO 张量：100 万个 5.0 + 1 个隐式零，采样 1000 点；绝大多数情况下隐式零缩为 0，
+        #    不会把零强制塞进直方图或把区间下界拉到 0.0
+        indices = torch.tensor([[0] * 1_000_000, list(range(1_000_000))])
+        values = torch.full((1_000_000,), 5.0)
+        sparse = torch.sparse_coo_tensor(indices, values, (1, 1_000_001))
+        zero_bucket_hits = 0
+        for _ in range(20):
+            h = tensor_to_histogram(sparse, bins=2, max_samples=1_000)
+            assert h is not None
+            if sum(h.values) > 1_000:
+                zero_bucket_hits += 1
+            else:
+                assert h.values == [1_000]
+                assert h.bins == [4.5, 5.5]
+        assert zero_bucket_hits <= 2
 
 
 class TestBins:
@@ -281,31 +358,31 @@ class TestDeviceFallback:
         ids=["runtime-error", "not-implemented"],
     )
     def test_fallback_then_cache(self, error, monkeypatch):
-        monkeypatch.setattr(stats, "_NO_HISTC_DEVICES", set())
+        monkeypatch.setattr(stats, "NO_HISTC_DEVICES", set())
         stub, calls = self._stub_torch(torch.histc, error)
 
-        counts = stats._bincount(stub, torch.rand(16), 4, -1.0, 1.0, 16)
+        counts = stats.bincount(stub, torch.rand(16), 4, -1.0, 1.0, 16)
         assert sum(counts) == 16
-        assert stats._NO_HISTC_DEVICES == {"cpu"}
+        assert stats.NO_HISTC_DEVICES == {"cpu"}
 
         # 使用缓存后不再尝试原设备，只调用一次 histc
         calls.clear()
-        stats._bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
+        stats.bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
         assert calls == ["cpu"]
 
     def test_supported_device_called_once(self, monkeypatch):
         """设备正常时不走回退，也不污染缓存"""
-        monkeypatch.setattr(stats, "_NO_HISTC_DEVICES", set())
+        monkeypatch.setattr(stats, "NO_HISTC_DEVICES", set())
         calls = []
 
         def histc(input_tensor, bins, tmin, tmax):
             calls.append(input_tensor.device.type)
             return torch.histc(input_tensor, bins, tmin, tmax)
 
-        counts = stats._bincount(SimpleNamespace(histc=histc), torch.rand(8), 4, -1.0, 1.0, 8)
+        counts = stats.bincount(SimpleNamespace(histc=histc), torch.rand(8), 4, -1.0, 1.0, 8)
         assert sum(counts) == 8
         assert calls == ["cpu"]
-        assert stats._NO_HISTC_DEVICES == set()
+        assert stats.NO_HISTC_DEVICES == set()
 
     @pytest.mark.parametrize(
         "error",
@@ -314,13 +391,13 @@ class TestDeviceFallback:
     )
     def test_transient_runtime_error_is_not_cached(self, error, monkeypatch):
         """显存不足等瞬时 RuntimeError 不应写入不支持缓存，直接向上抛出"""
-        monkeypatch.setattr(stats, "_NO_HISTC_DEVICES", set())
+        monkeypatch.setattr(stats, "NO_HISTC_DEVICES", set())
         stub, _ = self._stub_torch(torch.histc, error)
 
         with pytest.raises(RuntimeError):
-            stats._bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
+            stats.bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
 
-        assert stats._NO_HISTC_DEVICES == set()
+        assert stats.NO_HISTC_DEVICES == set()
 
 
 class TestExtremeRange:
@@ -391,26 +468,26 @@ class TestExtremeRange:
     def test_histc_not_called_for_wide_ranges(self, monkeypatch, tensor):
         """区间有溢出风险时不调用 histc，避免错桶或进程中止"""
         calls = []
-        real = stats._histc
+        real = stats.histc
 
         def spy(*args, **kwargs):
             calls.append(args)
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(stats, "_histc", spy)
+        monkeypatch.setattr(stats, "histc", spy)
         _histogram(tensor, bins=4)
         assert calls == []
 
     def test_histc_still_used_for_normal_range(self, monkeypatch):
         """普通区间仍在原设备分桶"""
         calls = []
-        real = stats._histc
+        real = stats.histc
 
         def spy(*args, **kwargs):
             calls.append(args)
             return real(*args, **kwargs)
 
-        monkeypatch.setattr(stats, "_histc", spy)
+        monkeypatch.setattr(stats, "histc", spy)
         _histogram(torch.randn(64), bins=8)
         assert len(calls) == 1
 
@@ -425,12 +502,12 @@ class TestExtremeRange:
         ids=["normal", "float32-overflow", "float32-one-bucket", "float64-overflow"],
     )
     def test_overflow_detection(self, dtype, tmin, tmax, bins, expected):
-        assert stats._histc_overflows(dtype, tmin, tmax, bins) is expected
+        assert stats.histc_overflows(dtype, tmin, tmax, bins) is expected
 
     @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["float32", "float64"])
     def test_dtype_max_matches_torch(self, dtype):
         """常量表必须与 torch 的 dtype 上界一致，防止两处定义漂移"""
-        assert stats._DTYPE_MAX[str(dtype)] == float(torch.finfo(dtype).max)
+        assert stats.DTYPE_MAX[str(dtype)] == float(torch.finfo(dtype).max)
 
 
 class TestBucketLookup:
@@ -442,7 +519,294 @@ class TestBucketLookup:
         ids=["min", "inner-edge", "inside", "max", "below", "above"],
     )
     def test_bucket_of(self, value, expected):
-        assert stats._bucket_of([-1.0, 0.0, 1.0, 2.0], value) == expected
+        assert utils.bucket_of([-1.0, 0.0, 1.0, 2.0], value) == expected
 
     def test_single_bucket(self):
-        assert stats._bucket_of([0.0, 1.0], 0.5) == 0
+        assert utils.bucket_of([0.0, 1.0], 0.5) == 0
+
+
+class TestSubsampling:
+    """超大张量在原布局、原 dtype 下无全量拷贝随机采样，不污染全局 RNG"""
+
+    def test_contiguous_tensor_respects_max_samples(self, monkeypatch):
+        seen_numels = []
+        real_histc = stats.histc
+
+        def spy_histc(torch_mod, values, bins, tmin, tmax):
+            seen_numels.append(int(values.numel()))
+            return real_histc(torch_mod, values, bins, tmin, tmax)
+
+        monkeypatch.setattr(stats, "histc", spy_histc)
+        t = torch.randn(5_000)
+        h = tensor_to_histogram(t, bins=16, max_samples=512)
+        assert h is not None
+        _assert_valid_histogram(h, total=512)
+        assert seen_numels == [512]
+
+    def test_non_contiguous_sampling_does_not_copy_full_tensor(self, monkeypatch):
+        """非连续多维张量直接按多维坐标采样，绝不触发全量 reshape / contiguous"""
+        base = torch.arange(20_000, dtype=torch.bfloat16).view(200, 100)
+        non_contig = base.T  # (100, 200), non-contiguous
+        assert not non_contig.is_contiguous()
+
+        monkeypatch.setattr(
+            torch.Tensor,
+            "reshape",
+            lambda self, *args, **kwargs: (_ for _ in ()).throw(AssertionError("reshape must not be called")),
+        )
+        monkeypatch.setattr(
+            torch.Tensor,
+            "contiguous",
+            lambda self, *args, **kwargs: (_ for _ in ()).throw(AssertionError("contiguous must not be called")),
+        )
+
+        h = tensor_to_histogram(non_contig, bins=8, max_samples=256)
+        assert h is not None
+        _assert_valid_histogram(h, total=256)
+
+    def test_expanded_huge_view_samples_without_materializing(self):
+        """零步长 expand 出的万亿级逻辑视图可直接采样，不会 OOM"""
+        tiny = torch.tensor([-2.0, -1.0, 0.0, 1.0, 2.0], dtype=torch.bfloat16)
+        huge_view = tiny.expand(100_000, 100_000, 5)  # 5e10 逻辑元素
+        h = tensor_to_histogram(huge_view, bins=5, max_samples=1_024)
+        assert h is not None
+        _assert_valid_histogram(h, total=1_024)
+
+    def test_sampling_does_not_mutate_global_rng(self):
+        """采样必须使用私有 Generator，不能推进 PyTorch 全局默认 RNG 状态"""
+        torch.manual_seed(12345)
+        before = torch.random.get_rng_state().clone()
+        t = torch.randn(4_000)
+        state_after_init = torch.random.get_rng_state().clone()
+
+        h = tensor_to_histogram(t, bins=16, max_samples=256)
+        assert h is not None
+        state_after_hist = torch.random.get_rng_state()
+        assert torch.equal(state_after_init, state_after_hist)
+        assert not torch.equal(before, state_after_init)
+
+    @staticmethod
+    def _hist_cdf_at(hist: Histogram, points: list) -> list:
+        """在给定参考点上按桶内均匀插值计算直方图的经验 CDF。"""
+        total = float(sum(hist.values))
+        cum = [0.0]
+        running = 0.0
+        for count in hist.values:
+            running += count
+            cum.append(running / total)
+        return np.asarray(np.interp(points, hist.bins, cum)).tolist()
+
+    def test_sampling_distribution_accuracy_normal_sparse_heavy_tail_and_nan(self):
+        """覆盖正态（CDF 最大偏差）、稀疏、重尾形状、极端单点权衡与含 NaN/Inf 五类场景"""
+        gen = torch.Generator().manual_seed(2026)
+
+        # 1. 正态分布：在固定参考网格上比较全量与采样的经验 CDF 最大偏差（KS 距离）
+        normal = torch.randn(200_000, generator=gen)
+        exact = tensor_to_histogram(normal, bins=32, max_samples=None)
+        sampled = tensor_to_histogram(normal, bins=32, max_samples=20_000)
+        assert exact is not None and sampled is not None
+        ref_grid = np.linspace(-4.0, 4.0, 65).tolist()
+        exact_cdf = self._hist_cdf_at(exact, ref_grid)
+        sampled_cdf = self._hist_cdf_at(sampled, ref_grid)
+        max_cdf_diff = max(abs(a - b) for a, b in zip(exact_cdf, sampled_cdf))
+        assert max_cdf_diff < 0.03
+
+        # 2. 90% 为 0 的稀疏状分布：零附近桶占比应接近 0.9
+        mostly_zero = torch.zeros(100_000)
+        mostly_zero[:10_000] = torch.linspace(1.0, 2.0, 10_000)
+        h_sparse = tensor_to_histogram(mostly_zero, bins=10, max_samples=10_000)
+        assert h_sparse is not None
+        assert 0.85 <= h_sparse.values[0] / sum(h_sparse.values) <= 0.95
+
+        # 3. 重尾分布（99% 标准正态 + 1% 位于 +50 的离群值）：验证主体占比、尾部占比与上界形态
+        heavy = torch.randn(100_000, generator=gen)
+        heavy[:1_000] = 50.0
+        h_heavy = tensor_to_histogram(heavy, bins=20, max_samples=10_000)
+        assert h_heavy is not None
+        _assert_valid_histogram(h_heavy, total=10_000)
+        assert h_heavy.bins[-1] == 50.0
+        tail_ratio = h_heavy.values[-1] / 10_000
+        bulk_ratio = sum(h_heavy.values[:4]) / 10_000
+        assert 0.004 <= tail_ratio <= 0.02
+        assert 0.97 <= bulk_ratio <= 0.999
+
+        # 4. 极端单点离群值（10 万分之 1 的单点尖峰）：采样预期大概率漏掉，exact 模式确定捕获
+        single_spike = torch.randn(100_000, generator=gen)
+        single_spike[0] = 1e6
+        h_exact_spike = tensor_to_histogram(single_spike, bins=16, max_samples=None)
+        assert h_exact_spike is not None
+        assert h_exact_spike.bins[-1] == pytest.approx(1e6)
+        misses = 0
+        for _ in range(20):
+            h_sub = tensor_to_histogram(single_spike, bins=16, max_samples=1_000)
+            assert h_sub is not None
+            if h_sub.bins[-1] < 1e5:
+                misses += 1
+        assert misses >= 15
+
+        # 5. 含 NaN / ±Inf：剔除非有限值后只统计有效样本
+        dirty = torch.randn(10_000, generator=gen)
+        dirty[:1_000] = float("nan")
+        dirty[1_000:1_500] = float("inf")
+        dirty[1_500:2_000] = float("-inf")
+        h_dirty = tensor_to_histogram(dirty, bins=8, max_samples=2_000)
+        assert h_dirty is not None
+        assert 0 < sum(h_dirty.values) <= 2_000
+        _assert_valid_histogram(h_dirty, total=sum(h_dirty.values))
+
+    def test_max_samples_none_disables_sampling(self):
+        t = torch.randn(2_000)
+        h = tensor_to_histogram(t, bins=8, max_samples=None)
+        assert h is not None
+        _assert_valid_histogram(h, total=2_000)
+
+    @pytest.mark.parametrize("bad", [0, -1, -100])
+    def test_invalid_max_samples_value(self, bad):
+        with pytest.raises(ValueError):
+            tensor_to_histogram(torch.randn(8), max_samples=bad)
+
+    @pytest.mark.parametrize("bad", [True, False, 1.5, "100"])
+    def test_invalid_max_samples_type(self, bad):
+        with pytest.raises(TypeError):
+            tensor_to_histogram(torch.randn(8), max_samples=bad)
+
+
+class TestLargeCountVsRangeOverflow:
+    """区分 float32 计数精度上限（2**24）与区间算术溢出两个独立问题"""
+
+    def test_chunked_histc_avoids_cpu_scaled_fallback_for_large_counts(self, monkeypatch):
+        """显式关闭采样且元素数超限时，按块 histc 累加而不触发 _bincount_scaled"""
+        monkeypatch.setattr(stats, "HISTC_FLOAT32_EXACT_LIMIT", 100)
+        monkeypatch.setattr(stats, "HISTC_FLOAT32_CHUNK_SIZE", 40)
+        scaled_calls = []
+        monkeypatch.setattr(stats, "bincount_scaled", lambda *a, **kw: scaled_calls.append(a))
+
+        # 连续与非连续大张量均应走分块路径且不触发全量拷贝
+        t_contig = torch.linspace(-1.0, 1.0, 250)
+        h_contig = tensor_to_histogram(t_contig, bins=5, max_samples=None)
+        assert h_contig is not None
+        _assert_valid_histogram(h_contig, total=250)
+        assert h_contig.values == [50, 50, 50, 50, 50]
+
+        t_non_contig = torch.linspace(-1.0, 1.0, 240).view(12, 20).T
+        assert not t_non_contig.is_contiguous()
+        h_non_contig = tensor_to_histogram(t_non_contig, bins=4, max_samples=None)
+        assert h_non_contig is not None
+        _assert_valid_histogram(h_non_contig, total=240)
+        assert scaled_calls == []
+
+    def test_real_over_2_pow_24_exact_and_sampled(self, monkeypatch):
+        """实测 2**24 + 1 (16,777,217) 元素：默认采样控上限，exact 模式分块也不丢数不走 CPU 重算"""
+        n = (1 << 24) + 1
+        t = torch.zeros(n, dtype=torch.float32)
+        t[0] = 1.0
+        scaled_calls = []
+        monkeypatch.setattr(stats, "bincount_scaled", lambda *a, **kw: scaled_calls.append(a))
+
+        # 1. 默认采样模式：仅统计 <= DEFAULT_MAX_SAMPLES，绝不触发重算
+        h_sampled = tensor_to_histogram(t, bins=4)
+        assert h_sampled is not None
+        _assert_valid_histogram(h_sampled, total=stats.DEFAULT_MAX_SAMPLES)
+        assert scaled_calls == []
+
+        # 2. 显式关闭采样：通过分块 histc 保留精确计数 16,777,217，且不触发 _bincount_scaled
+        h_exact = tensor_to_histogram(t, bins=4, max_samples=None)
+        assert h_exact is not None
+        _assert_valid_histogram(h_exact, total=n)
+        assert h_exact.values == [1 << 24, 0, 0, 1]
+        assert scaled_calls == []
+
+
+class TestAminmaxFastPath:
+    """正常有限张量通过 aminmax 跳过 isfinite 掩码与副本分配，含 NaN/Inf 时回退过滤"""
+
+    def test_finite_tensor_skips_isfinite_mask(self, monkeypatch):
+        monkeypatch.setattr(
+            torch.Tensor,
+            "isfinite",
+            lambda self: (_ for _ in ()).throw(AssertionError("isfinite should be skipped on finite tensors")),
+        )
+        t = torch.linspace(-2.0, 2.0, 64)
+        h = _histogram(t, bins=4)
+        _assert_valid_histogram(h, total=64)
+        assert h.values == [16, 16, 16, 16]
+
+    @pytest.mark.parametrize("bad_val", [float("nan"), float("inf"), float("-inf")], ids=["nan", "+inf", "-inf"])
+    def test_non_finite_triggers_fallback_filtering(self, bad_val):
+        t = torch.tensor([1.0, 2.0, bad_val, 3.0])
+        h = _histogram(t, bins=2)
+        _assert_valid_histogram(h, total=3)
+        assert h.bins[0] == 1.0 and h.bins[-1] == 3.0
+
+
+class TestDTensorLocalShard:
+    """DTensor 在分桶前无通信提取本地分片（to_local），避免在 hook 内发起集合通信"""
+
+    def test_dtensor_uses_to_local_without_touching_global_ops(self, monkeypatch):
+        monkeypatch.setattr(utils, "ONCE_LOGGED_REASONS", set())
+        local_shard = torch.tensor([-1.0, 0.0, 1.0, 2.0])
+        to_local_calls = []
+
+        class DTensor:
+            __module__ = "torch.distributed.tensor"
+
+            def detach(self):
+                return self
+
+            def numel(self):
+                return 100
+
+            def to_local(self):
+                to_local_calls.append(True)
+                return local_shard
+
+            def aminmax(self):
+                raise AssertionError("DTensor global aminmax must not be called")
+
+        h = tensor_to_histogram(DTensor(), bins=4)
+        assert to_local_calls == [True]
+        assert h is not None
+        _assert_valid_histogram(h, total=4)
+        assert h.values == [1, 1, 1, 1]
+
+    def test_real_dtensor_on_device_mesh_triggers_zero_collectives(self, monkeypatch):
+        """在真实 2-rank DeviceMesh + DTensor 上验证只统计本地分片且零 c10d 集合通信"""
+        dist = pytest.importorskip("torch.distributed")
+        dtensor_mod = pytest.importorskip("torch.distributed.tensor")
+        fake_pg = pytest.importorskip("torch.testing._internal.distributed.fake_pg")
+        dispatch_mod = pytest.importorskip("torch.utils._python_dispatch")
+
+        monkeypatch.setattr(utils, "ONCE_LOGGED_REASONS", set())
+        dist.init_process_group("fake", store=fake_pg.FakeStore(), rank=0, world_size=2)
+        try:
+            mesh = dtensor_mod.init_device_mesh("cpu", (2,))
+            local_shard = torch.tensor([[1.0, 2.0], [3.0, 4.0]])
+            dt = dtensor_mod.DTensor.from_local(local_shard, mesh, [dtensor_mod.Shard(0)])
+            assert tuple(dt.shape) == (4, 2)
+
+            collectives = []
+
+            class CatchCollective(dispatch_mod.TorchDispatchMode):
+                def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+                    if "c10d" in str(func):
+                        collectives.append(str(func))
+                    return func(*args, **(kwargs or {}))
+
+            # 先验证直接对 DTensor 执行全局归约确实会触发 c10d 通信（证明探针有效）
+            with CatchCollective():
+                _ = dt.min().full_tensor().item()
+            assert any("all_reduce" in op for op in collectives), (
+                f"expected direct DTensor reduction to issue c10d all_reduce, got {collectives}"
+            )
+
+            # 再验证 tensor_to_histogram 零通信且只统计当前 rank 的 4 个本地元素
+            collectives.clear()
+            with CatchCollective():
+                h = tensor_to_histogram(dt, bins=4)
+            assert collectives == []
+            assert h is not None
+            _assert_valid_histogram(h, total=4)
+            assert h.values == [1, 1, 1, 1]
+            assert h.bins == [1.0, 1.75, 2.5, 3.25, 4.0]
+        finally:
+            dist.destroy_process_group()
