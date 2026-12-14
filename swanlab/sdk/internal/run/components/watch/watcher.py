@@ -12,10 +12,11 @@ import weakref
 from collections.abc import Mapping as MappingABC
 from collections.abc import Sequence as SequenceABC
 from numbers import Integral
-from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Set, Tuple, runtime_checkable
 
 from swanlab import vendor
 from swanlab.sdk.internal.pkg import console, safe
+from swanlab.sdk.internal.run.fmt import validate_key
 from swanlab.sdk.internal.run.transforms.histogram import Histogram
 
 from .stats import tensor_to_histogram, validate_bins
@@ -108,12 +109,14 @@ def _ensure_module(model: Any) -> None:
 # ==========================================
 
 
-def resolve_compat_options(bins: int, prefix: Optional[str], extras: Dict[str, Any]) -> Tuple[int, Optional[int]]:
+def resolve_compat_options(
+    bins: Optional[int], prefix: Optional[str], extras: Dict[str, Any]
+) -> Tuple[int, Optional[int]]:
     """解析 ``**kwargs`` 里的 wandb 兼容参数，返回 ``(bins, idx)``。
 
     * ``log_graph``：暂不支持，打印一次 warning 后忽略；
-    * ``num_bins``：``bins`` 保持默认值时作为别名生效；两者都自定义且冲突时以 ``bins``
-      为准并 warning（与 :class:`~swanlab.sdk.internal.run.transforms.histogram.Histogram`
+    * ``num_bins``：``bins`` 为 ``None``（未指定）时作为别名生效；两者都指定且冲突时以
+      ``bins`` 为准并 warning（与 :class:`~swanlab.sdk.internal.run.transforms.histogram.Histogram`
       的别名规则一致）；
     * ``idx``：作用同起始模型编号，仅在未传 ``prefix`` 时生效；
     * ``criterion``：wandb 自身也不使用它，直接忽略；
@@ -134,7 +137,9 @@ def resolve_compat_options(bins: int, prefix: Optional[str], extras: Dict[str, A
         )
 
     if num_bins is not None:
-        bins = _resolve_num_bins(bins, num_bins)
+        resolved_bins = _resolve_num_bins(bins, num_bins)
+    else:
+        resolved_bins = Histogram.DEFAULT_BINS if bins is None else bins
 
     if idx is not None:
         if prefix:
@@ -148,19 +153,20 @@ def resolve_compat_options(bins: int, prefix: Optional[str], extras: Dict[str, A
             "unknown_kwargs",
             f"swanlab.watch() does not support the argument(s) {sorted(extras)}, ignoring them.",
         )
-    return bins, idx
+    return resolved_bins, idx
 
 
-def _resolve_num_bins(bins: int, num_bins: Any) -> int:
-    """``num_bins`` 别名解析：默认值可被覆盖，显式 ``bins`` 优先。"""
+def _resolve_num_bins(bins: Optional[int], num_bins: Any) -> int:
+    """``num_bins`` 别名解析：未传 ``bins`` 时生效，显式传入 ``bins`` 时以 ``bins`` 为准。"""
+    default_bins = Histogram.DEFAULT_BINS if bins is None else bins
     if isinstance(num_bins, bool) or not isinstance(num_bins, Integral):
         _warn_once(
             "num_bins_type",
             f"swanlab.watch() expects an integer num_bins, got {type(num_bins).__name__}, ignoring it.",
         )
-        return bins
+        return default_bins
     alias = validate_bins(int(num_bins))
-    if bins == Histogram.DEFAULT_BINS:
+    if bins is None:
         return alias
     if alias != bins:
         _warn_once(
@@ -211,7 +217,7 @@ class WatcherProtocol(Protocol):
         models: Any,
         log: Optional[str] = ...,
         log_freq: int = ...,
-        bins: int = ...,
+        bins: Optional[int] = ...,
         prefix: Optional[str] = ...,
         **kwargs: Any,
     ) -> None:
@@ -220,6 +226,10 @@ class WatcherProtocol(Protocol):
 
     def unwatch(self, models: Any = None) -> None:
         """卸载模型 hook；``models`` 为 ``None`` 时卸载全部。"""
+        ...
+
+    def close(self) -> None:
+        """关闭采集并卸载全部 hook；关闭后不再向缓冲写入数据。"""
         ...
 
     def pop_pending(self) -> Dict[str, Histogram]:
@@ -243,18 +253,21 @@ class NullWatcher:
         models: Any,
         log: Optional[str] = "gradients",
         log_freq: int = 1000,
-        bins: int = Histogram.DEFAULT_BINS,
+        bins: Optional[int] = None,
         prefix: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
         validate_log(log)
         validate_log_freq(log_freq)
-        bins = validate_bins(bins)
+        resolved_bins = None if bins is None else validate_bins(bins)
         prefix = normalize_prefix(prefix)
-        resolve_compat_options(bins, prefix, kwargs)
+        resolve_compat_options(resolved_bins, prefix, kwargs)
         normalize_models(models)
 
     def unwatch(self, models: Any = None) -> None:
+        pass
+
+    def close(self) -> None:
         pass
 
     def pop_pending(self) -> Dict[str, Histogram]:
@@ -273,16 +286,45 @@ class _WatchedModel:
     避免 ``id`` 被复用时误伤新模型。
     """
 
-    __slots__ = ("ref", "path", "handles")
+    __slots__ = ("ref", "path", "keys", "param_keys", "handles")
 
-    def __init__(self, model: Any, path: str, on_collected: Callable[[weakref.ref], None]) -> None:
+    def __init__(
+        self,
+        model: Any,
+        path: str,
+        keys: Set[str],
+        param_keys: Dict[str, Optional[str]],
+        on_collected: Callable[[weakref.ref], None],
+    ) -> None:
         self.ref: weakref.ref = weakref.ref(model, on_collected)
         self.path = path
+        self.keys = keys
+        self.param_keys = param_keys
         self.handles: List[Any] = []
 
     @property
     def model(self) -> Any:
         return self.ref()
+
+
+class _ModelKeyPlan:
+    """单个模型在注册前计算好的最终规范指标名。"""
+
+    __slots__ = ("model", "path", "param_keys", "grad_keys", "all_keys")
+
+    def __init__(
+        self,
+        model: Any,
+        path: str,
+        param_keys: Dict[str, str],
+        grad_keys: List[Tuple[Any, str]],
+        all_keys: Tuple[str, ...],
+    ) -> None:
+        self.model = model
+        self.path = path
+        self.param_keys = param_keys
+        self.grad_keys = grad_keys
+        self.all_keys = all_keys
 
 
 class _GradientProbe:
@@ -323,20 +365,24 @@ class _GradientProbe:
 class _ParameterProbe:
     """模型级 forward hook：按训练态 forward 次数计数，采集全部参数的直方图。"""
 
-    __slots__ = ("_prefix", "_log_freq", "_count", "_emit", "_is_alive")
+    __slots__ = ("_prefix", "_param_keys", "_log_freq", "_count", "_emit", "_is_alive", "_reserve_key")
 
     def __init__(
         self,
         prefix: str,
+        param_keys: Dict[str, Optional[str]],
         log_freq: int,
         emit: Callable[[str, Any], None],
         is_alive: Callable[[], bool],
+        reserve_key: Callable[[Any, str, str], Optional[str]],
     ) -> None:
         self._prefix = prefix
+        self._param_keys = param_keys
         self._log_freq = log_freq
         self._count = 0
         self._emit = emit
         self._is_alive = is_alive
+        self._reserve_key = reserve_key
 
     def __call__(self, module: Any, args: Any, output: Any) -> None:
         # eval / 推理阶段跳过：既不采集未更新的权重，也不消耗 log_freq 计数
@@ -349,7 +395,14 @@ class _ParameterProbe:
         for name, param in module.named_parameters():
             if param.numel() == 0:
                 continue
-            self._emit(f"{self._prefix}{name}", param)
+            if name in self._param_keys:
+                key = self._param_keys[name]
+            else:
+                # 动态新增参数需在锁内清洗并检查全局唯一性，避免覆盖已有指标
+                key = self._reserve_key(module, name, f"{self._prefix}{name}")
+            if key is None:
+                continue
+            self._emit(key, param)
         return None
 
 
@@ -367,6 +420,7 @@ class TorchWatcher:
         self._is_alive = is_alive or _always_alive
         # 弱引用回调可能与持锁代码在同一线程运行，因此使用可重入锁
         self._lock = threading.RLock()
+        self._closed = False
         self._pending: Dict[str, Histogram] = {}
         self._models: Dict[int, _WatchedModel] = {}
         self._model_counter = 0
@@ -380,7 +434,7 @@ class TorchWatcher:
         models: Any,
         log: Optional[str] = "gradients",
         log_freq: int = 1000,
-        bins: int = Histogram.DEFAULT_BINS,
+        bins: Optional[int] = None,
         prefix: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
@@ -392,39 +446,43 @@ class TorchWatcher:
         :param log: ``"gradients"`` 记录梯度、``"parameters"`` 记录权重、``"all"`` 两者都记，
             ``None`` 不注册采集回调。
         :param log_freq: 采集频率，以 forward / backward 次数为单位，默认 1000。
-        :param bins: 直方图桶数，取值 ``1..512``。
+        :param bins: 直方图桶数，取值 ``1..512``；为 ``None`` 时默认 64。
         :param prefix: 可选自定义前缀，出现在 ``gradients/`` 之后，首尾 ``/`` 与空白会被清洗。
         :param kwargs: wandb 兼容参数：``log_graph`` 暂不支持（提示一次后忽略）、``num_bins``
             是 ``bins`` 的别名、``idx`` 用作起始模型编号、``criterion`` 直接忽略；其余未知
             参数按「暂不支持的采集能力」提示一次后忽略。
-        :raises ValueError: 模型已被 watch 且未 unwatch、生成的模型前缀冲突，
-            或 ``log`` / ``log_freq`` / ``bins`` 非法。
+        :raises ValueError: 模型已被 watch 且未 unwatch、生成的模型前缀或清洗后的指标名冲突、
+            指标名含非法字符，或 ``log`` / ``log_freq`` / ``bins`` 非法。
         :raises TypeError: ``models`` 不是 ``torch.nn.Module``，或其它参数类型非法。
         :raises ImportError: 未安装 ``torch``，或启用采集但未安装 ``numpy``。
         """
         log = validate_log(log)
         log_freq = validate_log_freq(log_freq)
-        bins = validate_bins(bins)
+        resolved_bins = None if bins is None else validate_bins(bins)
         prefix = normalize_prefix(prefix)
-        bins, idx = resolve_compat_options(bins, prefix, kwargs)
+        final_bins, idx = resolve_compat_options(resolved_bins, prefix, kwargs)
         named = isinstance(models, MappingABC)
         sequence = _is_model_sequence(models)
         pairs = normalize_models(models)
         # 在注册前检查依赖，避免训练过程中才发现缺少 torch 或 numpy
         _ensure_torch_models(vendor.torch, pairs)
-        if log is not None:
-            _ = vendor.np
-        emit = self._emit(bins)
+        if log is None:
+            return
+        _ = vendor.np
+        emit = self._emit(final_bins)
 
         with self._lock:
+            if self._closed:
+                raise RuntimeError("Cannot watch models after the watcher has been closed.")
             self._ensure_not_watched(pairs)
             counter = self._model_counter
             registered: List[Tuple[Any, _WatchedModel]] = []
             try:
                 plans = self._plan(pairs, named=named, sequence=sequence, prefix=prefix, start=idx)
                 self._ensure_unique_paths(plans)
-                for model, path in plans:
-                    registered.append((model, self._register(model, path, log, log_freq, emit)))
+                key_plans = self._prepare_key_plans(plans, log)
+                for key_plan in key_plans:
+                    registered.append((key_plan.model, self._register(key_plan, log, log_freq, emit)))
             except BaseException:
                 # 移除本次已注册的回调，并恢复模型编号
                 for _, entry in registered:
@@ -455,6 +513,16 @@ class TorchWatcher:
             if entry is None:
                 console.debug(f"SwanLab watch: {type(model).__name__} is not watched, skip unwatch.")
                 continue
+            _remove_handles(entry.handles)
+
+    def close(self) -> None:
+        """关闭采集并卸载全部 hook；关闭后在途回调不会再写入缓冲。"""
+        with self._lock:
+            self._closed = True
+            entries = list(self._models.values())
+            self._models.clear()
+            self._model_counter = 0
+        for entry in entries:
             _remove_handles(entry.handles)
 
     def _take_model(self, model: Any) -> Optional[_WatchedModel]:
@@ -492,13 +560,15 @@ class TorchWatcher:
         """
 
         def emit(key: str, tensor: Any) -> None:
-            if not self._is_alive():
+            if self._closed or not self._is_alive():
                 return
             with safe.block(level="debug", message="SwanLab failed to collect histogram for watch"):
                 histogram = tensor_to_histogram(tensor, bins)
                 if histogram is None:
                     return
                 with self._lock:
+                    if self._closed or not self._is_alive():
+                        return
                     self._pending[key] = histogram
 
         return emit
@@ -564,30 +634,95 @@ class TorchWatcher:
             self._model_counter = max(self._model_counter, base + len(pairs))
         return plans
 
+    def _prepare_key_plans(self, plans: List[Tuple[Any, str]], log: str) -> List[_ModelKeyPlan]:
+        """在注册前生成并清洗所有最终指标名，提前拦截非法名称或清洗后重名。"""
+        used_keys: Set[str] = {key for entry in self._models.values() if entry.model is not None for key in entry.keys}
+        key_plans: List[_ModelKeyPlan] = []
+        for model, path in plans:
+            param_keys: Dict[str, str] = {}
+            grad_keys: List[Tuple[Any, str]] = []
+            model_keys: List[str] = []
+
+            if log in (_PARAMETERS, "all"):
+                for name, param in model.named_parameters():
+                    if param.numel() == 0:
+                        continue
+                    key = _validate_unique_key(_join(_PARAMETERS, path, name), used_keys)
+                    param_keys[name] = key
+                    model_keys.append(key)
+
+            if log in (_GRADIENTS, "all"):
+                for name, param in model.named_parameters():
+                    if not param.requires_grad or param.numel() == 0:
+                        continue
+                    key = _validate_unique_key(_join(_GRADIENTS, path, name), used_keys)
+                    grad_keys.append((param, key))
+                    model_keys.append(key)
+
+            # 无可采集参数但指定了自定义路径时，仍检查路径中是否含非法字符
+            if not model_keys and path:
+                validate_key(_join(_PARAMETERS, path, "param"))
+
+            key_plans.append(_ModelKeyPlan(model, path, param_keys, grad_keys, tuple(model_keys)))
+        return key_plans
+
     def _register(
-        self, model: Any, path: str, log: Optional[str], log_freq: int, emit: Callable[[str, Any], None]
+        self, key_plan: _ModelKeyPlan, log: str, log_freq: int, emit: Callable[[str, Any], None]
     ) -> _WatchedModel:
         """注册回调；失败时移除本模型已注册的回调，并继续抛出异常。"""
-        entry = _WatchedModel(model, path, self._on_collected(id(model)))
+        model, path = key_plan.model, key_plan.path
+        param_keys: Dict[str, Optional[str]] = dict(key_plan.param_keys)
+        entry = _WatchedModel(model, path, set(key_plan.all_keys), param_keys, self._on_collected(id(model)))
         model_ref = weakref.ref(model)
         try:
             if log in (_PARAMETERS, "all"):
                 entry.handles.append(
                     model.register_forward_hook(
-                        _ParameterProbe(_join(_PARAMETERS, path) + "/", log_freq, emit, self._is_alive)
+                        _ParameterProbe(
+                            _join(_PARAMETERS, path) + "/",
+                            entry.param_keys,
+                            log_freq,
+                            emit,
+                            self._is_alive,
+                            self._reserve_dynamic_key,
+                        )
                     )
                 )
             if log in (_GRADIENTS, "all"):
-                for name, param in model.named_parameters():
-                    if not param.requires_grad or param.numel() == 0:
-                        continue
-                    entry.handles.append(
-                        param.register_hook(_GradientProbe(_join(_GRADIENTS, path, name), log_freq, emit, model_ref))
-                    )
+                for param, key in key_plan.grad_keys:
+                    entry.handles.append(param.register_hook(_GradientProbe(key, log_freq, emit, model_ref)))
         except BaseException:
             _remove_handles(entry.handles)
             raise
         return entry
+
+    def _reserve_dynamic_key(self, model: Any, name: str, raw_key: str) -> Optional[str]:
+        """在锁内校验并预留动态新增参数的指标名，避免清洗后覆盖已有指标。"""
+        with self._lock:
+            if self._closed:
+                return None
+            entry = self._models.get(id(model))
+            if entry is None or entry.model is not model:
+                return None
+            if name in entry.param_keys:
+                return entry.param_keys[name]
+            try:
+                canonical = validate_key(raw_key)
+            except ValueError as exc:
+                console.debug(f"SwanLab watch skipped invalid dynamic parameter key {raw_key!r}: {exc}")
+                entry.param_keys[name] = None
+                return None
+            used_keys = {key for item in self._models.values() if item.model is not None for key in item.keys}
+            if canonical in used_keys:
+                console.warning(
+                    f"SwanLab watch skipped dynamic parameter key {raw_key!r}: "
+                    f"sanitized key {canonical!r} collides with an existing watched metric."
+                )
+                entry.param_keys[name] = None
+                return None
+            entry.keys.add(canonical)
+            entry.param_keys[name] = canonical
+            return canonical
 
     def _on_collected(self, identity: int) -> Callable[[weakref.ref], None]:
         """模型被回收时的清理回调：只捕获追踪表与锁，不反向持有 watcher 或模型。"""
@@ -614,6 +749,18 @@ def _always_alive() -> bool:
 def _join(*parts: Optional[str]) -> str:
     """拼接 key 片段，跳过空片段。"""
     return "/".join(part.strip("/") for part in parts if part)
+
+
+def _validate_unique_key(raw_key: str, used_keys: Set[str]) -> str:
+    """按 log 规则清洗单个指标名并检查重名，冲突时抛出 ``ValueError``。"""
+    canonical = validate_key(raw_key)
+    if canonical in used_keys:
+        raise ValueError(
+            f"watch() metric key {canonical!r} collides after sanitization; "
+            "choose a shorter or distinct prefix, mapping name, or idx."
+        )
+    used_keys.add(canonical)
+    return canonical
 
 
 def _ensure_torch_models(torch: Any, pairs: List[Tuple[Optional[str], Any]]) -> None:

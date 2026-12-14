@@ -307,6 +307,21 @@ class TestDeviceFallback:
         assert calls == ["cpu"]
         assert stats._NO_HISTC_DEVICES == set()
 
+    @pytest.mark.parametrize(
+        "error",
+        [RuntimeError("CUDA out of memory."), RuntimeError("transient device error")],
+        ids=["oom", "transient-runtime-error"],
+    )
+    def test_transient_runtime_error_is_not_cached(self, error, monkeypatch):
+        """显存不足等瞬时 RuntimeError 不应写入不支持缓存，直接向上抛出"""
+        monkeypatch.setattr(stats, "_NO_HISTC_DEVICES", set())
+        stub, _ = self._stub_torch(torch.histc, error)
+
+        with pytest.raises(RuntimeError):
+            stats._bincount(stub, torch.rand(8), 4, -1.0, 1.0, 8)
+
+        assert stats._NO_HISTC_DEVICES == set()
+
 
 class TestExtremeRange:
     """极值区间必须保留所有样本"""

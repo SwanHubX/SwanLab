@@ -89,17 +89,26 @@ class TestLogModes:
         assert set(watcher.pop_pending()) == expected
 
     def test_log_none_registers_no_hook(self):
-        """log=None 时不注册采集回调，但仍登记模型"""
+        """log=None 时校验参数后直接返回，不注册回调也不占用模型编号"""
         watcher = TorchWatcher()
-        model = _model()
-        watcher.watch(model, log=None, log_freq=1)
-        _train_step(model)
+        first = _model()
+        second = _model()
+        watcher.watch(first, log=None, log_freq=1)
+        _train_step(first)
         assert watcher.pop_pending() == {}
-        assert model._forward_hooks == {}
-        assert _hook_count(model.weight) == 0
-        # 仍视为已 watch，重复注册应报错
-        with pytest.raises(ValueError):
-            watcher.watch(model, log=None)
+        assert first._forward_hooks == {}
+        assert _hook_count(first.weight) == 0
+        assert watcher._models == {}
+        assert watcher._model_counter == 0
+
+        # 不应影响后续模型的默认前缀，也不阻碍对同一模型重新启用采集
+        watcher.watch(second, log="parameters", log_freq=1)
+        _forward(second)
+        assert set(watcher.pop_pending()) == {"parameters/weight", "parameters/bias"}
+
+        watcher.watch(first, log="parameters", log_freq=1)
+        _forward(first)
+        assert set(watcher.pop_pending()) == {"parameters/model_1/weight", "parameters/model_1/bias"}
 
     @pytest.mark.parametrize("log", ["gradient", "PARAMETERS", 1, True, ["all"]])
     def test_invalid_log(self, log):
@@ -353,6 +362,131 @@ class TestDuplicate:
         _forward(models[2])
         assert set(watcher.pop_pending()) == {"parameters/model_6/weight", "parameters/model_6/bias"}
 
+    def test_sanitized_key_collision_within_same_model_is_rejected(self):
+        """超长前缀导致同一模型的多个参数截断后重名时，应在注册阶段报错并回滚"""
+        watcher = TorchWatcher()
+        model = _model()
+        with pytest.raises(ValueError, match="collides"):
+            watcher.watch(model, log="parameters", log_freq=1, prefix="a" * 600)
+        assert watcher._models == {}
+        assert watcher._model_counter == 0
+        assert _hook_count_forward(model) == 0
+
+    def test_sanitized_key_collision_across_models_is_rejected(self):
+        """两个仅末尾不同的超长前缀截断后重名时，第二个模型注册应报错并保留第一个模型"""
+        watcher = TorchWatcher()
+        first = torch.nn.Linear(2, 3, bias=False)
+        second = torch.nn.Linear(2, 3, bias=False)
+        base = "a" * 600
+        watcher.watch(first, log="parameters", log_freq=1, prefix=f"{base}_1")
+
+        with pytest.raises(ValueError, match="collides"):
+            watcher.watch(second, log="parameters", log_freq=1, prefix=f"{base}_2")
+
+        assert len(watcher._models) == 1
+        assert _hook_count_forward(second) == 0
+        _forward(first)
+        assert len(watcher.pop_pending()) == 1
+
+    def test_hierarchical_key_collision_across_models_is_rejected(self):
+        """不同前缀与子模块名拼出相同最终指标名时，应在注册阶段报错"""
+        watcher = TorchWatcher()
+        parent = torch.nn.ModuleDict({"a/b": torch.nn.Linear(2, 3, bias=False)})
+        child = torch.nn.ModuleDict({"b": torch.nn.Linear(2, 3, bias=False)})
+        watcher.watch({"net": parent}, log="parameters", log_freq=1)
+
+        with pytest.raises(ValueError, match="collides"):
+            watcher.watch({"net/a": child}, log="parameters", log_freq=1)
+
+        assert _hook_count_forward(child) == 0
+
+    def test_invalid_control_char_in_prefix_is_rejected_at_watch_time(self):
+        watcher = TorchWatcher()
+        model = _model()
+        with pytest.raises(ValueError):
+            watcher.watch(model, log="parameters", log_freq=1, prefix="bad\nname")
+        assert watcher._models == {}
+        assert _hook_count_forward(model) == 0
+
+    def test_dynamic_param_collision_within_same_model_is_skipped(self, monkeypatch):
+        """watch 后同模型新增参数若清洗后与已有参数重名，跳过新参数且不覆盖已有直方图"""
+        import swanlab.sdk.internal.run.components.watch.watcher as watcher_mod
+
+        warning = MagicMock()
+        monkeypatch.setattr(watcher_mod.console, "warning", warning)
+        watcher = TorchWatcher()
+        model = torch.nn.Linear(2, 3, bias=False)
+        watcher.watch(model, log="parameters", log_freq=1, prefix="a" * 600)
+
+        # 动态添加 bias：6 元素 weight 与 3 元素 bias 截断后会落到同一个 512 字符 key
+        model.bias = torch.nn.Parameter(torch.randn(3))
+        _forward(model)
+
+        pending = watcher.pop_pending()
+        assert len(pending) == 1
+        hist = next(iter(pending.values()))
+        assert sum(hist.values) == 6
+        assert any("collides" in call.args[0] for call in warning.call_args_list)
+
+        # 再次 forward 不重复刷屏告警
+        warning.reset_mock()
+        _forward(model)
+        assert not any("collides" in call.args[0] for call in warning.call_args_list)
+
+    def test_dynamic_param_collision_across_models_is_skipped(self, monkeypatch):
+        """watch 后新增参数若与另一个已注册模型的指标重名，跳过新参数且不覆盖对方"""
+        import swanlab.sdk.internal.run.components.watch.watcher as watcher_mod
+
+        warning = MagicMock()
+        monkeypatch.setattr(watcher_mod.console, "warning", warning)
+
+        class _Shell(torch.nn.Module):
+            def forward(self, x):
+                return x
+
+        watcher = TorchWatcher()
+        first = _Shell()
+        second = torch.nn.Linear(2, 3, bias=False)
+        base = "a" * 600
+        watcher.watch(first, log="parameters", log_freq=1, prefix=f"{base}_1")
+        watcher.watch(second, log="parameters", log_freq=1, prefix=f"{base}_2")
+
+        # 先记录 second 的 6 元素 weight，再给 first 动态加 3 元素参数并触发 forward
+        _forward(second)
+        first.extra = torch.nn.Parameter(torch.randn(3))
+        _forward(first)
+
+        pending = watcher.pop_pending()
+        assert len(pending) == 1
+        hist = next(iter(pending.values()))
+        assert sum(hist.values) == 6
+        assert any("collides" in call.args[0] for call in warning.call_args_list)
+
+    def test_dynamic_param_reserves_key_against_later_watch(self):
+        """合法的动态新增参数应正常采集并记入已占用 key，阻止后续模型注册重名指标"""
+
+        class _Container(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = torch.nn.ModuleDict()
+
+            def forward(self, x):
+                return x
+
+        watcher = TorchWatcher()
+        first = _Container()
+        watcher.watch({"net": first}, log="parameters", log_freq=1)
+
+        first.layers["a/b"] = torch.nn.Linear(2, 3, bias=False)
+        _forward(first)
+        pending = watcher.pop_pending()
+        assert set(pending) == {"parameters/net/layers.a/b.weight"}
+
+        second = torch.nn.ModuleDict({"b": torch.nn.Linear(2, 3, bias=False)})
+        with pytest.raises(ValueError, match="collides"):
+            watcher.watch({"net/layers.a": second}, log="parameters", log_freq=1)
+        assert _hook_count_forward(second) == 0
+
 
 class TestRollback:
     def test_multi_model_registration_is_atomic(self, monkeypatch):
@@ -542,6 +676,26 @@ class TestIsolation:
         _train_step(model)
         assert watcher.pop_pending() == {}
 
+    def test_close_blocks_in_flight_emit_write(self, monkeypatch):
+        """已在执行分桶的回调在 close() 后不得再把结果写入缓冲"""
+        import swanlab.sdk.internal.run.components.watch.watcher as watcher_mod
+
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1)
+        real_to_histogram = watcher_mod.tensor_to_histogram
+
+        def close_mid_binning(tensor, bins):
+            hist = real_to_histogram(tensor, bins)
+            watcher.close()
+            return hist
+
+        monkeypatch.setattr(watcher_mod, "tensor_to_histogram", close_mid_binning)
+        _forward(model)
+
+        assert watcher.pop_pending() == {}
+        assert _hook_count_forward(model) == 0
+
     def test_model_can_be_collected(self):
         """模型回收后自动清理追踪信息，不延长模型生命周期"""
         watcher = TorchWatcher()
@@ -649,6 +803,18 @@ class TestWandbCompat:
         _forward(model)
 
         assert len(watcher.pop_pending()["parameters/weight"].values) == 16
+        warning.assert_called_once()
+        assert "Conflicting" in warning.call_args.args[0]
+
+    def test_explicit_default_bins_64_wins_over_num_bins(self, monkeypatch):
+        """显式传入 bins=64 时也应优先于 num_bins，不被当作未传参数"""
+        warning = self._capture_warnings(monkeypatch)
+        watcher = TorchWatcher()
+        model = _model()
+        watcher.watch(model, log="parameters", log_freq=1, bins=64, num_bins=8)
+        _forward(model)
+
+        assert len(watcher.pop_pending()["parameters/weight"].values) == 64
         warning.assert_called_once()
         assert "Conflicting" in warning.call_args.args[0]
 

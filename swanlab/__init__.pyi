@@ -698,7 +698,7 @@ def watch(
     models: WatchModelsType,
     log: Optional[WatchLogType] = "gradients",
     log_freq: int = 1000,
-    bins: int = 64,
+    bins: Optional[int] = None,
     prefix: Optional[str] = None,
     **kwargs: Any,
 ) -> None:
@@ -716,21 +716,22 @@ def watch(
     :param log: ``"gradients"`` for gradient histograms, ``"parameters"`` for weight
         histograms, ``"all"`` for both, ``None`` to register no histogram hook.
     :param log_freq: Frequency in forward / backward calls. Defaults to ``1000``.
-    :param bins: Number of histogram buckets, ``1..512``. Defaults to ``64``.
+    :param bins: Number of histogram buckets, ``1..512``. ``None`` defaults to ``64``.
     :param prefix: Optional custom prefix placed right after ``gradients/`` /
         ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
     :param log_graph: wandb-compatible flag. Model topology graphs are not supported yet, so it
         is reported once via ``console.warning`` and ignored.
-    :param num_bins: wandb-compatible alias for ``bins``. It applies while ``bins`` keeps its
-        default value; when both are customized and differ, ``bins`` wins with a warning.
+    :param num_bins: wandb-compatible alias for ``bins``. Used when ``bins`` is ``None``;
+        when both are given and differ, ``bins`` wins with a warning.
     :param idx: Starting index for the automatic ``model_<n>`` prefix. Ignored when ``prefix``
         is given.
     :param criterion: Accepted for wandb compatibility and ignored, exactly like wandb itself.
     :param kwargs: Any other keyword is treated as an unsupported collection option: it is
         reported once and ignored, so extra wandb arguments never break training.
     :raises RuntimeError: If called without an active run.
-    :raises ValueError: If the model is already watched, its generated model prefix is already
-        in use, or ``log`` / ``log_freq`` / ``bins`` is invalid.
+    :raises ValueError: If the model is already watched, its generated model prefix or
+        sanitized metric key is invalid or already in use, or ``log`` / ``log_freq`` /
+        ``bins`` is invalid.
     :raises TypeError: If ``models`` is not a ``torch.nn.Module``.
     :raises ImportError: If ``torch`` or ``numpy`` is not installed. NumPy is available through
         the ``swanlab[media]`` extra.

@@ -123,7 +123,7 @@ class TestDelegation:
         swanlab.watch(model)
 
         run._components._watcher.watch.assert_called_once_with(
-            model, log="gradients", log_freq=1000, bins=64, prefix=None
+            model, log="gradients", log_freq=1000, bins=None, prefix=None
         )
 
     @pytest.mark.parametrize("models", [None], ids=["all"])
@@ -407,12 +407,35 @@ class TestFinishFlush:
         assert not any(key.startswith("parameters/model_") for key in events[0].data)
         swanlab.finish()
 
+    def test_finish_closes_watch_before_flushing(self, monkeypatch):
+        """finish() 先关闭采集并移除 hook，再 flush；flush 期间触发 forward 不会遗留缓冲"""
+        run = init(mode="local")
+        events = _record_events(monkeypatch, run)
+        model = torch.nn.Linear(2, 3)
+        swanlab.watch(model, log="parameters", log_freq=1)
+        model(torch.randn(4, 2))
 
-def _watch_keys(monkeypatch, *, prefix: str, log_before_finish: bool) -> list:
+        original_pop = run._components.watcher.pop_pending
+
+        def pop_then_forward():
+            pending = original_pop()
+            # 模拟 flush 刚弹出缓冲、组件尚未完全停机时发生的并发 forward
+            model(torch.randn(4, 2))
+            return pending
+
+        monkeypatch.setattr(run._components.watcher, "pop_pending", pop_then_forward)
+        swanlab.finish()
+
+        assert len(events) == 1
+        assert set(events[0].data) == {"parameters/weight", "parameters/bias"}
+        assert run._components.watcher.pop_pending() == {}
+
+
+def _watch_keys(monkeypatch, *, prefix: str, log_before_finish: bool, bias: bool = True) -> list:
     """在同一个模型上跑一次 watch，返回最终上报的自动指标 key（排除用户指标）"""
     run = init(mode="local")
     events = _record_events(monkeypatch, run)
-    model = torch.nn.Linear(2, 3)
+    model = torch.nn.Linear(2, 3, bias=bias)
     swanlab.watch(model, log="parameters", log_freq=1, prefix=prefix)
     model(torch.randn(4, 2))
 
@@ -424,42 +447,39 @@ def _watch_keys(monkeypatch, *, prefix: str, log_before_finish: bool) -> list:
 
 
 class TestKeySanitization:
-    """自动采集的 key 与用户 key 走同一套清洗规则，两条上报路径结果一致"""
+    """自动采集的 key 在注册阶段按 log 规则清洗并查重"""
 
-    def test_invalid_key_dropped_in_log_path(self, monkeypatch):
-        run = init(mode="local")
-        events = _record_events(monkeypatch, run)
+    def test_invalid_key_raises_at_watch_time(self):
+        init(mode="local")
         model = torch.nn.Linear(2, 3)
-        swanlab.watch(model, log="parameters", log_freq=1, prefix="bad\nname")
-        model(torch.randn(4, 2))
 
-        swanlab.log({"loss": 0.5})
+        with pytest.raises(ValueError):
+            swanlab.watch(model, log="parameters", log_freq=1, prefix="bad\nname")
 
-        assert set(events[0].data) == {"loss"}
+        assert model._forward_hooks == {}
         swanlab.finish()
 
-    def test_invalid_key_dropped_in_finish_path(self, monkeypatch):
-        """finish 同样丢弃非法 key，且不会产生空记录"""
-        run = init(mode="local")
-        events = _record_events(monkeypatch, run)
+    def test_long_prefix_collision_raises_at_watch_time(self):
+        """超长前缀截断后，同一模型的 weight 与 bias 会撞名，应在注册时报错"""
+        init(mode="local")
         model = torch.nn.Linear(2, 3)
-        swanlab.watch(model, log="parameters", log_freq=1, prefix="bad\nname")
-        model(torch.randn(4, 2))
 
+        with pytest.raises(ValueError, match="collides"):
+            swanlab.watch(model, log="parameters", log_freq=1, prefix="p" * 600)
+
+        assert model._forward_hooks == {}
         swanlab.finish()
 
-        assert events == []
-
-    def test_long_key_truncated_the_same_in_both_paths(self, monkeypatch):
-        """超过 512 字符的自动 key 在 log 与 finish 两条路径上截断结果一致"""
+    def test_long_key_without_collision_truncated_the_same_in_both_paths(self, monkeypatch):
+        """无重名时，超过 512 字符的自动 key 在 log 与 finish 两条路径上截断结果一致"""
         prefix = "p" * 600
 
-        via_log = _watch_keys(monkeypatch, prefix=prefix, log_before_finish=True)
-        via_finish = _watch_keys(monkeypatch, prefix=prefix, log_before_finish=False)
+        via_log = _watch_keys(monkeypatch, prefix=prefix, log_before_finish=True, bias=False)
+        via_finish = _watch_keys(monkeypatch, prefix=prefix, log_before_finish=False, bias=False)
 
         assert via_log == via_finish
-        assert via_log
-        assert all(len(key) <= 512 for key in via_log)
+        assert len(via_log) == 1
+        assert len(via_log[0]) == 512
 
     def test_valid_prefix_untouched(self, monkeypatch):
         """合法 key 不会被清洗改动"""

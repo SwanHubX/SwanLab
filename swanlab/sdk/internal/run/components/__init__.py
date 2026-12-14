@@ -121,9 +121,9 @@ class Components:
 
         :param async_log_timeout: async_log 任务等待超时
         """
-        # 0. 先移除 watch 回调，避免停止过程中继续采集
-        with safe.block(level="debug", message="watch unwatch failed during run stop"):
-            self._watcher.unwatch()
+        # 0. 关闭 watch 并移除回调，避免停止过程中继续采集
+        with safe.block(level="debug", message="watch close failed during run stop"):
+            self._watcher.close()
         # 1. 等待异步任务完成
         console.debug("Waiting for async_log tasks to complete...")
         self._asynctask.shutdown(timeout=async_log_timeout)

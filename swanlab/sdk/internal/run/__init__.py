@@ -619,13 +619,11 @@ class Run:
         # 3. 展平字典并在内部进行合规性验证和截断
         flatten_data = fmt.flatten_dict(this_data)
         if flush_watch:
-            # 4. 并入 watch 采集的直方图，共享同一个 step
-            # 自动采集的 key 同样过一遍 flatten_dict：既复用 key 清洗（非法字符丢弃、超长截断），
-            # 也保证 log() 与 finish() 两条上报路径对同一个 key 的处理完全一致；
-            # 用户显式指定的指标放在后面，同名时仍然优先
+            # 4. 并入 watch 采集的直方图，共享同一个 step；
+            # watch 的 key 已在注册阶段按同一规则清洗校验，这里直接合并，用户显式指定的同名指标优先
             pending = self._components.watcher.pop_pending()
             if pending:
-                flatten_data = {**fmt.flatten_dict(pending), **flatten_data}
+                flatten_data = {**pending, **flatten_data}
 
         # 5. 推送日志事件
         self._components.emitter.emit(MetricLogEvent(data=flatten_data, step=next_step, timestamp=ts))
@@ -910,7 +908,7 @@ class Run:
         models: WatchModelsType,
         log: Optional[WatchLogType] = "gradients",
         log_freq: int = 1000,
-        bins: int = Histogram.DEFAULT_BINS,
+        bins: Optional[int] = None,
         prefix: Optional[str] = None,
         **kwargs: Any,
     ) -> None:
@@ -928,21 +926,22 @@ class Run:
         :param log: ``"gradients"`` for gradients, ``"parameters"`` for weights, ``"all"`` for
             both, ``None`` to register no histogram hook.
         :param log_freq: Frequency in forward / backward calls, defaults to 1000.
-        :param bins: Number of histogram buckets, ``1..512``.
+        :param bins: Number of histogram buckets, ``1..512``. ``None`` defaults to ``64``.
         :param prefix: Optional custom prefix placed right after ``gradients/`` /
             ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
         :param log_graph: wandb-compatible flag. Model topology graphs are not supported yet, so it
             is reported once via ``console.warning`` and ignored.
-        :param num_bins: wandb-compatible alias for ``bins``. It applies while ``bins`` keeps its
-            default value; when both are customized and differ, ``bins`` wins with a warning.
+        :param num_bins: wandb-compatible alias for ``bins``. Used when ``bins`` is ``None``;
+            when both are given and differ, ``bins`` wins with a warning.
         :param idx: Starting index for the automatic ``model_<n>`` prefix. Ignored when ``prefix``
             is given.
         :param criterion: Accepted for wandb compatibility and ignored, exactly like wandb itself.
         :param kwargs: Any other keyword is treated as an unsupported collection option: it is
             reported once and ignored, so extra wandb arguments never break training.
         :raises RuntimeError: If called without an active run.
-        :raises ValueError: If the model is already watched, its generated model prefix is already
-            in use, or ``log`` / ``log_freq`` / ``bins`` is invalid.
+        :raises ValueError: If the model is already watched, its generated model prefix or
+            sanitized metric key is invalid or already in use, or ``log`` / ``log_freq`` /
+            ``bins`` is invalid.
         :raises TypeError: If ``models`` is not a ``torch.nn.Module``.
         :raises ImportError: If ``torch`` or ``numpy`` is not installed. NumPy is available through
             the ``swanlab[media]`` extra.
@@ -1230,12 +1229,12 @@ class Run:
             self._sync_cloud_status()
         had_cloud_path = bool(self._path)
         greeting.goodbye(self._ctx, self)
-        # 1.5 上报 watch 缓冲中剩余的直方图
-        # 必须在状态切换和组件停止前执行；_log_impl 不受 log 的存活检查限制
+        # 2. 先切换状态并关闭 watch（卸载 hook、停止缓冲写入），再上报剩余直方图，最后停止组件
+        self._state = this_state
+        with safe.block(level="debug", message="watch close failed during run finish"):
+            self._components.watcher.close()
         with safe.block(level="debug", message="watch flush failed during run finish"):
             self._flush_watch()
-        # 2. 运行结束，清理组件
-        self._state = this_state
         try:
             # 停止所有内部组件（async_log → terminal → config → consumer）
             self._components.stop(async_log_timeout=async_log_timeout)
@@ -1293,12 +1292,8 @@ class Run:
         pending = self._components.watcher.pop_pending()
         if not pending:
             return
-        # 先按与 log() 相同的规则清洗 key；全部被丢弃时不再产生空记录
-        sanitized = fmt.flatten_dict(pending)
-        if not sanitized:
-            return
-        console.debug(f"Flushing {len(sanitized)} pending watch histogram(s) before finish.")
-        self._log_impl(sanitized, step=None)
+        console.debug(f"Flushing {len(pending)} pending watch histogram(s) before finish.")
+        self._log_impl(pending, step=None)
 
 
 _current_run: Optional[Run] = None

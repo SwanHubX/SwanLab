@@ -50,7 +50,9 @@ def tensor_to_histogram(tensor: Any, bins: int = Histogram.DEFAULT_BINS) -> Opti
 
     * 稀疏 COO 先 ``coalesce``，只统计实际存储的值，隐式零计入包含 ``0.0`` 的桶；
       其它稀疏布局先转为稠密张量。
-    * 非 ``float32`` / ``float64`` 类型先转为 ``float32``，以支持 ``histc`` 和 ``isfinite``。
+    * 非 ``float32`` / ``float64`` 类型先转为 ``float32``，以支持 ``histc`` 和 ``isfinite``；
+      大整数（超过 ``float32`` 精确表示范围 ``2**24``）可能出现精度损失或合并进同一桶，
+      且 ``Histogram`` 边界本身以 ``float64`` 存储（上限精度 ``2**53``）。
     * ``NaN`` 和 ``±Inf`` 不参与计数。
     * 常量或过窄区间返回单桶，避免零宽桶。
     * 设备不支持 ``histc`` 时改用 CPU，并记录设备类型。
@@ -74,7 +76,8 @@ def tensor_to_histogram(tensor: Any, bins: int = Histogram.DEFAULT_BINS) -> Opti
         return _constant_histogram(implicit_zeros) if implicit_zeros > 0 else None
 
     # 4. 展平并统一 dtype：histc 只支持单双精度（itemsize 4/8），
-    #    半精度、float8、整数与 bool 都无法直接参与 histc / isfinite
+    #    半精度、float8、整数与 bool 都无法直接参与 histc / isfinite；
+    #    整数按 float32 近似分桶，超出 float32 精度（2**24）的大整数会存在精度损失
     values = values.reshape(-1)
     if not (values.dtype.is_floating_point and values.dtype.itemsize in (4, 8)):
         values = values.float()
@@ -236,16 +239,43 @@ def _histc_overflows(dtype: Any, tmin: float, tmax: float, bins: int) -> bool:
     return limit is None or span * bins > limit
 
 
+_UNSUPPORTED_HISTC_MARKERS = (
+    "not implemented",
+    "not supported",
+    "unsupported",
+    "could not run",
+    "no kernel",
+)
+
+
+def _is_unsupported_histc_error(error: BaseException) -> bool:
+    """判断异常是否明确表示当前设备不支持 ``torch.histc``。"""
+    if isinstance(error, NotImplementedError):
+        return True
+    if not isinstance(error, RuntimeError):
+        return False
+    # torch.OutOfMemoryError / torch.cuda.OutOfMemoryError 继承自 RuntimeError，属于瞬时错误
+    if type(error).__name__ == "OutOfMemoryError":
+        return False
+    message = str(error).lower()
+    if "out of memory" in message:
+        return False
+    return any(marker in message for marker in _UNSUPPORTED_HISTC_MARKERS)
+
+
 def _histc(torch: Any, values: Any, bins: int, tmin: float, tmax: float) -> List[int]:
     """在张量所在设备执行 ``histc``，只返回桶计数。
 
-    设备不支持该算子时，记录设备类型并改用 CPU。
+    仅在设备明确不支持该算子时记录设备类型并改用 CPU；瞬时错误（如显存不足）
+    不写入缓存，直接向上抛出。
     """
     device_type = values.device.type
     if device_type not in _NO_HISTC_DEVICES:
         try:
             return [int(count) for count in torch.histc(values, bins, tmin, tmax).tolist()]
-        except (RuntimeError, NotImplementedError):
+        except (RuntimeError, NotImplementedError) as exc:
+            if not _is_unsupported_histc_error(exc):
+                raise
             _NO_HISTC_DEVICES.add(device_type)
     return [int(count) for count in torch.histc(values.cpu(), bins, tmin, tmax).tolist()]
 
