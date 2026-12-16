@@ -1,26 +1,38 @@
-"""服务端拒绝的三种情形，以及客户端各自该怎么处置。
+"""服务端/House 的业务拒绝码，以及客户端各自该怎么处置。
 
-三种 409 的处置**完全不同**，所以必须用可区分的错误码，而不是一律"重试"：
+写路径拆成两段：create 走 Server，samples / finish 直连 House 公开写路由。两边的业务码
+可能出现在 ``code``、``codes[]`` 或 ``error`` 里（House 同时带 ``code`` 与 ``error``，
+批量 samples 的 409 仍用 ``codes[]``）。处置**完全不同**，所以必须可区分：
 
-===  =========================  ============================================
-码   含义                        客户端处置
-===  =========================  ============================================
-     ``STALE_REVISION``         本地水位落后于服务端：**不能重试同一条**，要先采纳服务端的
-                                修订号（:meth:`EvalRun.resync_revision`）再重放
-     ``REVISION_CLOSED``        该修订已收尾：开一个更高的修订再来（:meth:`EvalRun.reopen_revision`）
-     ``DIGEST_MISMATCH``        同一 ``(datasetId, version)`` 已登记了不同内容：**不是冲突重试**，
-                                是内容寻址冲突，重试永远不会成功，直接失败
-     ``EVAL_METRICS_IMMUTABLE`` 同一 ``evalId`` 已用另一组指标声明创建过：声明集合是写一次的，
-                                重试同样永远不会成功，只有调用方改声明才有出路
-     ``TERMINAL_STATE_CONFLICT`` 同一修订已经落定为**另一个**终态：重放只会得到同一个 409，
-                                要么接受服务端的那个终态，要么用更高的修订重新封口
-     ``SEAL_IN_PROGRESS``       另一个请求正持着这个修订的**相反**终态的封口：**可重试**，
-                                等那次有了确定回答再重放（不是终态，也不是"现在该换修订"）
-     ``METRIC_NOT_REPORTED``    finish 时还有已声明的指标没有样本：**原样重放无效**，补齐数据
-                                再封（``missing_metrics`` 给出缺项）
-     ``OUTCOME_UNKNOWN``        服务端回了 5xx 而正文里带着某个业务码：**它没能确认这次操作的结果**
-                                （可能已经生效），不是拒绝。可重试、记录必须保留，本地状态不动
-===  =========================  ============================================
+===  ==============================  =========================================
+码   含义                             客户端处置
+===  ==============================  =========================================
+     ``STALE_REVISION``              本地修订落后于服务端写水位：先采纳服务端
+                                     ``currentRevision``（:meth:`EvalRun.resync_revision`），
+                                     再重放；原样重试同一条只会再被拒
+     ``REVISION_CLOSED``             该修订已收尾：开更高修订
+                                     （:meth:`EvalRun.reopen_revision`）
+     ``DIGEST_MISMATCH``             create 时同一版本已登记了不同内容：内容寻址冲突，
+                                     重试永远不会成功
+     ``EVAL_METRICS_IMMUTABLE``      create 时同一 ``evalId`` 已用另一组指标声明过：
+                                     声明集合写一次，只有调用方改声明才有出路
+     ``TERMINAL_STATE_CONFLICT``     finish 时同一修订已是另一个终态：本地采纳服务端
+                                     ``currentStatus``，或用更高修订重新封口
+     ``METRIC_NOT_REPORTED``         finish 时还有已声明的指标没有样本：原样重放无效，
+                                     补齐数据再封（``missing_metrics`` 给出缺项）
+     ``METRIC_NOT_DECLARED``         样本带了创建时未声明的 metric：该样本记录永远
+                                     不会成功，调用方需要修正 metric
+     ``REVISION_HAS_NO_SAMPLES``     finish(FINISHED) 封了一个没有样本的修订：补样本
+                                     后重封（``FAILED`` 可以无样本）
+     ``EVAL_NOT_DECLARED``           House 还没有这条评估的声明（create 未成功登记）
+     ``DECLARATION_MISMATCH``        请求里的 project/datasetVersion 与 House 已登记的
+                                     声明不一致（权威值在回包里）
+     ``INVALID_SAMPLE`` /            样本内容被 House 拒绝（形状错误 / 超长文本）：
+     ``OUTPUT_TOO_LONG``             调用方需修正该样本
+     ``OUTCOME_UNKNOWN``             服务端回了 5xx 而正文里带着某个业务码：它没能确认
+                                     这次操作的结果（可能已经生效），可重试、记录保留、
+                                     本地状态不动
+===  ==============================  =========================================
 
 ``contentHash`` 不在客户端计算：规范化规则（``-0.0``/``0.0``、NaN payload、``1e3``/``1000``）
 必须只有一份实现，放在 House。SDK 只发值。
@@ -32,15 +44,20 @@ from enum import Enum
 
 
 class EvalErrorCode(str, Enum):
-    """与 House/路由约定一致的拒绝码。"""
+    """与 Server / House 约定一致的拒绝码。"""
 
     STALE_REVISION = "STALE_REVISION"
     REVISION_CLOSED = "REVISION_CLOSED"
     DIGEST_MISMATCH = "DIGEST_MISMATCH"
     EVAL_METRICS_IMMUTABLE = "EVAL_METRICS_IMMUTABLE"
     TERMINAL_STATE_CONFLICT = "TERMINAL_STATE_CONFLICT"
-    SEAL_IN_PROGRESS = "SEAL_IN_PROGRESS"
     METRIC_NOT_REPORTED = "METRIC_NOT_REPORTED"
+    METRIC_NOT_DECLARED = "METRIC_NOT_DECLARED"
+    REVISION_HAS_NO_SAMPLES = "REVISION_HAS_NO_SAMPLES"
+    EVAL_NOT_DECLARED = "EVAL_NOT_DECLARED"
+    DECLARATION_MISMATCH = "DECLARATION_MISMATCH"
+    INVALID_SAMPLE = "INVALID_SAMPLE"
+    OUTPUT_TOO_LONG = "OUTPUT_TOO_LONG"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
@@ -52,13 +69,19 @@ class EvalServerRejection(Exception):
     :param metrics: 服务端记录在案的声明集合（``EVAL_METRICS_IMMUTABLE`` 时给出，调用方照它改）
     :param primary_metric: 服务端记录在案的主指标（同上）
     :param missing_metrics: 本修订里已声明但还没有样本的指标（``METRIC_NOT_REPORTED`` 时给出）
+    :param undeclared_metrics: 样本里出现、但创建时未声明的指标（``METRIC_NOT_DECLARED`` 时给出）
+    :param latest_sample_revision: House 已收到样本的最新修订（``REVISION_HAS_NO_SAMPLES`` 时给出）
+    :param declared_project_id: House 已登记声明里的项目 ID（``DECLARATION_MISMATCH`` 时给出）
+    :param declared_dataset_version_id: 同上，数据集版本身份
     :param current_status: 服务端该修订**实际**的终态（``TERMINAL_STATE_CONFLICT`` 时给出）：
         调用方要照着它校正本地状态，而不是继续认为自己那个终态生效
     :param requested_status: 本次请求想落成的终态（同上）
     :param retryable: 重放**同一条记录**是否还有出路：``DIGEST_MISMATCH``（内容冲突）、
         ``EVAL_METRICS_IMMUTABLE``（声明写死）、``TERMINAL_STATE_CONFLICT``（终态已落定）、
-        ``METRIC_NOT_REPORTED``（缺数据，补报后是**新记录**而不是重放）都为 False；
-        ``SEAL_IN_PROGRESS``（等别人先封完）与 ``OUTCOME_UNKNOWN``（服务端没确认结果）为 True
+        ``METRIC_NOT_REPORTED`` / ``REVISION_HAS_NO_SAMPLES``（缺数据，补报后是**新记录**
+        而不是重放）、``METRIC_NOT_DECLARED`` / ``INVALID_SAMPLE`` / ``OUTPUT_TOO_LONG``
+        （样本内容不合法）、``EVAL_NOT_DECLARED`` / ``DECLARATION_MISMATCH``（声明缺失/
+        不一致）都为 False；``OUTCOME_UNKNOWN``（服务端没确认结果）为 True
     """
 
     def __init__(
@@ -69,6 +92,10 @@ class EvalServerRejection(Exception):
         metrics: list[str] | None = None,
         primary_metric: str | None = None,
         missing_metrics: list[str] | None = None,
+        undeclared_metrics: list[str] | None = None,
+        latest_sample_revision: int | None = None,
+        declared_project_id: str | None = None,
+        declared_dataset_version_id: str | None = None,
         current_status: str | None = None,
         requested_status: str | None = None,
         message: str | None = None,
@@ -78,6 +105,10 @@ class EvalServerRejection(Exception):
         self.metrics = metrics
         self.primary_metric = primary_metric
         self.missing_metrics = missing_metrics
+        self.undeclared_metrics = undeclared_metrics
+        self.latest_sample_revision = latest_sample_revision
+        self.declared_project_id = declared_project_id
+        self.declared_dataset_version_id = declared_dataset_version_id
         self.current_status = current_status
         self.requested_status = requested_status
         self.retryable = code not in (
@@ -85,8 +116,17 @@ class EvalServerRejection(Exception):
             EvalErrorCode.EVAL_METRICS_IMMUTABLE,
             EvalErrorCode.TERMINAL_STATE_CONFLICT,
             EvalErrorCode.METRIC_NOT_REPORTED,
+            EvalErrorCode.METRIC_NOT_DECLARED,
+            EvalErrorCode.REVISION_HAS_NO_SAMPLES,
+            EvalErrorCode.EVAL_NOT_DECLARED,
+            EvalErrorCode.DECLARATION_MISMATCH,
+            EvalErrorCode.INVALID_SAMPLE,
+            EvalErrorCode.OUTPUT_TOO_LONG,
         )
-        super().__init__(message or f"server rejected the record: {code.value}")
+        text = message or f"server rejected the record: {code.value}"
+        if code.value not in text:
+            text = f"{code.value}: {text}"
+        super().__init__(text)
 
 
 __all__ = ["EvalErrorCode", "EvalServerRejection"]
