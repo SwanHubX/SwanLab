@@ -43,8 +43,16 @@ PROJECT_ID = "proj_cuid_1"
 DATASET_VERSION_ID = "f" * 64
 
 
-def transport(session):
-    return HttpEvalTransport(session, "http://localhost:8000/api", username="alice", project="mnist", timeout=5)
+def transport(session, storage_session=None):
+    kwargs = {"storage_session": storage_session} if storage_session is not None else {}
+    return HttpEvalTransport(
+        session,
+        "http://localhost:8000/api",
+        username="alice",
+        project="mnist",
+        timeout=5,
+        **kwargs,
+    )
 
 
 def create_payload(**over):
@@ -855,14 +863,7 @@ def test_upload_media_requests_a_post_policy_and_posts_the_form_unmodified():
     }
     gateway = FakeSession([FakeResponse(200, policy)])
     storage = FakeStorageSession(FakeStorageResponse(204))
-    t = HttpEvalTransport(
-        gateway,
-        "http://localhost:8000/api",
-        username="alice",
-        project="mnist",
-        timeout=5,
-        storage_session=storage,
-    )
+    t = transport(gateway, storage)
     data = b"\x89PNG\r\n\x1a\n" + b"x" * 32
     key = t.upload_media(
         {
@@ -901,12 +902,9 @@ def test_upload_media_classifies_storage_failures_as_retryable_or_not():
         "data": b"\x89PNG\r\n\x1a\n",
     }
     for status, retryable in ((503, True), (400, False), (403, False)):
-        t = HttpEvalTransport(
+        t = transport(
             FakeSession([FakeResponse(200, policy)]),
-            "http://localhost:8000/api",
-            username="alice",
-            project="mnist",
-            storage_session=FakeStorageSession(FakeStorageResponse(status)),
+            FakeStorageSession(FakeStorageResponse(status)),
         )
         with pytest.raises(EvalMediaUploadError) as excinfo:
             t.upload_media(request)
@@ -933,12 +931,9 @@ def test_presign_failures_are_classified_and_never_touch_storage():
         (503, True),
     ):
         storage = FakeStorageSession()
-        t = HttpEvalTransport(
+        t = transport(
             FakeSession([FakeResponse(status, {"code": "MEDIA_UPLOAD_UNSUPPORTED", "message": "nope"})]),
-            "http://localhost:8000/api",
-            username="alice",
-            project="mnist",
-            storage_session=storage,
+            storage,
         )
         with pytest.raises(EvalMediaUploadError) as excinfo:
             t.upload_media(request)
@@ -1025,7 +1020,7 @@ def test_media_upload_real_session_policy_then_multipart_then_sample(tmp_path):
                     200,
                     {
                         "key": key,
-                        "url": f"http://127.0.0.1:{self.server.server_port}/storage/private",
+                        "url": f"http://127.0.0.1:{state['port']}/storage/private",
                         "fields": {
                             "key": key,
                             "Content-Type": "image/png",
@@ -1060,6 +1055,7 @@ def test_media_upload_real_session_policy_then_multipart_then_sample(tmp_path):
             return
 
     server = HTTPServer(("127.0.0.1", 0), _Handler)
+    state["port"] = server.server_port
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         client = _ClientLike(SessionWithRetry(), base_url=f"http://127.0.0.1:{server.server_port}/api")
