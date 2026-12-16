@@ -120,6 +120,28 @@ class EvalQueue:
         records.sort(key=lambda r: r.revision)
         return records
 
+    def persist(self, record: QueueRecord) -> None:
+        """把一次原地更新（例如上传成功后写入媒体 key）落回队列文件。
+
+        重放中的 ``record`` 与磁盘上的同一条按业务唯一键匹配；只替换这一条，其余记录
+        保持原样。预签名 URL / 表单字段永远不写进来，只写服务端返回的对象 key。
+        """
+        pending = self.pending()
+        for index, current in enumerate(pending):
+            if current.kind != record.kind or current.eval_id != record.eval_id or current.revision != record.revision:
+                continue
+            if record.kind == "sample":
+                if current.payload.get("sample_id") != record.payload.get("sample_id") or current.payload.get(
+                    "metric"
+                ) != record.payload.get("metric"):
+                    continue
+            pending[index] = record
+            self._rewrite(pending)
+            return
+        raise RuntimeError(
+            f"queued {record.kind} record for eval {record.eval_id} revision {record.revision} disappeared before update"
+        )
+
     def drain(
         self,
         send: Callable[[QueueRecord], bool],

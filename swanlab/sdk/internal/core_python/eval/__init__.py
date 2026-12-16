@@ -6,8 +6,9 @@
 
 from __future__ import annotations
 
-from .errors import EvalErrorCode, EvalServerRejection
+from .errors import EvalErrorCode, EvalMediaUploadError, EvalServerRejection
 from .ids import EVAL_ID_PATTERN, is_valid_eval_id, new_eval_id
+from .media import MAX_MEDIA_BYTES, MAX_MEDIA_PER_FIELD, MEDIA_ROLES
 from .queue import EvalQueue, QueueRecord
 from .revisions import RevisionCounter, RevisionStateError
 from .run import FAILED, FINISHED, RUNNING, EvalRun
@@ -18,6 +19,10 @@ from .versioning import ensure_normalized_version, normalize_version
 __all__ = [
     "EvalErrorCode",
     "EvalServerRejection",
+    "EvalMediaUploadError",
+    "MAX_MEDIA_BYTES",
+    "MAX_MEDIA_PER_FIELD",
+    "MEDIA_ROLES",
     "EVAL_ID_PATTERN",
     "new_eval_id",
     "is_valid_eval_id",

@@ -29,6 +29,12 @@
                                      声明不一致（权威值在回包里）
      ``INVALID_SAMPLE`` /            样本内容被 House 拒绝（形状错误 / 超长文本）：
      ``OUTPUT_TOO_LONG``             调用方需修正该样本
+     ``INVALID_MEDIA``               媒体引用/元数据被 House 拒绝：该样本记录永远
+                                     不会成功，调用方需修正媒体后重提
+     ``MEDIA_OBJECT_INVALID``        引用的对象缺失、超限或类型不符：该样本记录
+                                     永远失败，可修正后重提；SDK 不自动重传对象
+     ``MEDIA_STORAGE_UNAVAILABLE``   House 暂时无法访问对象存储：可重试，记录与
+                                     已上传 key 保留
      ``EVAL_BUSY``                   House 没能取得该 eval 的写锁：可重试，记录保留，
                                      稍后重放
      ``OUTCOME_UNKNOWN``             服务端回了 5xx 而正文里带着某个业务码：它没能确认
@@ -60,6 +66,9 @@ class EvalErrorCode(str, Enum):
     DECLARATION_MISMATCH = "DECLARATION_MISMATCH"
     INVALID_SAMPLE = "INVALID_SAMPLE"
     OUTPUT_TOO_LONG = "OUTPUT_TOO_LONG"
+    INVALID_MEDIA = "INVALID_MEDIA"
+    MEDIA_OBJECT_INVALID = "MEDIA_OBJECT_INVALID"
+    MEDIA_STORAGE_UNAVAILABLE = "MEDIA_STORAGE_UNAVAILABLE"
     EVAL_BUSY = "EVAL_BUSY"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
@@ -79,12 +88,14 @@ class EvalServerRejection(Exception):
     :param current_status: 服务端该修订**实际**的终态（``TERMINAL_STATE_CONFLICT`` 时给出）：
         调用方要照着它校正本地状态，而不是继续认为自己那个终态生效
     :param requested_status: 本次请求想落成的终态（同上）
+    :param sample_id: 触发媒体拒绝的样本 ID（House 回包带 ``sample`` 或调用点上下文）
     :param retryable: 重放**同一条记录**是否还有出路：``DIGEST_MISMATCH``（内容冲突）、
         ``EVAL_METRICS_IMMUTABLE``（声明写死）、``TERMINAL_STATE_CONFLICT``（终态已落定）、
         ``METRIC_NOT_REPORTED`` / ``REVISION_HAS_NO_SAMPLES``（缺数据，补报后是**新记录**
         而不是重放）、``METRIC_NOT_DECLARED`` / ``INVALID_SAMPLE`` / ``OUTPUT_TOO_LONG``
-        （样本内容不合法）、``EVAL_NOT_DECLARED`` / ``DECLARATION_MISMATCH``（声明缺失/
-        不一致）都为 False；``OUTCOME_UNKNOWN``（服务端没确认结果）为 True
+        / ``INVALID_MEDIA`` / ``MEDIA_OBJECT_INVALID``（样本/媒体不合法）、
+        ``EVAL_NOT_DECLARED`` / ``DECLARATION_MISMATCH``（声明缺失/不一致）都为 False；
+        ``OUTCOME_UNKNOWN`` 与 ``MEDIA_STORAGE_UNAVAILABLE`` 为 True
     """
 
     def __init__(
@@ -101,6 +112,7 @@ class EvalServerRejection(Exception):
         declared_dataset_version_id: str | None = None,
         current_status: str | None = None,
         requested_status: str | None = None,
+        sample_id: str | None = None,
         message: str | None = None,
     ) -> None:
         self.code = code
@@ -114,6 +126,7 @@ class EvalServerRejection(Exception):
         self.declared_dataset_version_id = declared_dataset_version_id
         self.current_status = current_status
         self.requested_status = requested_status
+        self.sample_id = sample_id
         self.retryable = code not in (
             EvalErrorCode.DIGEST_MISMATCH,
             EvalErrorCode.EVAL_METRICS_IMMUTABLE,
@@ -125,6 +138,8 @@ class EvalServerRejection(Exception):
             EvalErrorCode.DECLARATION_MISMATCH,
             EvalErrorCode.INVALID_SAMPLE,
             EvalErrorCode.OUTPUT_TOO_LONG,
+            EvalErrorCode.INVALID_MEDIA,
+            EvalErrorCode.MEDIA_OBJECT_INVALID,
         )
         text = message or f"server rejected the record: {code.value}"
         if code.value not in text:
@@ -132,4 +147,12 @@ class EvalServerRejection(Exception):
         super().__init__(text)
 
 
-__all__ = ["EvalErrorCode", "EvalServerRejection"]
+class EvalMediaUploadError(Exception):
+    """图片证据上传失败；区分可重试的存储/网络失败与需要调用方排障的确定失败。"""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        self.retryable = retryable
+        super().__init__(message)
+
+
+__all__ = ["EvalErrorCode", "EvalServerRejection", "EvalMediaUploadError"]

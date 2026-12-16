@@ -15,7 +15,7 @@ House 从 samples 现算；`log_sample()` 打开修订，`finish(status)` 封当
 """
 
 import pathlib
-from typing import Any, Optional
+from typing import Any, NoReturn, Optional
 
 from swanlab.sdk.internal.core_python import client as sdk_client
 from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
@@ -29,7 +29,7 @@ __all__ = ["create_eval", "UnavailableTransport"]
 class UnavailableTransport:
     """没有已登录在线客户端时的传输层：明确失败，不伪装成功。"""
 
-    def _fail(self) -> None:
+    def _fail(self) -> NoReturn:
         raise NotImplementedError(
             "SwanLab eval upload is unavailable: no authenticated online SDK client was found. "
             "This build can create an evaluation, validate it and queue its records locally, "
@@ -38,6 +38,9 @@ class UnavailableTransport:
         )
 
     def create(self, payload: dict[str, Any]) -> None:
+        self._fail()
+
+    def upload_media(self, payload: dict[str, Any]) -> str:
         self._fail()
 
     def log_sample(self, payload: dict[str, Any]) -> None:
@@ -99,6 +102,26 @@ def create_eval(
       回退到 ``RUNNING`` 并把那个修订重新打开，补报落回**同一个**修订后可以再封；
     - 要写更高修订：完成 rev N 后调用 ``reopen_revision()``（或续传同一个 ``eval_id``），
       状态回到 ``RUNNING``，下一批样本进入 N+1。
+
+    **图片证据（VLM）示例**：``log_sample(media=...)`` 的 ``input`` / ``output`` / ``reason``
+    每个字段接受本地路径、bytes 或二进制文件对象（最多 8 张，单张 ≤10MB，仅 png/jpeg/webp；
+    可选文件名按 UTF-8 ≤256 字节且不含控制字符，宽高范围 1..100000）。
+    图片先快照到本地队列；``flush()`` 时先领取 Server 的预签名 POST policy 上传，成功后才把
+    服务端生成的 key 写进样本引用。预签名 URL 与表单字段不落盘：
+
+    >>> ev = swanlab.create_eval(step=100, dataset="vqa", dataset_version="v1",
+    ...                          scoring_rule="accuracy@v1", metric="accuracy",
+    ...                          manifest_digest=dataset_digest)
+    >>> ev.log_sample(
+    ...     sample_id="q_1", value=1.0, judged="correct", output="a red apple",
+    ...     media={
+    ...         "input": ["images/q_1.png"],
+    ...         "output": [answer_png_bytes],
+    ...         "reason": [open("images/q_1_reason.jpg", "rb")],
+    ...     },
+    ... )
+    >>> ev.flush()
+    >>> ev.finish()
     """
     target_run = run
     if target_run is None and has_run():
