@@ -537,6 +537,25 @@ def test_eval_not_declared_is_typed_404():
     assert excinfo.value.retryable is False
 
 
+def test_eval_busy_503_is_typed_and_retryable():
+    session = FakeSession(
+        [
+            FakeResponse(
+                503,
+                {
+                    "code": "EVAL_BUSY",
+                    "error": "EVAL_BUSY",
+                    "message": "could not acquire eval write lock",
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload())
+    assert excinfo.value.code is EvalErrorCode.EVAL_BUSY
+    assert excinfo.value.retryable is True
+
+
 # --------------------------------------------------------------------------- error translation
 
 

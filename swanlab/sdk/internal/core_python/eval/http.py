@@ -17,6 +17,7 @@
 - ``TERMINAL_STATE_CONFLICT`` 带 ``revision`` / ``currentStatus`` / ``requestedStatus``；
 - ``METRIC_NOT_REPORTED`` 带缺失指标 ``metrics``；``METRIC_NOT_DECLARED`` 带未声明指标 ``metrics``；
 - ``DECLARATION_MISMATCH`` 带 House 已登记声明里的 ``projectId`` / ``datasetVersionId``。
+- ``EVAL_BUSY``（503）表示 House 未能取得该 eval 的写锁，可重试且不丢记录。
 
 这一层只做"把一条队列记录变成一次请求"，不做重试（重试由 :meth:`EvalRun.flush` 的 ack 语义决定）。
 """
@@ -201,6 +202,8 @@ class HttpEvalTransport:
             raise EvalServerRejection(EvalErrorCode.INVALID_SAMPLE, message=message)
         if response.status_code == 404 and EvalErrorCode.EVAL_NOT_DECLARED in matching:
             raise EvalServerRejection(EvalErrorCode.EVAL_NOT_DECLARED, message=message)
+        if response.status_code == 503 and EvalErrorCode.EVAL_BUSY in matching:
+            raise EvalServerRejection(EvalErrorCode.EVAL_BUSY, message=message)
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
