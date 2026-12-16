@@ -1,6 +1,6 @@
-"""HTTP 传输层：把队列记录翻译成 #58 定稿的请求形状，并把 409 翻译成可处置的异常。
+"""HTTP 传输层：create 走 Server，samples / finish 直连 House 公开写路由。
 
-用假 Session，不产生网络请求。
+用假 Session，不产生网络请求（另有一个用真实 SessionWithRetry 打本地 HTTP 的契约用例）。
 """
 
 from __future__ import annotations
@@ -37,6 +37,11 @@ class FakeSession:
         return self._responses.pop(0) if self._responses else FakeResponse(200)
 
 
+EVAL_ID = "a" * 32
+PROJECT_ID = "proj_cuid_1"
+DATASET_VERSION_ID = "f" * 64
+
+
 def transport(session):
     return HttpEvalTransport(session, "http://localhost:8000/api", username="alice", project="mnist", timeout=5)
 
@@ -44,7 +49,7 @@ def transport(session):
 def create_payload(**over):
     payload = {
         "kind": "create",
-        "eval_id": "a" * 32,
+        "eval_id": EVAL_ID,
         "revision": 0,
         "run_id": "run_cuid",
         "step": 1000,
@@ -52,7 +57,7 @@ def create_payload(**over):
         "dataset_key": "ds_cuid",
         "dataset_name": "mnist",
         "dataset_version": "v1",
-        "manifest_digest": "f" * 64,
+        "manifest_digest": DATASET_VERSION_ID,
         "scoring_rule": "exact_match@v1",
         "metric": "accuracy",
         "metrics": ["accuracy"],
@@ -64,249 +69,81 @@ def create_payload(**over):
     return payload
 
 
-def test_create_posts_to_project_scoped_route():
+def sample_payload(**over):
+    payload = {
+        "kind": "sample",
+        "eval_id": EVAL_ID,
+        "revision": 1,
+        "sample_id": "q_001",
+        "metric": "accuracy",
+        "value": 0.9,
+        "judged": "correct",
+        "output": "cat",
+        "reason": None,
+        "project_id": PROJECT_ID,
+        "dataset_version_id": DATASET_VERSION_ID,
+    }
+    payload.update(over)
+    return payload
+
+
+def finish_payload(**over):
+    payload = {
+        "kind": "finish",
+        "eval_id": EVAL_ID,
+        "revision": 5,
+        "status": "FINISHED",
+        "project_id": PROJECT_ID,
+        "dataset_version_id": DATASET_VERSION_ID,
+    }
+    payload.update(over)
+    return payload
+
+
+# --------------------------------------------------------------------------- create（Server）
+
+
+def test_create_posts_to_project_scoped_server_route():
     session = FakeSession()
     transport(session).create(create_payload())
     url, body = session.calls[0]
     assert url == "http://localhost:8000/api/projects/alice/mnist/evals"
-    assert body["evalId"] == "a" * 32
+    assert body["evalId"] == EVAL_ID
     assert body["datasetKey"] == "ds_cuid"
-    assert body["manifestDigest"] == "f" * 64
+    assert body["manifestDigest"] == DATASET_VERSION_ID
     assert body["targetSamples"] == 100
     assert "checkpointId" not in body  # 可空字段不出现
 
 
-def test_summary_sends_class_counts_verbatim():
+def test_multi_metric_sends_the_full_set_and_the_explicit_primary():
+    """契约：`metrics` 是全集，`primaryMetric` 是显式主指标（不是靠数组顺序）。"""
     session = FakeSession()
-    transport(session).log_summary(
-        {
-            "eval_id": "b" * 32,
-            "revision": 3,
-            "score": 0.82,
-            "correct": 78,
-            "incorrect": 18,
-            "failed": 3,
-            "unjudged": 1,
-            "total": 96,
-        }
-    )
-    url, body = session.calls[0]
-    assert url == "http://localhost:8000/api/projects/alice/mnist/evals/" + "b" * 32 + "/summary"
-    assert body == {
-        "revision": 3,
-        "correct": 78,
-        "incorrect": 18,
-        "failed": 3,
-        "unjudged": 1,
-        "total": 96,
-    }
+    transport(session).create(create_payload(metrics=["f1", "accuracy"], primary_metric="accuracy"))
+    body = session.calls[0][1]
+    assert body["metrics"] == ["f1", "accuracy"]  # 顺序原样，语义不靠它
+    assert body["primaryMetric"] == "accuracy"  # 主指标是显式字段
+    assert "metricId" not in body  # 单值入参已废弃
 
 
-def test_sample_is_sent_as_a_batch_of_one():
+def test_single_metric_sends_the_set_and_omits_the_primary():
     session = FakeSession()
-    transport(session).log_sample(
-        {
-            "eval_id": "c" * 32,
-            "revision": 4,
-            "sample_id": "q_001",
-            "metric": "accuracy",
-            "value": 0.9,
-            "judged": "correct",
-            "output": "cat",
-            "reason": None,
-        }
-    )
-    url, body = session.calls[0]
-    assert url.endswith("/samples")
-    assert body["revision"] == 4
-    assert body["samples"] == [
-        {
-            "sampleId": "q_001",
-            "metric": "accuracy",
-            "value": 0.9,
-            "judged": "correct",
-            "output": "cat",
-        }
-    ]
-
-
-def test_finish_sends_status():
-    session = FakeSession()
-    transport(session).finish({"eval_id": "d" * 32, "revision": 5, "status": "FINISHED"})
-    url, body = session.calls[0]
-    assert url.endswith("/finish")
-    assert body == {"revision": 5, "status": "FINISHED"}
-
-
-def test_stale_revision_becomes_a_rejection_carrying_the_watermark():
-    session = FakeSession(
-        [FakeResponse(409, {"status": 409, "code": "STALE_REVISION", "message": "stale", "currentRevision": 7})]
-    )
-    with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).log_summary(
-            {
-                "eval_id": "e" * 32,
-                "revision": 2,
-                "score": 0.5,
-                "correct": 1,
-                "incorrect": 0,
-                "failed": 0,
-                "unjudged": 0,
-                "total": 1,
-            }
-        )
-    assert excinfo.value.code is EvalErrorCode.STALE_REVISION
-    assert excinfo.value.server_revision == 7
-
-
-def test_revision_closed_is_distinguishable_and_carries_no_watermark():
-    session = FakeSession([FakeResponse(409, {"status": 409, "code": "REVISION_CLOSED", "message": "closed"})])
-    with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).finish({"eval_id": "f" * 32, "revision": 9, "status": "FINISHED"})
-    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
-    assert excinfo.value.server_revision is None
-
-
-def test_digest_mismatch_is_terminal():
-    session = FakeSession(
-        [
-            FakeResponse(
-                409, {"status": 409, "code": "DIGEST_MISMATCH", "message": "changed", "existingDigest": "0" * 64}
-            )
-        ]
-    )
-    with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).create(create_payload(manifest_digest="1" * 64))
-    assert excinfo.value.code is EvalErrorCode.DIGEST_MISMATCH
-    assert excinfo.value.retryable is False
-
-
-def test_unexpected_error_surfaces_as_runtime_error():
-    session = FakeSession([FakeResponse(500, {"status": 500, "message": "boom"})])
-    with pytest.raises(RuntimeError, match="HTTP 500"):
-        transport(session).finish({"eval_id": "0" * 32, "revision": 1, "status": "FINISHED"})
-
-
-def test_batch_409_with_a_codes_list_is_understood():
-    """`/samples` 是批量端点：一条 409 可能带多个码，取最不可恢复的那个。"""
-    session = FakeSession(
-        [
-            FakeResponse(
-                409,
-                {
-                    "status": 409,
-                    "message": "mixed",
-                    "codes": ["STALE_REVISION", "REVISION_CLOSED"],
-                    "currentRevision": 9,
-                },
-            )
-        ]
-    )
-    with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).log_sample(
-            {
-                "eval_id": "1" * 32,
-                "revision": 2,
-                "sample_id": "q_1",
-                "metric": "accuracy",
-                "value": 0.5,
-                "judged": "correct",
-            }
-        )
-    # REVISION_CLOSED 比 STALE_REVISION 更需要换号，优先暴露它
-    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
-
-
-def test_unknown_codes_in_a_409_are_not_treated_as_known_rejections():
-    session = FakeSession([FakeResponse(409, {"status": 409, "message": "?", "code": "SOMETHING_ELSE"})])
-    with pytest.raises(RuntimeError, match="HTTP 409"):
-        transport(session).finish({"eval_id": "2" * 32, "revision": 1, "status": "FINISHED"})
+    transport(session).create(create_payload(metrics=["accuracy"]))
+    body = session.calls[0][1]
+    assert body["metrics"] == ["accuracy"]
+    assert "primaryMetric" not in body
+    assert "metricId" not in body
 
 
 def test_absent_dataset_fields_are_omitted_not_sent_as_null():
-    """服务端用 Joi：`J.string()` 收到显式 null 会 400（"datasetKey must be a string"）。"""
+    """服务端用 Joi：`J.string()` 收到显式 null 会 400。"""
     session = FakeSession()
-    payload = create_payload(dataset_key=None, dataset_name=None)
-    transport(session).create(payload)
+    transport(session).create(create_payload(dataset_key=None, dataset_name=None))
     body = session.calls[0][1]
     assert "datasetKey" not in body
     assert "datasetName" not in body
 
 
-def test_sample_payload_carries_metric_and_drops_fields_the_schema_rejects():
-    """samples 的 schema 只接受 sampleId/metric/value/judged；metric 必填。"""
-    session = FakeSession()
-    transport(session).log_sample(
-        {
-            "eval_id": "9" * 32,
-            "revision": 1,
-            "sample_id": "q_1",
-            "metric": "accuracy",
-            "value": 0.5,
-            "judged": "correct",
-            "output": "cat",
-            "reason": "exact",
-        }
-    )
-    sample = session.calls[0][1]["samples"][0]
-    # output/reason 现在随样本走（schema 已定会加这两个键）；空值仍然不发键
-    assert set(sample) == {"sampleId", "metric", "value", "judged", "output", "reason"}
-
-
-def test_transport_passes_free_text_through_unchanged():
-    """传输层不再裁切自由文本：超长文本在调用点就被拒绝，这里原样透传。
-
-    若仍有超长记录到达（旧版本队列、外部写入），原样发出并让服务端 400 暴露，好过静默发出
-    一个"变短但看起来正常"的版本。
-    """
-    session = FakeSession()
-    text = "x" * 5000
-    transport(session).log_sample(
-        {
-            "eval_id": "8" * 32,
-            "revision": 1,
-            "sample_id": "q_1",
-            "metric": "accuracy",
-            "value": 0.5,
-            "judged": "incorrect",
-            "output": text,
-        }
-    )
-    assert session.calls[0][1]["samples"][0]["output"] == text
-
-
-def test_empty_free_text_is_omitted_entirely():
-    session = FakeSession()
-    transport(session).log_sample(
-        {
-            "eval_id": "7" * 32,
-            "revision": 1,
-            "sample_id": "q_1",
-            "metric": "accuracy",
-            "value": 0.5,
-            "judged": "correct",
-        }
-    )
-    assert "output" not in session.calls[0][1]["samples"][0]
-    assert "reason" not in session.calls[0][1]["samples"][0]
-
-
-def test_extra_headers_are_sent_when_configured():
-    """本地无网关的 Server 用 `Payload: {"uid": N}` 表达身份；生产环境不该由客户端造这个头。"""
-    session = FakeSession()
-    t = HttpEvalTransport(
-        session,  # type: ignore[arg-type] - 假 Session 只实现 post
-        "http://127.0.0.1:8000/api",
-        username="org",
-        project="proj",
-        headers={"Payload": '{"uid":1}'},
-    )
-    t.finish({"eval_id": "3" * 32, "revision": 1, "status": "FINISHED"})
-    assert session.headers_seen[0] == {"Payload": '{"uid":1}'}
-
-
 def test_checkpoint_object_is_sent_inline_for_idempotent_upsert():
-    """v1 的内联形态：按 (runId, step) 幂等 upsert，回包仍是 checkpointId。"""
     session = FakeSession()
     transport(session).create(create_payload(checkpoint={"step": 42, "name": "ep42", "filePath": None}))
     body = session.calls[0][1]
@@ -322,86 +159,38 @@ def test_checkpoint_cuid_still_uses_checkpoint_id():
     assert "checkpoint" not in body
 
 
-def test_empty_output_is_sent_not_swallowed():
-    """`""`（输出为空）与"没给"（未上报）是两种事实，不能都在线上表现成缺键。"""
+def test_create_refuses_a_missing_manifest_digest_instead_of_sending_null():
     session = FakeSession()
-    transport(session).log_sample(
-        {
-            "eval_id": "6" * 32,
-            "revision": 1,
-            "sample_id": "q_005",
-            "metric": "accuracy",
-            "value": 0.4,
-            "judged": "incorrect",
-            "output": "",
-            "reason": "",
-        }
+    with pytest.raises(ValueError, match="manifest_digest"):
+        transport(session).create(create_payload(manifest_digest=None))
+    assert session.calls == []  # 一个请求都不该发出去
+
+
+def test_digest_mismatch_is_terminal():
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {"status": 409, "code": "DIGEST_MISMATCH", "message": "changed", "existingDigest": "0" * 64},
+            )
+        ]
     )
-    sample = session.calls[0][1]["samples"][0]
-    assert sample["output"] == ""
-    assert sample["reason"] == ""
-
-
-def test_multi_metric_sends_the_full_set_and_the_explicit_primary():
-    """契约：`metrics` 是全集，`primaryMetric` 是显式主指标（不是靠数组顺序）。"""
-    session = FakeSession()
-    transport(session).create(create_payload(metrics=["f1", "accuracy"], primary_metric="accuracy"))
-    body = session.calls[0][1]
-    assert body["metrics"] == ["f1", "accuracy"]  # 顺序原样，语义不靠它
-    assert body["primaryMetric"] == "accuracy"  # 主指标是显式字段
-    assert "metricId" not in body  # 单值入参已废弃
-
-
-def test_single_metric_sends_the_set_and_omits_the_primary():
-    """单指标：`metrics` 只有一个元素，`primaryMetric` 可省（无歧义）。"""
-    session = FakeSession()
-    transport(session).create(create_payload(metrics=["accuracy"]))
-    body = session.calls[0][1]
-    assert body["metrics"] == ["accuracy"]
-    assert "primaryMetric" not in body
-    assert "metricId" not in body
-
-
-def test_house_metric_not_reported_is_typed_and_carries_the_missing_metrics():
-    """House 的业务拒绝把码放在 `error` 里，且它是**确定答复**：缺项与"原样重放无效"都要能给到调用方。
-
-    这条不能用 `RuntimeError` 糊过去——调用方要照 `missing_metrics` 补数据再封，而在补之前，
-    重放同一条 finish 永远得到同一个 400。
-    """
-    session = FakeSession([FakeResponse(400, {"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 2})])
     with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).finish({"eval_id": "5" * 32, "revision": 2, "status": "FINISHED"})
-    rejection = excinfo.value
-    assert rejection.code is EvalErrorCode.METRIC_NOT_REPORTED
-    assert rejection.retryable is False
-    assert rejection.missing_metrics == ["f1"]
-    text = str(rejection)
-    assert "METRIC_NOT_REPORTED" in text
-    assert "f1" in text
-
-
-def test_free_text_error_field_is_not_mistaken_for_a_code():
-    """`error` 只在它**就是已知码**时才算码：别处它可能是自由文本。"""
-    session = FakeSession([FakeResponse(400, {"error": "something went wrong", "message": "bad body"})])
-    with pytest.raises(RuntimeError, match="HTTP 400"):
-        transport(session).finish({"eval_id": "6" * 32, "revision": 2, "status": "FINISHED"})
+        transport(session).create(create_payload(manifest_digest="1" * 64))
+    assert excinfo.value.code is EvalErrorCode.DIGEST_MISMATCH
+    assert excinfo.value.retryable is False
 
 
 def test_immutable_declaration_is_typed_and_carries_the_stored_set():
-    """409 ``EVAL_METRICS_IMMUTABLE``：声明集合是写一次的，重放没有出路。
-
-    它是终态拒绝而不是可重试冲突——同一 (evalId, 集合) 再发多少次都是同一个 409，只有调用方
-    改声明才前进。所以必须抛出带码的拒绝并带上服务端记录在案的集合；文案也不能把「库里存着
-    什么」说成「你漏报了什么」。
-    """
     session = FakeSession(
         [
             FakeResponse(
                 409,
                 {
                     "status": 409,
-                    "message": "同一 evalId 已用另一组指标声明创建过",
                     "code": "EVAL_METRICS_IMMUTABLE",
+                    "error": "EVAL_METRICS_IMMUTABLE",
+                    "message": "同一 evalId 已用另一组指标声明创建过",
                     "metrics": ["accuracy", "f1"],
                     "primaryMetric": "accuracy",
                 },
@@ -420,20 +209,158 @@ def test_immutable_declaration_is_typed_and_carries_the_stored_set():
     assert "missing metrics" not in text
 
 
-def test_terminal_state_conflict_is_typed_and_non_retryable():
-    """409 ``TERMINAL_STATE_CONFLICT``：同一修订已落定为另一个终态。
+# --------------------------------------------------------------------------- samples（House）
 
-    重放同一条 finish 只会再拿到同一个 409，所以它是终态拒绝而不是可重试冲突；文案要把
-    「库里是什么状态、你要改成什么」写出来，调用方才知道该接受还是换更高的修订。
-    """
+
+def test_sample_posts_directly_to_house_write_route():
+    session = FakeSession()
+    transport(session).log_sample(sample_payload())
+    url, body = session.calls[0]
+    assert url == f"http://localhost:8000/api/house/eval/{EVAL_ID}/samples"
+    assert body == {
+        "projectId": PROJECT_ID,
+        "datasetVersionId": DATASET_VERSION_ID,
+        "revision": 1,
+        "samples": [
+            {
+                "sampleId": "q_001",
+                "metric": "accuracy",
+                "value": 0.9,
+                "judged": "correct",
+                "output": "cat",
+            }
+        ],
+    }
+
+
+def test_sample_payload_carries_all_optional_fields_when_present():
+    session = FakeSession()
+    transport(session).log_sample(sample_payload(reason="exact"))
+    sample = session.calls[0][1]["samples"][0]
+    assert set(sample) == {"sampleId", "metric", "value", "judged", "output", "reason"}
+    assert sample["reason"] == "exact"
+
+
+def test_empty_output_is_sent_not_swallowed():
+    """`""`（输出为空）与"没给"（未上报）是两种事实，不能都在线上表现成缺键。"""
+    session = FakeSession()
+    transport(session).log_sample(sample_payload(sample_id="q_005", output="", reason=""))
+    sample = session.calls[0][1]["samples"][0]
+    assert sample["output"] == ""
+    assert sample["reason"] == ""
+
+
+def test_empty_free_text_is_omitted_entirely():
+    session = FakeSession()
+    transport(session).log_sample(sample_payload(output=None, reason=None))
+    sample = session.calls[0][1]["samples"][0]
+    assert "output" not in sample
+    assert "reason" not in sample
+
+
+def test_transport_passes_free_text_through_unchanged():
+    """超长文本在调用点已被拒绝；若仍到传输层（旧队列/外部写入），原样发出让 House 的 400 暴露。"""
+    session = FakeSession()
+    text = "x" * 5000
+    transport(session).log_sample(sample_payload(output=text, judged="incorrect"))
+    assert session.calls[0][1]["samples"][0]["output"] == text
+
+
+def test_direct_write_refuses_when_project_id_is_missing():
+    session = FakeSession()
+    with pytest.raises(ValueError, match="projectId"):
+        transport(session).log_sample(sample_payload(project_id=None))
+    assert session.calls == []
+
+
+def test_direct_write_refuses_when_dataset_version_id_is_missing():
+    session = FakeSession()
+    with pytest.raises(ValueError, match="datasetVersionId"):
+        transport(session).log_sample(sample_payload(dataset_version_id=None))
+    assert session.calls == []
+
+
+def test_extra_headers_are_sent_when_configured_for_house_writes():
+    """本地无网关的 House/Server 用 `Payload: {"uid": N}` 表达身份；生产由网关注入。"""
+    session = FakeSession()
+    t = HttpEvalTransport(
+        session,  # type: ignore[arg-type] - 假 Session 只实现 post
+        "http://127.0.0.1:8000/api",
+        username="org",
+        project="proj",
+        headers={"Payload": '{"uid":1}'},
+    )
+    t.finish(finish_payload(revision=1))
+    assert session.headers_seen[0] == {"Payload": '{"uid":1}'}
+    assert session.calls[0][0] == f"http://127.0.0.1:8000/api/house/eval/{EVAL_ID}/finish"
+
+
+def test_stale_revision_becomes_a_rejection_carrying_the_watermark():
     session = FakeSession(
         [
             FakeResponse(
                 409,
                 {
                     "status": 409,
-                    "message": "该修订已落定为另一个终态",
+                    "codes": ["STALE_REVISION"],
+                    "code": "STALE_REVISION",
+                    "error": "STALE_REVISION",
+                    "message": "stale",
+                    "currentRevision": 7,
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload(revision=2))
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.STALE_REVISION
+    assert rejection.server_revision == 7
+    assert rejection.retryable is True
+    assert "currentRevision=7" in str(rejection) and "resync_revision()" in str(rejection)
+
+
+def test_revision_closed_is_distinguishable_and_carries_no_watermark():
+    session = FakeSession(
+        [FakeResponse(409, {"status": 409, "code": "REVISION_CLOSED", "error": "REVISION_CLOSED", "message": "closed"})]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish(finish_payload(revision=9))
+    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
+    assert excinfo.value.server_revision is None
+
+
+def test_batch_409_with_a_codes_list_is_understood():
+    """批量 samples 的 409 用 `codes[]` 保留多个码：取最不可恢复的那个。"""
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {
+                    "status": 409,
+                    "message": "mixed",
+                    "codes": ["STALE_REVISION", "REVISION_CLOSED"],
+                    "currentRevision": 9,
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload(revision=2))
+    # REVISION_CLOSED 比 STALE_REVISION 更需要换号，优先暴露它
+    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
+
+
+def test_terminal_state_conflict_is_typed_and_non_retryable():
+    session = FakeSession(
+        [
+            FakeResponse(
+                409,
+                {
+                    "status": 409,
                     "code": "TERMINAL_STATE_CONFLICT",
+                    "error": "TERMINAL_STATE_CONFLICT",
+                    "message": "该修订已落定为另一个终态",
                     "revision": 2,
                     "currentStatus": "FAILED",
                     "requestedStatus": "FINISHED",
@@ -442,73 +369,222 @@ def test_terminal_state_conflict_is_typed_and_non_retryable():
         ]
     )
     with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).finish({"eval_id": "5" * 32, "revision": 2, "status": "FINISHED"})
+        transport(session).finish(finish_payload(revision=2, status="FINISHED"))
     rejection = excinfo.value
     assert rejection.code is EvalErrorCode.TERMINAL_STATE_CONFLICT
     assert rejection.retryable is False
+    assert rejection.current_status == "FAILED"
+    assert rejection.requested_status == "FINISHED"
     text = str(rejection)
     assert "FAILED" in text and "FINISHED" in text and "revision 2" in text
 
 
-def test_seal_in_progress_is_retryable_not_terminal():
-    """409 ``SEAL_IN_PROGRESS``：另一个请求正持着相反终态的封口。
-
-    与 ``TERMINAL_STATE_CONFLICT`` 的区别是**有没有出路**：这里等那次封口有了确定回答、重放即可，
-    所以 `retryable` 必须为 True——否则调用方会把一条最终会成功的记录当废案丢掉。
-    """
+def test_declaration_mismatch_is_typed_and_carries_the_authoritative_declaration():
     session = FakeSession(
         [
             FakeResponse(
                 409,
                 {
                     "status": 409,
-                    "message": "该修订的相反终态正在封口中",
-                    "code": "SEAL_IN_PROGRESS",
-                    "revision": 1,
-                    "sealingStatus": "FAILED",
+                    "code": "DECLARATION_MISMATCH",
+                    "error": "DECLARATION_MISMATCH",
+                    "message": "declaration mismatch",
+                    "projectId": "authoritative_project",
+                    "datasetVersionId": "authoritative_digest",
                 },
             )
         ]
     )
     with pytest.raises(EvalServerRejection) as excinfo:
-        transport(session).finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
+        transport(session).log_sample(sample_payload(project_id="wrong_project"))
     rejection = excinfo.value
-    assert rejection.code is EvalErrorCode.SEAL_IN_PROGRESS
-    assert rejection.retryable is True
+    assert rejection.code is EvalErrorCode.DECLARATION_MISMATCH
+    assert rejection.retryable is False
+    assert rejection.declared_project_id == "authoritative_project"
+    assert rejection.declared_dataset_version_id == "authoritative_digest"
+    assert "authoritative_project" in str(rejection)
+
+
+# --------------------------------------------------------------------------- finish（House）
+
+
+def test_finish_posts_directly_to_house_write_route_with_scope_and_status():
+    session = FakeSession()
+    transport(session).finish(finish_payload())
+    url, body = session.calls[0]
+    assert url == f"http://localhost:8000/api/house/eval/{EVAL_ID}/finish"
+    assert body == {
+        "projectId": PROJECT_ID,
+        "datasetVersionId": DATASET_VERSION_ID,
+        "revision": 5,
+        "status": "FINISHED",
+    }
+
+
+def test_finish_failed_is_sent_verbatim():
+    session = FakeSession()
+    transport(session).finish(finish_payload(status="FAILED", revision=0))
+    body = session.calls[0][1]
+    assert body["status"] == "FAILED"
+    assert body["revision"] == 0
+
+
+def test_house_metric_not_reported_is_typed_and_carries_the_missing_metrics():
+    session = FakeSession(
+        [
+            FakeResponse(
+                400,
+                {
+                    "code": "METRIC_NOT_REPORTED",
+                    "error": "METRIC_NOT_REPORTED",
+                    "message": "missing metrics",
+                    "metrics": ["f1"],
+                    "revision": 2,
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish(finish_payload(revision=2))
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.METRIC_NOT_REPORTED
+    assert rejection.retryable is False
+    assert rejection.missing_metrics == ["f1"]
     text = str(rejection)
-    assert "FAILED" in text and "revision 1" in text and "replay" in text
+    assert "METRIC_NOT_REPORTED" in text
+    assert "f1" in text
+
+
+def test_metric_not_declared_is_typed_and_carries_the_undeclared_metrics():
+    session = FakeSession(
+        [
+            FakeResponse(
+                400,
+                {
+                    "code": "METRIC_NOT_DECLARED",
+                    "error": "METRIC_NOT_DECLARED",
+                    "message": "metric not declared",
+                    "metrics": ["f1"],
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload(metric="f1"))
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.METRIC_NOT_DECLARED
+    assert rejection.retryable is False
+    assert rejection.undeclared_metrics == ["f1"]
+    assert "f1" in str(rejection)
+
+
+def test_revision_has_no_samples_is_typed():
+    session = FakeSession(
+        [
+            FakeResponse(
+                400,
+                {
+                    "code": "REVISION_HAS_NO_SAMPLES",
+                    "error": "REVISION_HAS_NO_SAMPLES",
+                    "message": "no samples",
+                    "latestSampleRev": 0,
+                },
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish(finish_payload(revision=1))
+    assert excinfo.value.code is EvalErrorCode.REVISION_HAS_NO_SAMPLES
+    assert excinfo.value.latest_sample_revision == 0
+    assert excinfo.value.retryable is False
+
+
+def test_invalid_sample_and_output_too_long_are_typed():
+    session = FakeSession(
+        [
+            FakeResponse(
+                400,
+                {"code": "INVALID_SAMPLE", "error": "INVALID_SAMPLE", "message": "bad sample"},
+            ),
+            FakeResponse(
+                400,
+                {"code": "OUTPUT_TOO_LONG", "error": "OUTPUT_TOO_LONG", "message": "too long", "maxLen": 4096},
+            ),
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload())
+    assert excinfo.value.code is EvalErrorCode.INVALID_SAMPLE
+    assert excinfo.value.retryable is False
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload(sample_id="q_2"))
+    assert excinfo.value.code is EvalErrorCode.OUTPUT_TOO_LONG
+    assert "maxLen=4096" in str(excinfo.value)
+
+
+def test_eval_not_declared_is_typed_404():
+    session = FakeSession(
+        [
+            FakeResponse(
+                404,
+                {"code": "EVAL_NOT_DECLARED", "error": "EVAL_NOT_DECLARED", "message": "eval not declared"},
+            )
+        ]
+    )
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample_payload())
+    assert excinfo.value.code is EvalErrorCode.EVAL_NOT_DECLARED
+    assert excinfo.value.retryable is False
+
+
+# --------------------------------------------------------------------------- error translation
+
+
+def test_unexpected_error_surfaces_as_runtime_error():
+    session = FakeSession([FakeResponse(500, {"status": 500, "message": "boom"})])
+    with pytest.raises(RuntimeError, match="HTTP 500"):
+        transport(session).finish(finish_payload(revision=1))
+
+
+def test_unknown_codes_in_a_409_are_not_treated_as_known_rejections():
+    session = FakeSession([FakeResponse(409, {"status": 409, "message": "?", "code": "SOMETHING_ELSE"})])
+    with pytest.raises(RuntimeError, match="HTTP 409"):
+        transport(session).finish(finish_payload(revision=1))
+
+
+def test_free_text_error_field_is_not_mistaken_for_a_code():
+    """`error` 只在它**就是已知码**时才算码：别处它可能是自由文本。"""
+    session = FakeSession([FakeResponse(400, {"error": "something went wrong", "message": "bad body"})])
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        transport(session).finish(finish_payload(revision=2))
 
 
 def test_the_same_body_at_400_and_elsewhere_means_different_things():
-    """同一个正文，**HTTP 状态**决定它是"确定拒绝"还是"结果未知"。
-
-    Server 在"House 回了错修订的 METRIC_NOT_REPORTED"时把它当成未知结果，回 502 但保留原 error
-    正文。若客户端只看正文，就会把"可能已经封上了"当成"确定没封上"——删掉该重放的记录，还会把
-    本地封口状态回退。所以 5xx + 业务码一律只报 `OUTCOME_UNKNOWN`（可重试），不做拒绝判定。
-    """
-    body = {"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 1}
+    """同一个正文，**HTTP 状态**决定它是"确定拒绝"还是"结果未知"。"""
+    body = {"code": "METRIC_NOT_REPORTED", "error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 1}
 
     at_400 = FakeSession([FakeResponse(400, dict(body))])
     with pytest.raises(EvalServerRejection) as excinfo:
-        transport(at_400).finish({"eval_id": "7" * 32, "revision": 1, "status": "FINISHED"})
+        transport(at_400).finish(finish_payload(revision=1))
     assert excinfo.value.code is EvalErrorCode.METRIC_NOT_REPORTED
     assert excinfo.value.retryable is False
 
     for status in (502, 408, 409):
         other = FakeSession([FakeResponse(status, dict(body))])
         with pytest.raises(EvalServerRejection) as excinfo:
-            transport(other).finish({"eval_id": "7" * 32, "revision": 1, "status": "FINISHED"})
+            transport(other).finish(finish_payload(revision=1))
         assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN, status
         assert excinfo.value.retryable is True, status
         assert "METRIC_NOT_REPORTED" in str(excinfo.value)  # 上游原话仍然带出来
 
 
-def test_create_refuses_a_missing_manifest_digest_instead_of_sending_null():
-    """服务端要非空 `manifestDigest`；缺失时在本地报错，而不是发 null 换一个 400。"""
-    session = FakeSession()
-    with pytest.raises(ValueError, match="manifest_digest"):
-        transport(session).create(create_payload(manifest_digest=None))
-    assert session.calls == []  # 一个请求都不该发出去
+def test_summary_and_sealing_codes_are_gone():
+    """新写契约不再有 summary 调用，也没有封口中间态码。"""
+    assert not hasattr(HttpEvalTransport, "log_summary")
+    assert not hasattr(EvalErrorCode, "SEAL_IN_PROGRESS")
+
+
+# --------------------------------------------------------------------------- client mode
 
 
 class _ApiResponse:
@@ -531,12 +607,18 @@ class _ClientLike:
         return _ApiResponse(response)
 
 
-def test_client_mode_posts_through_the_client_request_entry_point():
+def test_client_mode_posts_create_sample_finish_through_the_client_request_entry_point():
     """走客户端时每次 POST 都经过 `Client.request()`——登录态续期与重试策略只在那里发生。"""
     client = _ClientLike(FakeSession())
     transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
-    transport.finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
-    assert client.calls == [("POST", "projects/alice/mnist/evals/" + "5" * 32 + "/finish")]
+    transport.create(create_payload())
+    transport.log_sample(sample_payload())
+    transport.finish(finish_payload(revision=1))
+    assert client.calls == [
+        ("POST", "projects/alice/mnist/evals"),
+        ("POST", f"house/eval/{EVAL_ID}/samples"),
+        ("POST", f"house/eval/{EVAL_ID}/finish"),
+    ]
 
 
 def test_api_error_raised_by_the_sdk_session_is_translated():
@@ -549,35 +631,48 @@ def test_api_error_raised_by_the_sdk_session_is_translated():
                 409,
                 {
                     "status": 409,
-                    "message": "相反终态正在封口",
-                    "code": "SEAL_IN_PROGRESS",
+                    "code": "TERMINAL_STATE_CONFLICT",
+                    "error": "TERMINAL_STATE_CONFLICT",
+                    "message": "该修订已是另一个终态",
                     "revision": 1,
-                    "sealingStatus": "FAILED",
+                    "currentStatus": "FAILED",
+                    "requestedStatus": "FINISHED",
                 },
             )
-            raise ApiError(response, method=method, code="SEAL_IN_PROGRESS", message="相反终态正在封口")
+            raise ApiError(response, method=method, code="TERMINAL_STATE_CONFLICT", message="conflict")
 
     client = _ClientLike(_Raising())
     transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
     with pytest.raises(EvalServerRejection) as excinfo:
-        transport.finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
-    assert excinfo.value.code is EvalErrorCode.SEAL_IN_PROGRESS
-    assert excinfo.value.retryable is True
+        transport.finish(finish_payload(revision=1))
+    assert excinfo.value.code is EvalErrorCode.TERMINAL_STATE_CONFLICT
+    assert excinfo.value.retryable is False
 
 
 def test_real_session_with_retry_contract_is_understood():
-    """用**真的** `SessionWithRetry` 打一个真 HTTP 服务：它确实会把 400 抛成 `ApiError`，
-    而传输层仍然给出带码的拒绝——这条用例证明契约是按会话类型验的，不是按替身。"""
+    """用真的 `SessionWithRetry` 打一个真 HTTP 服务：它确实会把 400 抛成 `ApiError`，
+    而传输层仍然给出带码的拒绝——按会话类型验契约，不是按替身。"""
     import json as _json
     import threading
     from http.server import BaseHTTPRequestHandler, HTTPServer
 
     from swanlab.sdk.internal.pkg.client.session import SessionWithRetry
 
+    seen_paths: list[str] = []
+
     class _Handler(BaseHTTPRequestHandler):
         def do_POST(self):  # noqa: N802 - http.server 的接口
+            seen_paths.append(self.path)
             self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            payload = _json.dumps({"error": "METRIC_NOT_REPORTED", "metrics": ["f1"], "revision": 1}).encode()
+            payload = _json.dumps(
+                {
+                    "code": "METRIC_NOT_REPORTED",
+                    "error": "METRIC_NOT_REPORTED",
+                    "message": "missing metrics",
+                    "metrics": ["f1"],
+                    "revision": 1,
+                }
+            ).encode()
             self.send_response(400)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -594,9 +689,119 @@ def test_real_session_with_retry_contract_is_understood():
         client = _ClientLike(session, base_url=f"http://127.0.0.1:{server.server_port}")
         transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
         with pytest.raises(EvalServerRejection) as excinfo:
-            transport.finish({"eval_id": "5" * 32, "revision": 1, "status": "FINISHED"})
+            transport.finish(finish_payload(revision=1))
         assert excinfo.value.code is EvalErrorCode.METRIC_NOT_REPORTED
         assert excinfo.value.missing_metrics == ["f1"]
+        assert seen_paths == [f"/house/eval/{EVAL_ID}/finish"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_create_samples_finish_flow_through_a_local_fake_gateway_with_retry(tmp_path):
+    """本地可控 HTTP 假网关：create 打 Server 路径、samples/finish 打 House 路径；
+    样本第一次连接被断开 → 记录留在队列，下一次 flush 原样重放并成功。"""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from swanlab.sdk.internal.core_python.eval import EvalRun
+    from swanlab.sdk.internal.pkg.client.session import SessionWithRetry
+
+    requests_seen: list[tuple[str, dict]] = []
+    dropped_once = {"value": False}
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server 的接口
+            body = _json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            requests_seen.append((self.path, body))
+            if self.path.endswith(f"/house/eval/{EVAL_ID}/samples") and not dropped_once["value"]:
+                dropped_once["value"] = True
+                self.connection.close()  # 模拟断网/连接中断：没有响应
+                return
+            if self.path == "/api/projects/alice/mnist/evals":
+                payload = _json.dumps({"evalId": EVAL_ID}).encode()
+                status = 201
+            elif self.path == f"/api/house/eval/{EVAL_ID}/samples":
+                payload = _json.dumps({"accepted": 1, "idempotent": 0, "contested": 0, "rejected": 0}).encode()
+                status = 200
+            elif self.path == f"/api/house/eval/{EVAL_ID}/finish":
+                payload = _json.dumps(
+                    {
+                        "revision": body["revision"],
+                        "status": body["status"],
+                        "completed": True,
+                        "publishedRevision": body["revision"],
+                        "finishedAt": "2026-12-16T09:00:00Z",
+                    }
+                ).encode()
+                status = 200
+            else:  # pragma: no cover - 路径错了就该在这里暴露
+                payload = b"{}"
+                status = 404
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, format, *args):  # noqa: A002 - 与基类签名一致，仅用于静音
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = _ClientLike(SessionWithRetry(), base_url=f"http://127.0.0.1:{server.server_port}/api")
+        t = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
+        run = EvalRun(
+            run_id="run_cuid",
+            step=42,
+            dataset="mnist",
+            dataset_version="v1",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            manifest_digest=DATASET_VERSION_ID,
+            project_id=PROJECT_ID,
+            eval_id=EVAL_ID,
+            state_dir=tmp_path,
+            transport=t,
+        )
+        run.log_sample(sample_id="q_1", value=1.0, judged="correct", output="42")
+        run.finish()
+
+        # 第一次：create 成功，sample 连接被断开 → 记录保留（create 已出队，sample+finish 还在）
+        assert run.flush() == 1
+        assert [r.kind for r in run._queue.pending()] == ["sample", "finish"]
+        # 第二次：sample 原样重放成功，finish 成功
+        assert run.flush() == 2
+        assert run.pending == 0
+        assert run.state == "FINISHED"
+        paths = [p for p, _ in requests_seen]
+        assert paths == [
+            "/api/projects/alice/mnist/evals",
+            f"/api/house/eval/{EVAL_ID}/samples",  # 断连那次
+            f"/api/house/eval/{EVAL_ID}/samples",  # 重放
+            f"/api/house/eval/{EVAL_ID}/finish",
+        ]
+        create_body = requests_seen[0][1]
+        assert create_body["evalId"] == EVAL_ID
+        assert create_body["manifestDigest"] == DATASET_VERSION_ID
+        assert create_body["metrics"] == ["accuracy"]
+        sample_bodies = [b for p, b in requests_seen if p.endswith("/samples")]
+        assert sample_bodies[0] == sample_bodies[1]  # 重放同一条记录，字节形状一致
+        assert sample_bodies[0] == {
+            "projectId": PROJECT_ID,
+            "datasetVersionId": DATASET_VERSION_ID,
+            "revision": 1,
+            "samples": [{"sampleId": "q_1", "metric": "accuracy", "value": 1.0, "judged": "correct", "output": "42"}],
+        }
+        finish_body = requests_seen[-1][1]
+        assert finish_body == {
+            "projectId": PROJECT_ID,
+            "datasetVersionId": DATASET_VERSION_ID,
+            "revision": 1,
+            "status": "FINISHED",
+        }
     finally:
         server.shutdown()
         server.server_close()

@@ -1,4 +1,4 @@
-"""`create_eval()` 公共接口的测试：参数校验、状态目录定位、路由未定稿时的明确失败。"""
+"""`create_eval()` 公共接口的测试：参数校验、身份解析、状态目录定位与无客户端时的明确失败。"""
 
 from typing import Any, cast
 
@@ -16,12 +16,14 @@ class FakeRun:
         run_id: str = "run-abc",
         directory: Any = None,
         experiment_id: Any = "exp-cuid-abc",
+        project_id: Any = "proj-cuid-abc",
         workspace: Any = "alice",
         project: Any = "mnist",
     ) -> None:
         self.id = run_id
         self.dir = directory
         self.experiment_id = experiment_id
+        self.project_id = project_id
         self.workspace = workspace
         self.project = project
 
@@ -60,6 +62,23 @@ def test_refuses_to_guess_when_the_cuid_is_unknown(tmp_path):
         create_eval(run=run, transport=RecordingTransport(), **_kwargs())
 
 
+def test_refuses_to_guess_when_the_project_cuid_is_unknown(tmp_path):
+    """samples / finish 直写 House 需要 projectId；拿不到时明确拒绝，不拿项目名去猜。"""
+    run = FakeRun(directory=tmp_path, project_id=None)
+    with pytest.raises(RuntimeError, match="project CUID"):
+        create_eval(run=run, transport=RecordingTransport(), **_kwargs())
+
+
+def test_binds_the_project_cuid_for_direct_house_writes(tmp_path):
+    run = FakeRun(directory=tmp_path, project_id="project-cuid-xyz")
+    ev = create_eval(run=run, transport=RecordingTransport(), manifest_digest="a" * 64, **_kwargs())
+    assert ev.project_id == "project-cuid-xyz"
+    ev.log_sample(sample_id="q_1", value=0.5, judged="correct")
+    sample = [r for r in ev._queue.pending() if r.kind == "sample"][0]
+    assert sample.payload["project_id"] == "project-cuid-xyz"
+    assert sample.payload["dataset_version_id"] == "a" * 64
+
+
 def test_needs_a_run():
     with pytest.raises(RuntimeError, match="active run"):
         create_eval(**_kwargs())
@@ -70,8 +89,8 @@ def test_unknown_transport_fails_loudly_instead_of_pretending(tmp_path):
     ev = create_eval(run=FakeRun(directory=tmp_path), **_kwargs())
     assert isinstance(ev._transport, UnavailableTransport)
     assert ev.pending == 1
-    # 路由没实现是配置错误，不是"网络抖动"，所以必须抛出来而不是返回 0 条已发送
-    with pytest.raises(NotImplementedError, match="routes are not available yet"):
+    # 没有已登录客户端是配置错误，不是"网络抖动"，所以必须抛出来而不是返回 0 条已发送
+    with pytest.raises(NotImplementedError, match="upload is unavailable"):
         ev.flush()
     assert ev.pending == 1  # 抛错也不丢记录，路由上线后可重放
 
@@ -111,13 +130,13 @@ def test_dataset_version_is_rejected_not_rewritten(tmp_path):
 def test_records_survive_and_replay_later(tmp_path):
     run = FakeRun(directory=tmp_path)
     ev = create_eval(run=run, transport=RecordingTransport(), **_kwargs())
-    ev.log(score=0.82, correct=82, incorrect=18)
+    ev.log_sample(sample_id="q_1", value=1.0, judged="correct")
     first_transport = cast(RecordingTransport, ev._transport)
     # simulate a new process that picks the same eval back up
     again = create_eval(run=run, transport=RecordingTransport(), eval_id=ev.eval_id, **_kwargs())
     assert again.last_revision == 1
-    assert again.pending == 2  # 续传：create（首次入队的那条）+ summary，不重复入队 create
+    assert again.pending == 2  # 续传：create（首次入队的那条）+ sample，不重复入队 create
     again_transport = cast(RecordingTransport, again._transport)
     assert again.flush() == 2
-    assert [name for name, _ in again_transport.calls] == ["create", "log_summary"]
+    assert [name for name, _ in again_transport.calls] == ["create", "log_sample"]
     assert first_transport.calls == []

@@ -5,9 +5,13 @@
 :class:`EvalRun`。
 
 **创建本身不发网络请求**：上报先落盘进离线队列，`flush()` 时才交给传输层。默认传输层是
-:class:`HttpEvalTransport`（复用 SDK 已登录客户端：同一套续期、重试与错误语义）；离线、本地
-模式或身份未知时退回 :class:`UnavailableTransport`，此时 `flush()` 明确说明"不会上传"，
-而不是让调用方误以为已经上传。
+:class:`HttpEvalTransport`：create 走 Server `POST /projects/:u/:p/evals`，samples / finish
+直连 House 公开写路由（复用 SDK 已登录客户端：同一套网关登录态、续期、重试与错误语义）；
+离线、本地模式或身份未知时退回 :class:`UnavailableTransport`，此时 `flush()` 明确说明
+"不会上传"，而不是让调用方误以为已经上传。
+
+v1.1 尚未发布，本版 API 删除了只上报整组摘要的 `EvalRun.log()`：摘要、计数、覆盖全部由
+House 从 samples 现算；`log_sample()` 打开修订，`finish(status)` 封当前修订。
 """
 
 import pathlib
@@ -23,19 +27,17 @@ __all__ = ["create_eval", "UnavailableTransport"]
 
 
 class UnavailableTransport:
-    """路由未定稿时的默认传输层：明确失败，不伪装成功。"""
+    """没有已登录在线客户端时的传输层：明确失败，不伪装成功。"""
 
     def _fail(self) -> None:
         raise NotImplementedError(
-            "SwanLab eval upload routes are not available yet: this build can create an "
-            "evaluation, validate it and queue its records locally, but cannot send them. "
-            "Records stay in the local queue and will be replayed once the routes ship."
+            "SwanLab eval upload is unavailable: no authenticated online SDK client was found. "
+            "This build can create an evaluation, validate it and queue its records locally, "
+            "but cannot send them; records stay in the local queue and can be replayed once an "
+            "online client is available."
         )
 
     def create(self, payload: dict[str, Any]) -> None:
-        self._fail()
-
-    def log_summary(self, payload: dict[str, Any]) -> None:
         self._fail()
 
     def log_sample(self, payload: dict[str, Any]) -> None:
@@ -59,6 +61,7 @@ def create_eval(
     manifest_digest: Optional[str] = None,
     run: Any = None,
     eval_id: Optional[str] = None,
+    project_id: Optional[str] = None,
     state_dir: Any = None,
     transport: Optional[EvalTransport] = None,
 ) -> EvalRun:
@@ -72,13 +75,15 @@ def create_eval(
     :param metrics: 声明多个指标；与 ``metric`` 二选一
     :param primary: 主指标。**多指标时必填**、且必须是 ``metrics`` 的成员；单指标时可省
         （唯一那个即主指标）。主指标决定列表页展示哪个指标、列表排序按哪个，
-        以及 ``log()`` 不指定 metric 时记到哪个——所以它必须是显式字段，不能靠数组顺序
+        以及 ``log_sample()`` 不指定 metric 时记到哪个——所以它必须是显式字段，不能靠数组顺序
     :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
     :param total_samples: 目标题数（可选）
     :param manifest_digest: 数据集内容摘要（64 位小写 hex）。服务端用它把数据集版本做成内容寻址的
         实体，**创建时必填**；没有打包流程时不能静默编造一个，所以这里不做默认值
     :param run: 显式指定 run；省略时使用当前 run
     :param eval_id: 复用既有评测时传入，默认新生成 32 位 hex
+    :param project_id: 项目 CUID；省略时取当前 run 的 ``project_id``。samples / finish 直写
+        House 需要它（不是项目名）
     :param state_dir: 队列与修订号状态目录，默认在 run 目录下
     :param transport: 传输层。默认按当前运行自动选择：在线且能取到工作区/项目时用
         :class:`HttpEvalTransport`（复用 SDK 已认证的会话），否则用 :class:`UnavailableTransport`
@@ -90,8 +95,10 @@ def create_eval(
     - 修订号**只前进**：进程重启后新上报会落到新的修订；
     - 因此**跨进程恢复时，新修订里必须把声明的指标全部报齐**再 ``finish()``——服务端按修订
       校验完整性，只补报缺的那一个指标，新修订里仍然缺其余指标（会得到带缺项的拒绝，而不是静默通过）；
-    - 同一个进程内不需要这样：``finish()`` 被封口拒绝时（例如缺指标）本地状态会回退到
-      ``RUNNING`` 并把那个修订重新打开，补报落回**同一个**修订后可以再封。
+    - 同一个进程内不需要这样：``finish()`` 被封口拒绝时（例如缺指标/没有样本）本地状态会
+      回退到 ``RUNNING`` 并把那个修订重新打开，补报落回**同一个**修订后可以再封；
+    - 要写更高修订：完成 rev N 后调用 ``reopen_revision()``（或续传同一个 ``eval_id``），
+      状态回到 ``RUNNING``，下一批样本进入 N+1。
     """
     target_run = run
     if target_run is None and has_run():
@@ -108,6 +115,16 @@ def create_eval(
             "cuid, and Run.id is only the display id. Call swanlab.init() in online mode first (a local or "
             "offline run has no server-side experiment). If you use a non-default core, note that the "
             "identity is only exposed by the built-in Python core."
+        )
+
+    # samples / finish 直连 House，必须带 projectId（项目 CUID，不是项目名）。Run 暴露只读
+    # `project_id`（取自当前在线上下文）；拿不到时明确拒绝，不去查/猜一个项目 ID。
+    resolved_project_id = project_id or getattr(target_run, "project_id", None)
+    if not resolved_project_id:
+        raise RuntimeError(
+            "create_eval() needs the project CUID of an online run: samples and finish are written "
+            "directly to House and require projectId. Call swanlab.init() in online mode first, or "
+            "pass project_id=<project CUID>."
         )
 
     if state_dir is None:
@@ -127,6 +144,7 @@ def create_eval(
         checkpoint=checkpoint,
         total_samples=total_samples,
         eval_id=eval_id,
+        project_id=str(resolved_project_id),
         state_dir=state_dir,
         transport=transport or _default_transport(target_run),
     )

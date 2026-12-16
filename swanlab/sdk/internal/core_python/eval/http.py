@@ -1,19 +1,22 @@
 """评测上报的 HTTP 传输层。
 
-形状按 #swanlab-dev:#58 的定稿（2026-12-08），不新造风格：
+写路径分两段：create 仍走 Server，samples / finish 直连 House 公开写路由（与 ``/house/metrics``
+同一网关 base 与登录态）。SDK 客户端的 base 已经包含 ``/api``，所以 House 的 ``api_prefix``
+``api/house`` 在这里写作 ``house/eval/...``：
 
 | 端点 | body |
 |---|---|
-| ``POST /projects/{u}/{p}/evals`` | ``{evalId, runId, step, checkpointId?, datasetKey?, datasetName?, datasetVersion, manifestDigest, targetSamples?, scoringRuleRef, metricId}`` |
-| ``POST /evals/{evalId}/summary`` | ``{revision, score, correct, incorrect, failed, unjudged, total}`` |
-| ``POST /evals/{evalId}/samples`` | ``{revision, samples:[{sampleId, value?, judged?, output?, reason?}]}`` |
-| ``POST /evals/{evalId}/finish`` | ``{revision, status}`` |
+| ``POST /projects/{u}/{p}/evals`` | ``{evalId, runId, step, checkpointId?, datasetKey?, datasetName?, datasetVersion, manifestDigest, targetSamples?, scoringRuleRef, metrics, primaryMetric?}`` |
+| ``POST /house/eval/{evalId}/samples`` | ``{projectId, datasetVersionId, revision, samples:[{sampleId, metric, value?, judged?, output?, reason?}]}`` |
+| ``POST /house/eval/{evalId}/finish`` | ``{projectId, datasetVersionId, revision, status}`` |
 
-错误响应是 ``{status, message, code}``（仓库 ``errCatch`` 的统一形状），三种 409 的码：
+错误响应统一带 ``code`` + ``error``（同为业务码）与 ``message``；批量 samples 的 409 保留
+``codes[]``。关键字段：
 
-- ``STALE_REVISION`` 额外带 ``currentRevision`` → 客户端 ``resync_revision()`` 后可一次成功；
-- ``DIGEST_MISMATCH`` 额外带 ``existingDigest`` → 内容寻址冲突，重试无意义；
-- ``REVISION_CLOSED`` 不带水位 → 换更高的修订号。
+- ``STALE_REVISION`` 带 ``currentRevision`` → 客户端 ``resync_revision()`` 后换更高修订；
+- ``TERMINAL_STATE_CONFLICT`` 带 ``revision`` / ``currentStatus`` / ``requestedStatus``；
+- ``METRIC_NOT_REPORTED`` 带缺失指标 ``metrics``；``METRIC_NOT_DECLARED`` 带未声明指标 ``metrics``；
+- ``DECLARATION_MISMATCH`` 带 House 已登记声明里的 ``projectId`` / ``datasetVersionId``。
 
 这一层只做"把一条队列记录变成一次请求"，不做重试（重试由 :meth:`EvalRun.flush` 的 ack 语义决定）。
 """
@@ -28,21 +31,20 @@ from swanlab.exceptions import ApiError
 
 from .errors import EvalErrorCode, EvalServerRejection
 
-#: ``output``/``reason`` 的单字段上限（SwanArchitect 2026-12-08 定，Server 侧 Joi ``max(4096)``）。
-#: :meth:`EvalRun.log_sample` 已经在调用点拒绝超长文本；这里只是传输层不再裁切的说明位。
+#: ``output``/``reason`` 的单字段上限。:meth:`EvalRun.log_sample` 已经在调用点拒绝超长文本；
+#: 这里只是传输层不再裁切的说明位（House 写侧同样会拒绝 ``OUTPUT_TOO_LONG``）。
 FREE_TEXT_LIMIT = 4096
 
 
-# 队列里的 kind → 端点后缀（create 例外，它带项目路径）
-_ENDPOINT_SUFFIX = {
-    "summary": "summary",
-    "sample": "samples",
-    "finish": "finish",
-}
+def _strict_int(value: Any) -> Optional[int]:
+    """回包里的整数必须真是整数：``True``/``"1"`` 不算（避免宽松转换把别人的回显当水位）。"""
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
 
 
 class HttpEvalTransport:
-    """把队列记录发到 Server 的评测路由。
+    """把队列记录发到 Server（create）与 House（samples / finish）的评测路由。
 
     两种用法，区别只在"请求怎么发出去"，路由形状完全一样：
 
@@ -88,13 +90,25 @@ class HttpEvalTransport:
 
     # ------------------------------------------------------------------ helpers
 
-    def _eval_path(self, eval_id: str, action: str) -> str:
-        """评测相关端点**都是项目作用域的**（``/projects/:u/:p/evals/...``）。
+    def _house_eval_path(self, eval_id: str, action: str) -> str:
+        """House 公开写路由：``<server>/api/house/eval/{evalId}/{action}``（经同一网关登录态）。"""
+        return f"house/eval/{eval_id}/{action}"
 
-        卡片上曾写成 ``/evals/:evalId/...``，但 Server 的路由挂在 ``projects`` 这个 Router 下
-        （``server/router.js`` 的 ``/:projname/evals/:evalId/...``），少了项目段就是 Koa 默认 404。
-        """
-        return f"projects/{self._username}/{self._project}/evals/{eval_id}/{action}"
+    def _write_scope(self, payload: dict[str, Any]) -> tuple[str, str]:
+        """直写 House 需要的 ``projectId`` 与 ``datasetVersionId``（= 创建时的 manifestDigest）。"""
+        project_id = payload.get("project_id")
+        if not isinstance(project_id, str) or not project_id:
+            raise ValueError(
+                "direct House eval write needs projectId: the evaluation has no project_id. "
+                "Pass project_id=<project CUID> to EvalRun/create_eval() (online runs expose it as Run.project_id)."
+            )
+        version_id = payload.get("dataset_version_id") or payload.get("manifest_digest")
+        if not isinstance(version_id, str) or not version_id:
+            raise ValueError(
+                "direct House eval write needs datasetVersionId: the evaluation has no manifest_digest. "
+                "Pass manifest_digest=<64 lowercase hex> to create_eval()/EvalRun."
+            )
+        return project_id, version_id
 
     def _post(self, path: str, body: dict[str, Any]) -> Any:
         """发一次 POST，返回**响应对象**（成功或失败都返回，由 :meth:`_handle` 翻译）。
@@ -131,8 +145,8 @@ class HttpEvalTransport:
             body = response.json() or {}
         except ValueError:
             body = {}
-        # 服务端的错误体有两种写法：仓库惯用的 `{status, message, code}`，以及 House 侧的
-        # `{error, metrics, revision}`。两处都取，避免把有用的诊断吞成一句 "HTTP 4xx"。
+        # Server 与 House 的错误体都带 `{code, error, message}`（批量 samples 的 409 仍用
+        # `codes[]`）。三处都取，避免把有用的诊断吞成一句 "HTTP 4xx"。
         message = body.get("message") or body.get("error") or f"HTTP {response.status_code}"
         known = {c.value for c in EvalErrorCode}
         # 单码与多码都要认：``/samples`` 是批量端点，一条 409 可能同时命中多个样本，
@@ -147,31 +161,6 @@ class HttpEvalTransport:
         if isinstance(body.get("error"), str):
             raw_codes.append(body["error"])
         declared = body.get("metrics") if isinstance(body.get("metrics"), list) else None
-        if declared:
-            # 同一个 ``metrics`` 字段在两种错误里含义不同，文案必须分开：
-            # - ``EVAL_METRICS_IMMUTABLE``：它是**服务端已记录在案的声明集合**（用户照它改）；
-            # - House 的 ``METRIC_NOT_REPORTED``：它是**本次没上报的已声明指标**。
-            # 混成一句会让调用方把「库里存着什么」读成「我漏报了什么」。
-            if EvalErrorCode.EVAL_METRICS_IMMUTABLE.value in raw_codes:
-                message = f"{message}; the evaluation is already declared with {declared}"
-                if isinstance(body.get("primaryMetric"), str):
-                    message = f"{message} (primary {body['primaryMetric']})"
-            else:
-                message = f"{message} (missing metrics: {declared})"
-        if EvalErrorCode.TERMINAL_STATE_CONFLICT.value in raw_codes:
-            # 同一修订已经有另一个终态：把"库里是什么、你要什么"写进文案，否则调用方只知道被拒。
-            current = body.get("currentStatus")
-            requested = body.get("requestedStatus")
-            if isinstance(current, str) and isinstance(requested, str):
-                message = f"{message} (revision {body.get('revision')}: {current} already, not {requested})"
-        if EvalErrorCode.SEAL_IN_PROGRESS.value in raw_codes:
-            # 可重试，但"重试"要等到另一个封口有了确定结果；文案说明是谁在封、等什么。
-            sealing = body.get("sealingStatus")
-            if isinstance(sealing, str):
-                message = (
-                    f"{message} (revision {body.get('revision')} is being sealed as {sealing} "
-                    "by another request; back off and replay this record once it settles)"
-                )
         matching = [EvalErrorCode(c) for c in raw_codes if c in known]
         # **状态码是契约的一部分**：同一个正文在 400 上是"确定拒绝"，在 408/409/5xx 上是
         # "服务端没能给出确定答复"。两者对队列的处置正好相反（删掉死记录 vs 保留重放），
@@ -179,46 +168,103 @@ class HttpEvalTransport:
         if response.status_code == 400 and EvalErrorCode.METRIC_NOT_REPORTED in matching:
             # 确定的业务答复（House 400）：缺的指标在 `metrics` 里。原样重放无效——要补数据，
             # 那是**新记录**；所以 retryable=False，而 `missing_metrics` 让调用方知道补什么。
+            if declared:
+                message = f"{message} (missing metrics: {declared})"
             raise EvalServerRejection(
                 EvalErrorCode.METRIC_NOT_REPORTED,
                 missing_metrics=declared,
                 message=message,
             )
+        if response.status_code == 400 and EvalErrorCode.METRIC_NOT_DECLARED in matching:
+            if declared:
+                message = f"{message} (undeclared metrics: {declared})"
+            raise EvalServerRejection(
+                EvalErrorCode.METRIC_NOT_DECLARED,
+                undeclared_metrics=declared,
+                message=message,
+            )
+        if response.status_code == 400 and EvalErrorCode.REVISION_HAS_NO_SAMPLES in matching:
+            latest = _strict_int(body.get("latestSampleRev"))
+            if latest is not None:
+                message = f"{message} (latest sample revision: {latest})"
+            raise EvalServerRejection(
+                EvalErrorCode.REVISION_HAS_NO_SAMPLES,
+                latest_sample_revision=latest,
+                message=message,
+            )
+        if response.status_code == 400 and EvalErrorCode.OUTPUT_TOO_LONG in matching:
+            max_len = _strict_int(body.get("maxLen"))
+            if max_len is not None:
+                message = f"{message} (maxLen={max_len})"
+            raise EvalServerRejection(EvalErrorCode.OUTPUT_TOO_LONG, message=message)
+        if response.status_code == 400 and EvalErrorCode.INVALID_SAMPLE in matching:
+            raise EvalServerRejection(EvalErrorCode.INVALID_SAMPLE, message=message)
+        if response.status_code == 404 and EvalErrorCode.EVAL_NOT_DECLARED in matching:
+            raise EvalServerRejection(EvalErrorCode.EVAL_NOT_DECLARED, message=message)
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
                 EvalErrorCode.DIGEST_MISMATCH,
                 EvalErrorCode.EVAL_METRICS_IMMUTABLE,
+                EvalErrorCode.DECLARATION_MISMATCH,
                 EvalErrorCode.TERMINAL_STATE_CONFLICT,
                 EvalErrorCode.REVISION_CLOSED,
                 EvalErrorCode.STALE_REVISION,
-                EvalErrorCode.SEAL_IN_PROGRESS,
             ):
-                if preferred in matching:
+                if preferred not in matching:
+                    continue
+                if preferred is EvalErrorCode.EVAL_METRICS_IMMUTABLE:
+                    if declared:
+                        message = f"{message}; the evaluation is already declared with {declared}"
+                        if isinstance(body.get("primaryMetric"), str):
+                            message = f"{message} (primary {body['primaryMetric']})"
+                    primary_metric = body.get("primaryMetric") if isinstance(body.get("primaryMetric"), str) else None
                     raise EvalServerRejection(
                         preferred,
-                        server_revision=body.get("currentRevision"),
-                        metrics=declared if preferred is EvalErrorCode.EVAL_METRICS_IMMUTABLE else None,
-                        primary_metric=(
-                            body.get("primaryMetric")
-                            if preferred is EvalErrorCode.EVAL_METRICS_IMMUTABLE
-                            and isinstance(body.get("primaryMetric"), str)
-                            else None
-                        ),
-                        current_status=(
-                            body.get("currentStatus")
-                            if preferred is EvalErrorCode.TERMINAL_STATE_CONFLICT
-                            and isinstance(body.get("currentStatus"), str)
-                            else None
-                        ),
-                        requested_status=(
-                            body.get("requestedStatus")
-                            if preferred is EvalErrorCode.TERMINAL_STATE_CONFLICT
-                            and isinstance(body.get("requestedStatus"), str)
-                            else None
-                        ),
+                        metrics=declared,
+                        primary_metric=primary_metric,
                         message=message,
                     )
+                if preferred is EvalErrorCode.DECLARATION_MISMATCH:
+                    declared_project = body.get("projectId") if isinstance(body.get("projectId"), str) else None
+                    declared_version = (
+                        body.get("datasetVersionId") if isinstance(body.get("datasetVersionId"), str) else None
+                    )
+                    if declared_project is not None or declared_version is not None:
+                        message = (
+                            f"{message} (House declaration: projectId={declared_project}, "
+                            f"datasetVersionId={declared_version})"
+                        )
+                    raise EvalServerRejection(
+                        preferred,
+                        declared_project_id=declared_project,
+                        declared_dataset_version_id=declared_version,
+                        message=message,
+                    )
+                if preferred is EvalErrorCode.TERMINAL_STATE_CONFLICT:
+                    current = body.get("currentStatus") if isinstance(body.get("currentStatus"), str) else None
+                    requested = body.get("requestedStatus") if isinstance(body.get("requestedStatus"), str) else None
+                    if current is not None and requested is not None:
+                        message = f"{message} (revision {body.get('revision')}: {current} already, not {requested})"
+                    raise EvalServerRejection(
+                        preferred,
+                        current_status=current,
+                        requested_status=requested,
+                        message=message,
+                    )
+                if preferred is EvalErrorCode.STALE_REVISION:
+                    current_revision = _strict_int(body.get("currentRevision"))
+                    if current_revision is not None:
+                        message = (
+                            f"{message} (currentRevision={current_revision}; adopt it with "
+                            "resync_revision() before replaying)"
+                        )
+                    raise EvalServerRejection(
+                        preferred,
+                        server_revision=current_revision,
+                        message=message,
+                    )
+                raise EvalServerRejection(preferred, message=message)
         if matching:
             # 正文里出现了我们认识的码，但状态不是契约约定的那个（400 的缺指标、409 的各族）：
             # 可能是代理改写了状态、也可能是服务端把上游原话带了出来。无论哪种，它都没给出
@@ -276,23 +322,11 @@ class HttpEvalTransport:
         self._handle(self._post(url, body))
         self._created.add(eval_id)
 
-    def log_summary(self, payload: dict[str, Any]) -> None:
-        # 注意：Server 的 summary schema 是严格对象（未知键 400，实测 "body.score" is not allowed），
-        # 它只推进水位——分数由 House 从逐题明细聚合，这里不送 score。
-        body = {
-            "revision": payload["revision"],
-            "correct": payload["correct"],
-            "incorrect": payload["incorrect"],
-            "failed": payload["failed"],
-            "unjudged": payload["unjudged"],
-            "total": payload["total"],
-        }
-        url = self._eval_path(payload["eval_id"], "summary")
-        self._handle(self._post(url, body))
-
     def log_sample(self, payload: dict[str, Any]) -> None:
-        # samples 的 schema：`sampleId`/`metric` 必填，`value`/`judged`/`output`/`reason` 可选。
+        # 直连 House 的 samples schema：`projectId`/`datasetVersionId`/`revision` 与
+        # `samples[].sampleId|metric` 必填，`value`/`judged`/`output`/`reason` 可选。
         # `None` 不发键（缺省 = 未上报）；但 `""` 是**真实状态**，必须发出去。
+        project_id, version_id = self._write_scope(payload)
         sample = {
             "sampleId": payload["sample_id"],
             "metric": payload["metric"],
@@ -309,13 +343,24 @@ class HttpEvalTransport:
             sample["output"] = payload["output"]
         if payload.get("reason") is not None:
             sample["reason"] = payload["reason"]
-        body = {"revision": payload["revision"], "samples": [sample]}
-        url = self._eval_path(payload["eval_id"], "samples")
+        body = {
+            "projectId": project_id,
+            "datasetVersionId": version_id,
+            "revision": payload["revision"],
+            "samples": [sample],
+        }
+        url = self._house_eval_path(payload["eval_id"], "samples")
         self._handle(self._post(url, body))
 
     def finish(self, payload: dict[str, Any]) -> None:
-        body = {"revision": payload["revision"], "status": payload["status"]}
-        url = self._eval_path(payload["eval_id"], "finish")
+        project_id, version_id = self._write_scope(payload)
+        body = {
+            "projectId": project_id,
+            "datasetVersionId": version_id,
+            "revision": payload["revision"],
+            "status": payload["status"],
+        }
+        url = self._house_eval_path(payload["eval_id"], "finish")
         self._handle(self._post(url, body))
 
 

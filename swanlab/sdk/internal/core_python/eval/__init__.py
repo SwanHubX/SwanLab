@@ -1,7 +1,7 @@
-"""评测（Eval）首版的 SDK 侧骨架。
+"""评测（Eval）v1.1 SDK 侧：客户端接口、离线队列、修订号持久化、校验与直写 House 的传输层。
 
-范围严格限定在**不依赖路由形状**的部分：客户端接口、离线队列、修订号持久化、客户端校验。
-真正发 HTTP 的一层等 Server 路由定稿后填（见 :mod:`transport`）。
+写路径：create 走 Server；samples / finish 直连 House 公开写路由。摘要由 House 从样本聚合，
+因此不再有 summary 调用、队列项或 ``EvalRun.log()``。
 """
 
 from __future__ import annotations

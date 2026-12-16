@@ -1,6 +1,6 @@
 """离线队列：记录先落盘，发送成功后才删除。
 
-评测经常在断网的机器上产生，所以"创建 Eval / 上报摘要 / 上报逐题 / 结束"都必须能先入队、
+评测经常在断网的机器上产生，所以"创建 Eval / 上报逐题 / 结束"都必须能先入队、
 再在恢复后按序重放。三条不变量：
 
 1. **先入队，后发送**：进程被杀也不会丢记录；
@@ -9,7 +9,7 @@
 3. **只有得到确认才出队**：发送函数返回成功后才删除文件，失败保留原记录，下次重放同一条。
 
 记录以 JSONL 落盘，每行一个 ``{"kind": ..., "eval_id": ..., "revision": ...}``，kind 取
-``create``/``summary``/``sample``/``finish``。
+``create``/``sample``/``finish``。摘要由 House 从样本聚合，不再有 summary 记录。
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ import os
 import pathlib
 from typing import Any, Callable, Iterable, Iterator, Optional, Protocol
 
-KINDS = ("create", "summary", "sample", "finish")
+KINDS = ("create", "sample", "finish")
 
 
 class Replayable(Protocol):
@@ -115,8 +115,8 @@ class EvalQueue:
                         {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
                     )
                 )
-        # 只按修订号做**稳定**排序：同一修订内必须保持写入顺序——样本先写、收尾它的摘要后写，
-        # 若在修订内再按 kind 排一次，summary 会跑到 sample 前面，"修订已完成"就不再是后缀事实。
+        # 只按修订号做**稳定**排序：同一修订内必须保持写入顺序——样本先写、封口 finish 后写，
+        # 若在修订内再按 kind 排一次，finish 可能跑到样本前面，"修订已封口"就不再是后缀事实。
         records.sort(key=lambda r: r.revision)
         return records
 

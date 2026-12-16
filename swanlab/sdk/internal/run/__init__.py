@@ -404,6 +404,12 @@ class Run:
         context = self.online_context
         return getattr(context, "project", None) if context is not None else None
 
+    @property
+    def project_id(self) -> Optional[str]:
+        """项目的 CUID（服务端项目 ID，不是项目名）；离线或未知时为 None。"""
+        context = self.online_context
+        return getattr(context, "project_id", None) if context is not None else None
+
     @cached_property
     def mode(self) -> ModeType:
         """

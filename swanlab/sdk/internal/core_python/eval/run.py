@@ -1,12 +1,14 @@
 """`create_eval()` 返回的对象：本地校验 + 离线队列 + 修订号。
 
-这一层是 PRD 第七节 `EvalRun` 的实现骨架。它刻意**不做**网络调用：所有上报先入队，由
-`flush()` 交给传输层（路由定稿前用 :class:`RecordingTransport` 联调）。
+这一层刻意**不做**网络调用：所有上报先入队，由 ``flush()`` 交给传输层（create 走 Server，
+samples / finish 直连 House）。摘要、计数、覆盖全部由 House 从 samples 现算，因此 v1.1 的
+未发布 API 里不再有 ``log()``：``log_sample()`` 打开修订，``finish(status)`` 封当前修订。
 
-状态机与校验，都在本地完成：
+状态机与校验都在本地完成：
 
-- 创建即 ``RUNNING``；``finish()`` 之后不可再上报（``log``/``log_sample`` 抛错）；
-- 每次 ``log()`` 分配一个修订号，并要求 ``0 <= correct <= total``；
+- 创建即 ``RUNNING``；``finish()`` 之后不可再上报（``log_sample`` 抛错）；
+- 要出更高修订：``reopen_revision()`` 把状态带回 ``RUNNING`` 并打开下一个修订，或用同一
+  ``eval_id`` 续传（新对象从修订号状态文件继续，首条样本进入 N+1）；再 ``finish()`` 封口；
 - ``log_sample()`` 要求 sample_id 合法且在本评测内唯一；
 - ``dataset_version`` 必须已归一化，未归一化直接拒绝而不是替调用方改写。
 """
@@ -48,6 +50,7 @@ class EvalRun:
         dataset_key: Optional[str] = None,
         manifest_digest: Optional[str] = None,
         eval_id: Optional[str] = None,
+        project_id: Optional[str] = None,
         state_dir: Any = None,
         transport: Optional[EvalTransport] = None,
     ) -> None:
@@ -58,8 +61,8 @@ class EvalRun:
         # 一次评估可以声明多个指标（修订仍是 eval 级：多指标只是同一修订里 metric 不同的行）。
         # `metric` 是单指标的糖，与 `metrics` 二选一。
         #
-        # **顺序有语义**：`metrics[0]` 是主指标——列表页展示它、列表排序按它、`log()` 不给
-        # metric 时也记到它。所以这里的顺序不是排列习惯，是契约的一部分。
+        # **顺序有语义**：`metrics[0]` 是单指标声明的糖；多指标时必须显式给 primary——
+        # 列表页展示主指标、列表排序按它、`log_sample()` 不给 metric 时也记到它。
         if metric is not None and metrics is not None:
             raise ValueError("pass either metric= or metrics=, not both")
         declared = list(metrics) if metrics is not None else ([metric] if metric is not None else [])
@@ -76,7 +79,7 @@ class EvalRun:
             if len(declared) > 1:
                 raise ValueError(
                     f"primary= is required when declaring multiple metrics {declared}; "
-                    "the primary metric decides what the list page shows and what log() "
+                    "the primary metric decides what the list page shows and what log_sample() "
                     "reports to by default, and it must not be implied by array order"
                 )
             primary = declared[0]
@@ -97,7 +100,7 @@ class EvalRun:
         self.dataset = dataset
         self.scoring_rule = scoring_rule
         self.metrics = tuple(declared)
-        #: 主指标（显式声明）：列表页展示它、列表排序按它、`log()` 不指定 metric 时用它
+        #: 主指标（显式声明）：列表页展示它、列表排序按它、`log_sample()` 不指定 metric 时用它
         self.primary = primary
         #: 默认上报目标 = 主指标
         self.metric = primary
@@ -106,6 +109,8 @@ class EvalRun:
         self.checkpoint = checkpoint
         self.total_samples = total_samples
         self.dataset_key = dataset_key
+        #: 项目的 CUID（不是项目名）：samples / finish 直写 House 时随每次请求携带。
+        self.project_id = project_id
         # manifestDigest 由打包方（SDK）给出：House 用它做 datasetVersionId（内容寻址）。
         # v1 由调用方提供或由 dataset 打包流程产生；没有打包流程时不允许静默编造一个。
         # 与服务端同一条正则：64 位小写 hex，本地先挡住，不必等一次往返。
@@ -115,8 +120,8 @@ class EvalRun:
 
         self._state: str = RUNNING
         self._samples = SampleRegistry()
-        # 修订（revision）是"一次完整摘要的快照"，不是"一条记录"。逐题判分挂到当前修订上，
-        # 由一次 log() 收尾；这样 House 侧才能区分"同一修订内的真冲突"与"更高修订的合法重评"。
+        # 修订（revision）是"一次完整上报的快照"，不是"一条记录"。逐题判分挂到当前修订上，
+        # 由 finish() 封口；这样 House 侧才能区分"同一修订内的真冲突"与"更高修订的合法重评"。
         self._revision_open: bool = False
         self._current_revision: int = 0
         #: 因 STALE_REVISION 被丢弃的过期记录数（不静默：它说明本地水位曾落后于服务端）
@@ -133,6 +138,9 @@ class EvalRun:
         # 能通过、到服务端却撞上同一行键（服务端按 (sampleId, metric) 唯一）。
         pending = self._queue.pending()
         self._adopt_queued_samples(pending)
+        # 崩溃时未确认的样本记录仍属于那个（还没封口的）修订：续传的新样本要落回同一修订，
+        # 否则新样本会开到 N+1，而 finish 封的是另一个号。
+        self._adopt_open_revision_from_queue(pending)
 
         # 上一次进程已经把 finish 入队却没拿到确认：服务端可能已封口（也可能没有），本地初始状态
         # 应当与那条记录一致，否则对象会以 RUNNING 对外、而重放成功后状态仍停在 RUNNING。
@@ -149,8 +157,12 @@ class EvalRun:
         这条记录的含义是"这个修订已被要求封口，但没拿到确认"。以 RUNNING 开局会让对象在服务端
         可能已经封口的情况下继续接收写入；而以它记录的终态开局，重放成功后状态就是对的。
         """
+        revisions = [record.revision for record in pending if record.kind in ("sample", "finish")]
+        if not revisions:
+            return
+        latest = max(revisions)
         for record in reversed(pending):
-            if record.kind != "finish":
+            if record.kind != "finish" or record.revision != latest:
                 continue
             status = record.payload.get("status")
             if status in (FINISHED, FAILED):
@@ -177,6 +189,10 @@ class EvalRun:
             "checkpoint": self.checkpoint,
             "total_samples": self.total_samples,
         }
+
+    def _house_scope(self) -> dict[str, Any]:
+        """直写 House 的 samples / finish 都需要 projectId 与 datasetVersionId（= manifestDigest）。"""
+        return {"project_id": self.project_id, "dataset_version_id": self.manifest_digest}
 
     # ---------------------------------------------------------------- resume
 
@@ -205,7 +221,7 @@ class EvalRun:
                     unresolved.append(sample_id)
                     continue
                 metric = legacy_metric
-            self._samples.adopt(metric, sample_id)
+            self._samples.adopt(metric, sample_id, record.revision)
         if unresolved:
             names = ", ".join(sorted(unresolved)[:3])
             more = "..." if len(unresolved) > 3 else ""
@@ -219,6 +235,17 @@ class EvalRun:
                 "duplicate detection silently disabled would let the same (metric, sample_id) be "
                 "queued again."
             )
+
+    def _adopt_open_revision_from_queue(self, pending: list[QueueRecord]) -> None:
+        """队列里若有未封口的样本记录，把当前修订恢复到那一个（续传接续写入）。"""
+        sample_revisions = [r.revision for r in pending if r.kind == "sample"]
+        if not sample_revisions:
+            return
+        latest = max(sample_revisions)
+        if any(r.kind == "finish" and r.revision >= latest for r in pending):
+            return
+        self._current_revision = latest
+        self._revision_open = True
 
     def _resolve_legacy_metric(self, pending: list[QueueRecord]) -> Optional[str]:
         """给不含 ``metric`` 的旧逐题记录找出所属指标；没有唯一答案时返回 ``None``。"""
@@ -256,66 +283,6 @@ class EvalRun:
             raise ValueError(f"metric {metric!r} was not declared for this evaluation (declared: {list(self.metrics)})")
         return metric
 
-    def log(
-        self,
-        *,
-        score: float,
-        metric: Optional[str] = None,
-        correct: int = 0,
-        incorrect: int = 0,
-        failed: int = 0,
-        unjudged: int = 0,
-    ) -> int:
-        """上报一次完整摘要，返回本次修订号。
-
-        参数是**分类计数**，不是"对了几题 / 共几题"：
-
-        - ``correct`` / ``incorrect``：判出对错的样本数；``total`` 由 SDK 派生为其和；
-        - ``failed``：跑了但判分失败（规则跑挂），**不计入 total**；
-        - ``unjudged``：有分数但没给判定，**不计入 total**；
-        - 覆盖分子 ``reported = correct + incorrect + failed + unjudged``，由服务端/House 计算。
-
-        ``total`` 不接受的唯一理由：它是恒等式 ``total = correct + incorrect``。允许调用方另传，
-        就必然出现 "total=100 而 correct+incorrect=96" 的请求，而那正是"进度条与故障提示一起
-        不准"的入口。
-        """
-        self._ensure_running("log")
-        if not isinstance(score, (int, float)) or isinstance(score, bool):
-            raise TypeError(f"score must be a number, got {type(score).__name__}")
-        counts = {"correct": correct, "incorrect": incorrect, "failed": failed, "unjudged": unjudged}
-        for name, value in counts.items():
-            if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                raise ValueError(f"{name} must be a non-negative int, got {value!r}")
-        total = correct + incorrect
-        reported = correct + incorrect + failed + unjudged
-        resolved_metric = self._resolve_metric(metric)
-        if self.total_samples is not None and reported > self.total_samples:
-            raise ValueError(
-                f"reported ({reported}) exceeds the declared total_samples ({self.total_samples}); "
-                "an evaluation cannot cover more samples than its version declared"
-            )
-        revision = self._open_revision()
-        self._queue.enqueue(
-            "summary",
-            revision,
-            {
-                "score": score,
-                "metric": resolved_metric,
-                "correct": correct,
-                "incorrect": incorrect,
-                "failed": failed,
-                "unjudged": unjudged,
-                # total 由 SDK 派生，服务端只校验恒等式，不让调用方填
-                "total": total,
-                "state": self._state,
-                # 一次 log() 提交的是"全部已知范围的完整摘要"，因此这次提交**结束**该修订：
-                # 读侧只在已完成修订里取最新，半份数据不能当比较基准。
-                "complete": True,
-            },
-        )
-        self._revision_open = False
-        return revision
-
     JUDGED_VALUES = ("correct", "incorrect", "failed")
     #: output/reason 的单字段上限（SwanArchitect 2026-12-08 定）。**超限直接拒绝，不截断**：
     #: 截断版进库后"短了但看着正常"，日后再补完整版又会变成同一修订两行，SDK 替调用方决定不了。
@@ -349,8 +316,9 @@ class EvalRun:
         self._validate_sample_shape(sample_id, value, judged)
         self._validate_free_text(sample_id, output=output, reason=reason)
         # 先校验（不改集合）→ 入队 → 再登记：入队失败时本地状态不动，调用方原样重试不会被误报重复。
-        self._samples.check(resolved_metric, sample_id)
-        # 逐题判分不独立成修订：它属于当前修订，直到一次 log() 把它收尾。
+        prospective_revision = self._current_revision if self._revision_open else self._revisions.last_revision + 1
+        self._samples.check(resolved_metric, sample_id, prospective_revision)
+        # 逐题判分不独立成修订：同一 rev 的样本共享修订号，由 finish() 封当前修订。
         revision = self._open_revision()
         self._queue.enqueue(
             "sample",
@@ -360,13 +328,12 @@ class EvalRun:
                 "metric": resolved_metric,
                 "value": value,
                 "judged": judged,
-                # output/reason 先留在本地记录里（它们对排查有用），但**当前服务端 schema 不收**：
-                # samples 只接受 sampleId/metric/value/judged，多一个键就 400。传输层因此不发送它们。
                 "output": output,
                 "reason": reason,
+                **self._house_scope(),
             },
         )
-        self._samples.adopt(resolved_metric, sample_id)
+        self._samples.adopt(resolved_metric, sample_id, revision)
         return revision
 
     def _validate_free_text(self, sample_id: str, *, output: Optional[str], reason: Optional[str]) -> None:
@@ -410,15 +377,17 @@ class EvalRun:
             )
 
     def finish(self, *, status: str = FINISHED) -> None:
-        """结束评测。已结束时重复调用是幂等的。
+        """结束评测（``FINISHED`` 或 ``FAILED``）。已以同一终态结束时重复调用是幂等的。
 
         封口可能被服务端拒绝，而拒绝之后本地状态以**服务端的事实**为准：
 
         - 缺指标（``METRIC_NOT_REPORTED``）→ 本地回退到 ``RUNNING``、该修订重新打开，补报后可再封；
+        - 没有样本（``REVISION_HAS_NO_SAMPLES``）→ 同样回退到 ``RUNNING``，补样本后重封；
         - 该修订已是另一个终态（``TERMINAL_STATE_CONFLICT``）→ 本地采纳服务端的终态，不再持有自己的；
-        - 相反终态的封口正在进行（``SEAL_IN_PROGRESS``）→ 可重试，本地状态不变。
+        - 5xx / 结果未知 → 本地状态不动，记录保留并按同一修订重放。
 
         跨进程续传见 :func:`swanlab.create_eval` 的"续传与恢复语义"：新修订要报齐全量指标。
+        要出更高修订，可调用 :meth:`reopen_revision` 把状态带回 ``RUNNING`` 后继续写样本。
         """
         if status not in (FINISHED, FAILED):
             raise ValueError(f"status must be {FINISHED} or {FAILED}, got {status!r}")
@@ -426,13 +395,11 @@ class EvalRun:
             if self._state == status:
                 return
             raise RuntimeError(f"evaluation already finished as {self._state}, cannot become {status}")
-        # 封口必须封**已经承载数据的那一个修订**。
-        # 曾经这里调用 `_open_revision()`：如果一次 log() 刚好收尾了上一个修订，它会另开一个新修订，
-        # 于是"样本在修订 N、封口却标记 N+1 已完成"——而 House 的读侧只认最新已完成修订，
-        # 结果是 summary 永远为空（2026-12-08 由 Cindy 在库里比对定位）。
-        revision = self._current_revision or self._open_revision()
+        # 封口必须封**已经承载数据的那一个修订**：有打开的修订就复用它，否则（例如零样本的
+        # FAILED）才新开一个；不能另开 N+1 去封 N 里的样本。
+        revision = self._current_revision if self._revision_open else self._open_revision()
         # 先入队再改本地终态：写入失败时对象不能停在一个"服务端永远不会知道"的终态上。
-        self._queue.enqueue("finish", revision, {"status": status, "complete": True})
+        self._queue.enqueue("finish", revision, {"status": status, "complete": True, **self._house_scope()})
         self._state = status
         self._revision_open = False
 
@@ -475,15 +442,32 @@ class EvalRun:
         return dropped
 
     def reopen_revision(self) -> int:
-        """为该修订已收尾的情形打开一个更高的修订，并返回它的编号。"""
+        """结束当前修订并打开更高的修订，返回新修订号。
+
+        用于 rev N 已封口（``FINISHED``/``FAILED``）或 ``REVISION_CLOSED`` 之后继续写：
+        本地状态回到 ``RUNNING``，后续 ``log_sample`` 落在 N+1，再由 ``finish`` 封口。
+        House 对更高修订写入/封口会把整条评估带回 ``RUNNING``。
+        """
+        self._state = RUNNING
         self._revision_open = False
         return self._open_revision()
 
-    #: 这些拒绝说明"这条记录本身永远不会成功"：内容不变，重放多少次都是同一个答复。
+    #: 按记录类型区分"这条记录本身永远不会成功"的业务拒绝：内容不变，重放多少次都是同一个答复。
     #: 留在队首会把它后面的记录（包括用来补数据的那条）全部挡住，所以让它出队；拒绝照样抛给调用方。
-    #: 只对 ``finish`` 生效——这两个码只可能来自封口；出现在别的记录上说明我们对协议的理解有偏差，
-    #: 那时宁可把记录留住、让错误暴露，也不要凭一个不该出现的码删掉数据。
-    DEAD_REJECTIONS = (EvalErrorCode.METRIC_NOT_REPORTED, EvalErrorCode.TERMINAL_STATE_CONFLICT)
+    #: 声明缺失/不一致（``EVAL_NOT_DECLARED``/``DECLARATION_MISMATCH``）是整条评估的配置问题，
+    #: 不属于某条样本自身的内容错误，保留记录让错误保持可见。
+    DEAD_REJECTIONS = {
+        "sample": (
+            EvalErrorCode.INVALID_SAMPLE,
+            EvalErrorCode.OUTPUT_TOO_LONG,
+            EvalErrorCode.METRIC_NOT_DECLARED,
+        ),
+        "finish": (
+            EvalErrorCode.METRIC_NOT_REPORTED,
+            EvalErrorCode.REVISION_HAS_NO_SAMPLES,
+            EvalErrorCode.TERMINAL_STATE_CONFLICT,
+        ),
+    }
 
     def flush(self) -> int:
         """按序重放队列，返回成功发送的条数。
@@ -497,12 +481,18 @@ class EvalRun:
             nonlocal sent
             method = {
                 "create": self._transport.create,
-                "summary": self._transport.log_summary,
                 "sample": self._transport.log_sample,
                 "finish": self._transport.finish,
             }[record.kind]
+            payload = record.to_payload()
+            if record.kind in ("sample", "finish"):
+                # 旧版本地队列可能没有直写 House 的字段：用对象当前的身份补齐，避免发空 projectId。
+                if not payload.get("project_id"):
+                    payload["project_id"] = self.project_id
+                if not payload.get("dataset_version_id"):
+                    payload["dataset_version_id"] = self.manifest_digest
             try:
-                method(record.to_payload())
+                method(payload)
                 if record.kind == "finish":
                     # 重放成功 = 服务端确已封口：把状态对齐到这条记录（重启后 local 可能是 RUNNING）
                     status = record.payload.get("status")
@@ -521,13 +511,23 @@ class EvalRun:
                     # 服务端说这个修订已经是另一个终态：本地不能继续持有自己的那个。按服务端的
                     # currentStatus 校正（"哪个终态生效"是服务端的事实，不是本地那句 finish()）。
                     self._adopt_server_terminal_state(record.revision, rejection.current_status)
-                if rejection.code is EvalErrorCode.METRIC_NOT_REPORTED and record.kind == "finish":
-                    # 封口因为"缺指标"被拒 = **这个修订没有封上**。本地要一起回退：状态回到 RUNNING、
-                    # 修订重新打开，补报落回同一个修订；否则对象会停在 FINISHED（连补报都发不出去），
-                    # 或者补报开一个新修订、新修订只带着补报的那一个指标，同样封不上。
+                if (
+                    rejection.code in (EvalErrorCode.METRIC_NOT_REPORTED, EvalErrorCode.REVISION_HAS_NO_SAMPLES)
+                    and record.kind == "finish"
+                ):
+                    # 封口因为"缺指标"/"没有样本"被拒 = **这个修订没有封上**。本地要一起回退：
+                    # 状态回到 RUNNING、修订重新打开，补报落回同一个修订；否则对象会停在 FINISHED
+                    # （连补报都发不出去），或者补报开一个新修订、新修订只带着补报的数据，同样封不上。
                     self._undo_rejected_seal(record.revision)
+                if record.kind == "sample" and self._is_dead_rejection(record, rejection):
+                    # 这条样本被 House 确定拒绝且已出队；本地不能再把它的标识占住，
+                    # 否则调用方修正内容后连重试入口都没有。
+                    sample_id = record.payload.get("sample_id")
+                    metric = record.payload.get("metric")
+                    if isinstance(sample_id, str) and isinstance(metric, str):
+                        self._samples.discard(metric, sample_id, record.revision)
                 raise rejection
-            # 其它异常（例如路由尚未实现）是配置/编程错误，必须让调用方看见，
+            # 其它异常（例如配置缺失、未知错误）是配置/编程错误，必须让调用方看见，
             # 不能被"0 条已发送"悄悄吞掉；此时记录同样保留在盘上。
             sent += 1
             return True
@@ -536,7 +536,7 @@ class EvalRun:
         return sent
 
     def _is_dead_rejection(self, record: Any, exc: BaseException) -> bool:
-        return record.kind == "finish" and isinstance(exc, EvalServerRejection) and exc.code in self.DEAD_REJECTIONS
+        return isinstance(exc, EvalServerRejection) and exc.code in self.DEAD_REJECTIONS.get(record.kind, ())
 
     def _undo_rejected_seal(self, revision: int) -> None:
         """撤销一次被服务端拒绝的封口：状态回到 ``RUNNING``，并把这个修订重新打开。
