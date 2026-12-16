@@ -322,8 +322,9 @@ class EvalRun:
 
         ``media`` 可选地携带图片证据，按角色分组：``{"input": [...], "output": [...],
         "reason": [...]}``。每项可以是本地路径、bytes 或二进制文件对象；仅支持 png/jpeg/webp，
-        每个字段最多 8 张、单张最多 10MB。文件在调用点校验并快照到本地队列目录，上传发生在
-        ``flush()``；预签名 URL/表单字段不落盘，样本只引用上传成功后的对象 key。
+        每个字段最多 8 张、单张最多 10MB；可选文件名按 UTF-8 ≤256 字节且不含控制字符，宽高
+        范围 1..100000。文件在调用点校验并快照到本地队列目录，上传发生在 ``flush()``；
+        预签名 URL/表单字段不落盘，样本只引用上传成功后的对象 key。
         """
         self._ensure_running("log_sample")
         resolved_metric = self._resolve_metric(metric)
@@ -479,6 +480,8 @@ class EvalRun:
             EvalErrorCode.INVALID_SAMPLE,
             EvalErrorCode.OUTPUT_TOO_LONG,
             EvalErrorCode.METRIC_NOT_DECLARED,
+            EvalErrorCode.INVALID_MEDIA,
+            EvalErrorCode.MEDIA_OBJECT_INVALID,
         ),
         "finish": (
             EvalErrorCode.METRIC_NOT_REPORTED,

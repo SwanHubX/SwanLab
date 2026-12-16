@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import pathlib
 import struct
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -17,6 +18,8 @@ from typing import Any, Optional
 MEDIA_ROLES = ("input", "output", "reason")
 MAX_MEDIA_PER_FIELD = 8
 MAX_MEDIA_BYTES = 10 * 1024 * 1024
+MAX_MEDIA_NAME_BYTES = 256
+MAX_MEDIA_DIMENSION = 100000
 ALLOWED_MIME_TYPES = ("image/png", "image/jpeg", "image/webp")
 _MIME_EXTENSIONS = {
     "image/png": "png",
@@ -140,20 +143,17 @@ def _read_source(source: Any, *, role: str, index: int) -> tuple[bytes, Optional
     elif isinstance(source, (str, os.PathLike)):
         path = pathlib.Path(source)
         name = path.name or None
+        _validate_media_name(name, role=role, index=index)
         with path.open("rb") as handle:
-            data = handle.read(MAX_MEDIA_BYTES + 1)
+            data = _read_limited(handle, role=role, index=index)
     elif hasattr(source, "read"):
         raw_name = getattr(source, "name", None)
         if isinstance(raw_name, os.PathLike):
             raw_name = os.fspath(raw_name)
         if isinstance(raw_name, str) and raw_name:
             name = os.path.basename(raw_name) or None
-        chunk = source.read(MAX_MEDIA_BYTES + 1)
-        if isinstance(chunk, str):
-            raise TypeError(f"media[{role!r}][{index}] file object returned str; open it in binary mode")
-        if chunk is None:
-            raise TypeError(f"media[{role!r}][{index}] file object returned None from read()")
-        data = bytes(chunk)
+        _validate_media_name(name, role=role, index=index)
+        data = _read_limited(source, role=role, index=index)
     else:
         raise TypeError(
             f"media[{role!r}][{index}] must be a path, bytes, or a binary file object, got {type(source).__name__}"
@@ -165,15 +165,56 @@ def _read_source(source: Any, *, role: str, index: int) -> tuple[bytes, Optional
     return data, name
 
 
+def _validate_media_name(name: Optional[str], *, role: str, index: int) -> None:
+    """镜像 House 的可选 ``name`` 规则：UTF-8 ≤256 字节且无控制字符。"""
+    if name is None:
+        return
+    try:
+        encoded = name.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"media[{role!r}][{index}] name is not valid UTF-8 text") from exc
+    if len(encoded) > MAX_MEDIA_NAME_BYTES:
+        raise ValueError(
+            f"media[{role!r}][{index}] name is {len(encoded)} UTF-8 bytes; the limit is {MAX_MEDIA_NAME_BYTES} bytes"
+        )
+    if any(unicodedata.category(char) == "Cc" for char in name):
+        raise ValueError(f"media[{role!r}][{index}] name must not contain control characters")
+
+
+def _read_limited(handle: Any, *, role: str, index: int) -> bytes:
+    """从普通文件或短读流累积读取到 EOF，最多读 ``MAX_MEDIA_BYTES + 1`` 字节。"""
+    chunks: list[bytes] = []
+    total = 0
+    while total <= MAX_MEDIA_BYTES:
+        chunk = handle.read(MAX_MEDIA_BYTES + 1 - total)
+        if isinstance(chunk, str):
+            raise TypeError(f"media[{role!r}][{index}] file object returned str; open it in binary mode")
+        if chunk is None:
+            raise TypeError(f"media[{role!r}][{index}] file object returned None from read()")
+        if not chunk:
+            break
+        data_chunk = bytes(chunk)
+        chunks.append(data_chunk)
+        total += len(data_chunk)
+    return b"".join(chunks)
+
+
 def _write_spool_file(media_dir: pathlib.Path, payload: bytes, extension: str) -> pathlib.Path:
     media_dir.mkdir(parents=True, exist_ok=True)
     final = media_dir / f"{uuid.uuid4().hex}.{extension}"
     tmp = final.with_suffix(final.suffix + ".tmp")
-    with tmp.open("wb") as handle:
-        handle.write(payload)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, final)
+    try:
+        with tmp.open("wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, final)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
     return final
 
 
@@ -206,6 +247,15 @@ def prepare_media(
                         f"media[{role!r}][{index}] is not a supported image: only png, jpeg and webp are allowed"
                     )
                 width, height = read_image_dimensions(data, mime_type)
+                if (
+                    width is not None
+                    and height is not None
+                    and (not (1 <= width <= MAX_MEDIA_DIMENSION) or not (1 <= height <= MAX_MEDIA_DIMENSION))
+                ):
+                    raise ValueError(
+                        f"media[{role!r}][{index}] dimensions {width}x{height} are outside "
+                        f"1..{MAX_MEDIA_DIMENSION} pixels"
+                    )
                 staged_path = _write_spool_file(media_dir, data, _MIME_EXTENSIONS[mime_type])
                 staged.append(staged_path)
                 item: dict[str, Any] = {
@@ -294,7 +344,9 @@ def house_media_payload(media: Optional[Mapping[str, Any]]) -> Optional[dict[str
 
 __all__ = [
     "ALLOWED_MIME_TYPES",
+    "MAX_MEDIA_DIMENSION",
     "MAX_MEDIA_BYTES",
+    "MAX_MEDIA_NAME_BYTES",
     "MAX_MEDIA_PER_FIELD",
     "MEDIA_ROLES",
     "detect_image_mime",

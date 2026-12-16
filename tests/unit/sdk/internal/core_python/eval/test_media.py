@@ -12,6 +12,8 @@ import pytest
 from swanlab.sdk.internal.core_python.eval.errors import EvalErrorCode, EvalServerRejection
 from swanlab.sdk.internal.core_python.eval.media import (
     MAX_MEDIA_BYTES,
+    MAX_MEDIA_DIMENSION,
+    MAX_MEDIA_NAME_BYTES,
     MAX_MEDIA_PER_FIELD,
     detect_image_mime,
     prepare_media,
@@ -52,6 +54,12 @@ def webp_vp8x_bytes(width: int = 120, height: int = 80) -> bytes:
         + (width - 1).to_bytes(3, "little")
         + (height - 1).to_bytes(3, "little")
     )
+
+
+class _NamedBytesIO(io.BytesIO):
+    def __init__(self, data: bytes, name: str) -> None:
+        super().__init__(data)
+        self.name = name
 
 
 class TestImageValidation:
@@ -120,6 +128,85 @@ class TestImageValidation:
         with pytest.raises(ValueError):
             prepare_media({"input": [png_bytes(), b"GIF89a"]}, state_dir=state, eval_id="b" * 32)
         media_dir = state / "media" / ("b" * 32)
+        assert not media_dir.exists() or not list(media_dir.iterdir())
+
+    def test_name_and_dimension_limits_match_house(self, tmp_path: Path) -> None:
+        state = tmp_path / "state"
+        max_name = "a" * (MAX_MEDIA_NAME_BYTES - 4) + ".png"
+        prepared = prepare_media(
+            {"input": [_NamedBytesIO(png_bytes(MAX_MEDIA_DIMENSION, 1), max_name)]},
+            state_dir=state,
+            eval_id="1" * 32,
+        )
+        assert prepared is not None
+        assert prepared["input"][0]["name"] == max_name
+        assert (prepared["input"][0]["width"], prepared["input"][0]["height"]) == (MAX_MEDIA_DIMENSION, 1)
+
+        with pytest.raises(ValueError, match="257 UTF-8 bytes"):
+            prepare_media(
+                {"input": [_NamedBytesIO(png_bytes(), "a" * (MAX_MEDIA_NAME_BYTES - 3) + ".png")]},
+                state_dir=state,
+                eval_id="2" * 32,
+            )
+        with pytest.raises(ValueError, match="limit is 256 bytes"):
+            prepare_media(
+                {"input": [_NamedBytesIO(png_bytes(), "图" * 86)]},
+                state_dir=state,
+                eval_id="3" * 32,
+            )
+        with pytest.raises(ValueError, match="control characters"):
+            prepare_media(
+                {"input": [_NamedBytesIO(png_bytes(), "bad\x01.png")]},
+                state_dir=state,
+                eval_id="4" * 32,
+            )
+        with pytest.raises(ValueError, match=f"1..{MAX_MEDIA_DIMENSION}"):
+            prepare_media({"input": [png_bytes(MAX_MEDIA_DIMENSION + 1, 1)]}, state_dir=state, eval_id="5" * 32)
+
+    def test_log_sample_rejects_house_invalid_media_before_queueing(self, tmp_path: Path) -> None:
+        run = make_run(tmp_path)
+        invalid_cases = [
+            (_NamedBytesIO(png_bytes(), "a" * 304), "limit is 256 bytes"),
+            (_NamedBytesIO(png_bytes(), "bad\x01.png"), "control characters"),
+            (png_bytes(100001, 1), f"1..{MAX_MEDIA_DIMENSION}"),
+        ]
+        for item, expected in invalid_cases:
+            with pytest.raises(ValueError, match=expected):
+                run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [item]})
+            assert [record.kind for record in run._queue.pending()] == ["create"]
+        assert run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes()]}) == 1
+
+    def test_short_read_file_object_is_read_to_eof(self, tmp_path: Path) -> None:
+        class _ShortReader:
+            def __init__(self, data: bytes) -> None:
+                self._buffer = io.BytesIO(data)
+                self.name = "short.png"
+
+            def read(self, size: int = -1) -> bytes:
+                limit = 3 if size < 0 else min(size, 3)
+                return self._buffer.read(limit)
+
+        original = png_bytes(32, 16)
+        prepared = prepare_media(
+            {"input": [_ShortReader(original)]},
+            state_dir=tmp_path / "state",
+            eval_id="6" * 32,
+        )
+        assert prepared is not None
+        staged = tmp_path / "state" / prepared["input"][0]["local_file"]
+        assert staged.read_bytes() == original
+
+    def test_failed_spool_replace_removes_tmp_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        import swanlab.sdk.internal.core_python.eval.media as media_module
+
+        def fail_replace(src: Any, dst: Any) -> None:
+            raise OSError("replace failed")
+
+        monkeypatch.setattr(media_module.os, "replace", fail_replace)
+        state = tmp_path / "state"
+        with pytest.raises(OSError, match="replace failed"):
+            prepare_media({"input": [png_bytes()]}, state_dir=state, eval_id="7" * 32)
+        media_dir = state / "media" / ("7" * 32)
         assert not media_dir.exists() or not list(media_dir.iterdir())
 
 
@@ -262,6 +349,73 @@ def test_dead_sample_rejection_cleans_staged_media_and_releases_the_id(tmp_path:
     assert run.log_sample(sample_id="q_1", value=1.0, judged="correct") == 1
     media_dir = tmp_path / "media" / run.eval_id
     assert not media_dir.exists() or not list(media_dir.iterdir())
+
+
+@pytest.mark.parametrize("code", [EvalErrorCode.INVALID_MEDIA, EvalErrorCode.MEDIA_OBJECT_INVALID])
+def test_media_dead_sample_rejection_releases_id_and_can_be_resubmitted(tmp_path: Path, code: EvalErrorCode) -> None:
+    class _RejectOnce(RecordingTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.rejected = False
+
+        def log_sample(self, payload: dict[str, Any]) -> None:
+            if not self.rejected:
+                self.rejected = True
+                raise EvalServerRejection(code, sample_id="q_1", message=f"{code.value} q_1")
+            super().log_sample(payload)
+
+    transport = _RejectOnce()
+    run = make_run(tmp_path, transport)
+    run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes()]})
+    with pytest.raises(EvalServerRejection) as excinfo:
+        run.flush()
+    assert excinfo.value.code is code
+    assert excinfo.value.retryable is False
+    assert excinfo.value.sample_id == "q_1"
+    assert run._queue.pending() == []
+    media_dir = tmp_path / "media" / run.eval_id
+    assert not media_dir.exists() or not list(media_dir.iterdir())
+
+    run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes(8, 8)]})
+    run.finish()
+    assert run.flush() == 2
+    assert run._queue.pending() == []
+
+
+def test_media_storage_unavailable_keeps_uploaded_key_and_retries_without_reupload(tmp_path: Path) -> None:
+    class _StorageBusyOnce(RecordingTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failed = False
+
+        def log_sample(self, payload: dict[str, Any]) -> None:
+            if not self.failed:
+                self.failed = True
+                raise EvalServerRejection(
+                    EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE,
+                    sample_id="q_1",
+                    message="object storage unavailable",
+                )
+            super().log_sample(payload)
+
+    transport = _StorageBusyOnce()
+    run = make_run(tmp_path, transport)
+    run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes()]})
+    with pytest.raises(EvalServerRejection) as excinfo:
+        run.flush()
+    assert excinfo.value.code is EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE
+    assert excinfo.value.retryable is True
+    pending = run._queue.pending()
+    assert [record.kind for record in pending] == ["sample"]
+    assert pending[0].payload["media"]["input"][0]["key"]
+    uploads_before = sum(1 for name, _ in transport.calls if name == "upload_media")
+    assert uploads_before == 1
+    media_dir = tmp_path / "media" / run.eval_id
+    assert not media_dir.exists() or not list(media_dir.iterdir())
+
+    assert run.flush() == 1
+    assert sum(1 for name, _ in transport.calls if name == "upload_media") == uploads_before
+    assert run._queue.pending() == []
 
 
 def test_sample_id_retry_after_invalid_media_can_be_logged_cleanly(tmp_path: Path) -> None:

@@ -63,6 +63,20 @@ def _error_detail(response: Any) -> str:
     return code if isinstance(code, str) else ""
 
 
+def _media_sample_id(body: dict[str, Any], fallback: Optional[str]) -> Optional[str]:
+    for key in ("sample", "sampleId"):
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return fallback
+
+
+def _with_sample_id(message: str, sample_id: Optional[str]) -> str:
+    if sample_id and sample_id not in message:
+        return f"{message} (sampleId={sample_id})"
+    return message
+
+
 class HttpEvalTransport:
     """把队列记录发到 Server（create）与 House（samples / finish）的评测路由。
 
@@ -158,7 +172,7 @@ class HttpEvalTransport:
             timeout=self._timeout,
         )
 
-    def _handle(self, response: Any) -> dict[str, Any]:
+    def _handle(self, response: Any, *, sample_id: Optional[str] = None) -> dict[str, Any]:
         """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。"""
         if 200 <= response.status_code < 300:
             try:
@@ -223,10 +237,31 @@ class HttpEvalTransport:
             raise EvalServerRejection(EvalErrorCode.OUTPUT_TOO_LONG, message=message)
         if response.status_code == 400 and EvalErrorCode.INVALID_SAMPLE in matching:
             raise EvalServerRejection(EvalErrorCode.INVALID_SAMPLE, message=message)
+        if response.status_code == 400 and EvalErrorCode.INVALID_MEDIA in matching:
+            resolved_sample_id = _media_sample_id(body, sample_id)
+            raise EvalServerRejection(
+                EvalErrorCode.INVALID_MEDIA,
+                sample_id=resolved_sample_id,
+                message=_with_sample_id(message, resolved_sample_id),
+            )
+        if response.status_code == 400 and EvalErrorCode.MEDIA_OBJECT_INVALID in matching:
+            resolved_sample_id = _media_sample_id(body, sample_id)
+            raise EvalServerRejection(
+                EvalErrorCode.MEDIA_OBJECT_INVALID,
+                sample_id=resolved_sample_id,
+                message=_with_sample_id(message, resolved_sample_id),
+            )
         if response.status_code == 404 and EvalErrorCode.EVAL_NOT_DECLARED in matching:
             raise EvalServerRejection(EvalErrorCode.EVAL_NOT_DECLARED, message=message)
         if response.status_code == 503 and EvalErrorCode.EVAL_BUSY in matching:
             raise EvalServerRejection(EvalErrorCode.EVAL_BUSY, message=message)
+        if response.status_code == 503 and EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE in matching:
+            resolved_sample_id = _media_sample_id(body, sample_id)
+            raise EvalServerRejection(
+                EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE,
+                sample_id=resolved_sample_id,
+                message=_with_sample_id(message, resolved_sample_id),
+            )
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
@@ -450,7 +485,7 @@ class HttpEvalTransport:
             "samples": [sample],
         }
         url = self._house_eval_path(payload["eval_id"], "samples")
-        self._handle(self._post(url, body))
+        self._handle(self._post(url, body), sample_id=payload.get("sample_id"))
 
     def finish(self, payload: dict[str, Any]) -> None:
         project_id, version_id = self._write_scope(payload)

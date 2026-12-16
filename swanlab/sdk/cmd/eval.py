@@ -104,7 +104,8 @@ def create_eval(
       状态回到 ``RUNNING``，下一批样本进入 N+1。
 
     **图片证据（VLM）示例**：``log_sample(media=...)`` 的 ``input`` / ``output`` / ``reason``
-    每个字段接受本地路径、bytes 或二进制文件对象（最多 8 张，单张 ≤10MB，仅 png/jpeg/webp）。
+    每个字段接受本地路径、bytes 或二进制文件对象（最多 8 张，单张 ≤10MB，仅 png/jpeg/webp；
+    可选文件名按 UTF-8 ≤256 字节且不含控制字符，宽高范围 1..100000）。
     图片先快照到本地队列；``flush()`` 时先领取 Server 的预签名 POST policy 上传，成功后才把
     服务端生成的 key 写进样本引用。预签名 URL 与表单字段不落盘：
 

@@ -565,6 +565,68 @@ def test_eval_busy_503_is_typed_and_retryable():
     assert excinfo.value.retryable is True
 
 
+def test_media_rejections_are_typed_and_carry_the_sample_id():
+    session = FakeSession(
+        [
+            FakeResponse(
+                400,
+                {
+                    "error": "INVALID_MEDIA",
+                    "message": "name exceeds 256 bytes",
+                    "sample": "q_001",
+                    "field": "input",
+                    "index": 0,
+                },
+            ),
+            FakeResponse(
+                400,
+                {
+                    "code": "MEDIA_OBJECT_INVALID",
+                    "error": "MEDIA_OBJECT_INVALID",
+                    "message": "object not found",
+                    "sample": "q_001",
+                    "field": "input",
+                    "index": 0,
+                    "key": "eval-media/proj_cuid_1/eval/q.png",
+                },
+            ),
+            FakeResponse(
+                503,
+                {
+                    "code": "MEDIA_STORAGE_UNAVAILABLE",
+                    "error": "MEDIA_STORAGE_UNAVAILABLE",
+                    "message": "object storage unavailable",
+                },
+            ),
+        ]
+    )
+
+    sample = sample_payload(media={"input": []})
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample)
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.INVALID_MEDIA
+    assert rejection.retryable is False
+    assert rejection.sample_id == "q_001"
+    assert "INVALID_MEDIA" in str(rejection) and "q_001" in str(rejection)
+
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample)
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.MEDIA_OBJECT_INVALID
+    assert rejection.retryable is False
+    assert rejection.sample_id == "q_001"
+    assert "MEDIA_OBJECT_INVALID" in str(rejection) and "q_001" in str(rejection)
+
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).log_sample(sample)
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE
+    assert rejection.retryable is True
+    assert rejection.sample_id == "q_001"
+    assert "MEDIA_STORAGE_UNAVAILABLE" in str(rejection)
+
+
 # --------------------------------------------------------------------------- error translation
 
 
