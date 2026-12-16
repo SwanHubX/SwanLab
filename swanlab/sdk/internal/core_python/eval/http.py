@@ -27,10 +27,12 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from requests import Session
+from requests.exceptions import RequestException
 
 from swanlab.exceptions import ApiError
 
-from .errors import EvalErrorCode, EvalServerRejection
+from .errors import EvalErrorCode, EvalMediaUploadError, EvalServerRejection
+from .media import ALLOWED_MIME_TYPES, MAX_MEDIA_BYTES, house_media_payload
 
 #: ``output``/``reason`` 的单字段上限。:meth:`EvalRun.log_sample` 已经在调用点拒绝超长文本；
 #: 这里只是传输层不再裁切的说明位（House 写侧同样会拒绝 ``OUTPUT_TOO_LONG``）。
@@ -42,6 +44,37 @@ def _strict_int(value: Any) -> Optional[int]:
     if isinstance(value, int) and not isinstance(value, bool):
         return value
     return None
+
+
+def _error_detail(response: Any) -> str:
+    """提取业务错误码与文案用于上传诊断；不参与业务码分类。"""
+    try:
+        body = response.json() or {}
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    code = body.get("code") or body.get("error")
+    message = body.get("message")
+    if isinstance(message, str) and message:
+        if isinstance(code, str) and code and code not in message:
+            return f"{code}: {message}"
+        return message
+    return code if isinstance(code, str) else ""
+
+
+def _media_sample_id(body: dict[str, Any], fallback: Optional[str]) -> Optional[str]:
+    for key in ("sample", "sampleId"):
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return fallback
+
+
+def _with_sample_id(message: str, sample_id: Optional[str]) -> str:
+    if sample_id and sample_id not in message:
+        return f"{message} (sampleId={sample_id})"
+    return message
 
 
 class HttpEvalTransport:
@@ -69,6 +102,7 @@ class HttpEvalTransport:
         timeout: float = 30.0,
         headers: Optional[dict[str, str]] = None,
         client: Any = None,
+        storage_session: Any = None,
     ) -> None:
         if client is None and (session is None or not base_url):
             raise ValueError("HttpEvalTransport needs either a client= or a session= with base_url=")
@@ -83,6 +117,9 @@ class HttpEvalTransport:
         self._headers = dict(headers or {})
         #: create 需要的、队列记录里没有的运行时上下文由调用方补齐
         self._created: set[str] = set()
+        #: 表单上传到对象存储时使用独立会话，不把 SDK 登录 Cookie 带给存储域；
+        #: 每次上传仍从 Server 重新领取一次性 POST policy。
+        self._storage_session = storage_session or Session()
 
     @classmethod
     def from_client(cls, client: Any, *, username: str, project: str, timeout: float = 30.0) -> "HttpEvalTransport":
@@ -135,7 +172,7 @@ class HttpEvalTransport:
             timeout=self._timeout,
         )
 
-    def _handle(self, response: Any) -> dict[str, Any]:
+    def _handle(self, response: Any, *, sample_id: Optional[str] = None) -> dict[str, Any]:
         """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。"""
         if 200 <= response.status_code < 300:
             try:
@@ -200,10 +237,31 @@ class HttpEvalTransport:
             raise EvalServerRejection(EvalErrorCode.OUTPUT_TOO_LONG, message=message)
         if response.status_code == 400 and EvalErrorCode.INVALID_SAMPLE in matching:
             raise EvalServerRejection(EvalErrorCode.INVALID_SAMPLE, message=message)
+        if response.status_code == 400 and EvalErrorCode.INVALID_MEDIA in matching:
+            resolved_sample_id = _media_sample_id(body, sample_id)
+            raise EvalServerRejection(
+                EvalErrorCode.INVALID_MEDIA,
+                sample_id=resolved_sample_id,
+                message=_with_sample_id(message, resolved_sample_id),
+            )
+        if response.status_code == 400 and EvalErrorCode.MEDIA_OBJECT_INVALID in matching:
+            resolved_sample_id = _media_sample_id(body, sample_id)
+            raise EvalServerRejection(
+                EvalErrorCode.MEDIA_OBJECT_INVALID,
+                sample_id=resolved_sample_id,
+                message=_with_sample_id(message, resolved_sample_id),
+            )
         if response.status_code == 404 and EvalErrorCode.EVAL_NOT_DECLARED in matching:
             raise EvalServerRejection(EvalErrorCode.EVAL_NOT_DECLARED, message=message)
         if response.status_code == 503 and EvalErrorCode.EVAL_BUSY in matching:
             raise EvalServerRejection(EvalErrorCode.EVAL_BUSY, message=message)
+        if response.status_code == 503 and EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE in matching:
+            resolved_sample_id = _media_sample_id(body, sample_id)
+            raise EvalServerRejection(
+                EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE,
+                sample_id=resolved_sample_id,
+                message=_with_sample_id(message, resolved_sample_id),
+            )
         if response.status_code == 409 and matching:
             # 多个码时按"最不可恢复"的那个抛：声明写死 / 内容冲突 > 需要换号 > 需要重同步。
             for preferred in (
@@ -325,6 +383,77 @@ class HttpEvalTransport:
         self._handle(self._post(url, body))
         self._created.add(eval_id)
 
+    def upload_media(self, payload: dict[str, Any]) -> str:
+        """领取 Server 的预签名 POST policy 并表单上传；返回服务端生成的对象 key。"""
+        project_id = payload.get("project_id")
+        eval_id = payload.get("eval_id")
+        mime_type = payload.get("mime_type")
+        size = payload.get("size")
+        data = payload.get("data")
+        if not isinstance(project_id, str) or not project_id:
+            raise ValueError("media upload needs project_id")
+        if not isinstance(eval_id, str) or not eval_id:
+            raise ValueError("media upload needs eval_id")
+        if not isinstance(mime_type, str) or not mime_type:
+            raise ValueError("media upload needs mime_type")
+        if mime_type not in ALLOWED_MIME_TYPES:
+            raise ValueError(f"unsupported media mimeType {mime_type!r}")
+        if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
+            raise ValueError("media upload needs a positive size")
+        if size > MAX_MEDIA_BYTES:
+            raise ValueError(f"media upload size {size} exceeds {MAX_MEDIA_BYTES} bytes")
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise ValueError("media upload needs bytes")
+        if len(data) != size:
+            raise ValueError(f"media upload size {size} does not match the {len(data)} bytes provided")
+        body: dict[str, Any] = {"mimeType": mime_type, "size": size}
+        path = f"projects/{self._username}/{self._project}/evals/{eval_id}/media/presign"
+        try:
+            raw_response = self._post(path, body)
+        except (RequestException, OSError) as exc:
+            raise EvalMediaUploadError("media presign request failed", retryable=True) from exc
+        if not 200 <= raw_response.status_code < 300:
+            detail = _error_detail(raw_response)
+            retryable = raw_response.status_code in (408, 429, 502, 503)
+            raise EvalMediaUploadError(
+                f"media presign failed: HTTP {raw_response.status_code} {detail}".rstrip(),
+                retryable=retryable,
+            )
+        try:
+            policy = raw_response.json() or {}
+        except ValueError as exc:
+            raise RuntimeError("media presign response is not valid JSON") from exc
+        if not isinstance(policy, dict):
+            raise RuntimeError("media presign response is not an object")
+        key = policy.get("key")
+        url = policy.get("url")
+        fields = policy.get("fields")
+        if not isinstance(key, str) or not key:
+            raise RuntimeError("media presign response is missing key")
+        if not isinstance(url, str) or not url:
+            raise RuntimeError("media presign response is missing url")
+        if not isinstance(fields, dict):
+            raise RuntimeError("media presign response is missing fields")
+        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime_type, "bin")
+        raw_name = payload.get("name")
+        filename = raw_name if isinstance(raw_name, str) and raw_name else f"image.{extension}"
+        try:
+            upload_response = self._storage_session.post(
+                url,
+                data=fields,
+                files={"file": (filename, bytes(data), mime_type)},
+                timeout=self._timeout,
+            )
+        except RequestException as exc:
+            raise EvalMediaUploadError("media upload failed before the storage replied", retryable=True) from exc
+        if not 200 <= upload_response.status_code < 300:
+            retryable = upload_response.status_code in (408, 429, 502, 503)
+            raise EvalMediaUploadError(
+                f"object storage rejected the upload: HTTP {upload_response.status_code}",
+                retryable=retryable,
+            )
+        return key
+
     def log_sample(self, payload: dict[str, Any]) -> None:
         # 直连 House 的 samples schema：`projectId`/`datasetVersionId`/`revision` 与
         # `samples[].sampleId|metric` 必填，`value`/`judged`/`output`/`reason` 可选。
@@ -346,6 +475,9 @@ class HttpEvalTransport:
             sample["output"] = payload["output"]
         if payload.get("reason") is not None:
             sample["reason"] = payload["reason"]
+        media = house_media_payload(payload.get("media"))
+        if media is not None:
+            sample["media"] = media
         body = {
             "projectId": project_id,
             "datasetVersionId": version_id,
@@ -353,7 +485,7 @@ class HttpEvalTransport:
             "samples": [sample],
         }
         url = self._house_eval_path(payload["eval_id"], "samples")
-        self._handle(self._post(url, body))
+        self._handle(self._post(url, body), sample_id=payload.get("sample_id"))
 
     def finish(self, payload: dict[str, Any]) -> None:
         project_id, version_id = self._write_scope(payload)
