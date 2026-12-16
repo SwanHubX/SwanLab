@@ -10,7 +10,6 @@ from __future__ import annotations
 import os
 import pathlib
 import struct
-import unicodedata
 import uuid
 from collections.abc import Mapping
 from typing import Any, Optional
@@ -177,7 +176,7 @@ def _validate_media_name(name: Optional[str], *, role: str, index: int) -> None:
         raise ValueError(
             f"media[{role!r}][{index}] name is {len(encoded)} UTF-8 bytes; the limit is {MAX_MEDIA_NAME_BYTES} bytes"
         )
-    if any(unicodedata.category(char) == "Cc" for char in name):
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in name):
         raise ValueError(f"media[{role!r}][{index}] name must not contain control characters")
 
 

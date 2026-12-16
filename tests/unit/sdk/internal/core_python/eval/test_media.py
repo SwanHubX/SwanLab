@@ -160,6 +160,16 @@ class TestImageValidation:
                 state_dir=state,
                 eval_id="4" * 32,
             )
+        with pytest.raises(ValueError, match="control characters"):
+            prepare_media(
+                {"input": [_NamedBytesIO(png_bytes(), "bad\x7f.png")]},
+                state_dir=state,
+                eval_id="4" * 32,
+            )
+        c1_name = _NamedBytesIO(png_bytes(), "c1\x85.png")
+        c1_prepared = prepare_media({"input": [c1_name]}, state_dir=state, eval_id="8" * 32)
+        assert c1_prepared is not None
+        assert c1_prepared["input"][0]["name"] == "c1\x85.png"
         with pytest.raises(ValueError, match=f"1..{MAX_MEDIA_DIMENSION}"):
             prepare_media({"input": [png_bytes(MAX_MEDIA_DIMENSION + 1, 1)]}, state_dir=state, eval_id="5" * 32)
 
