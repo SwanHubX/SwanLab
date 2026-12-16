@@ -29,6 +29,8 @@
                                      声明不一致（权威值在回包里）
      ``INVALID_SAMPLE`` /            样本内容被 House 拒绝（形状错误 / 超长文本）：
      ``OUTPUT_TOO_LONG``             调用方需修正该样本
+     ``EVAL_BUSY``                   House 没能取得该 eval 的写锁：可重试，记录保留，
+                                     稍后重放
      ``OUTCOME_UNKNOWN``             服务端回了 5xx 而正文里带着某个业务码：它没能确认
                                      这次操作的结果（可能已经生效），可重试、记录保留、
                                      本地状态不动
@@ -58,6 +60,7 @@ class EvalErrorCode(str, Enum):
     DECLARATION_MISMATCH = "DECLARATION_MISMATCH"
     INVALID_SAMPLE = "INVALID_SAMPLE"
     OUTPUT_TOO_LONG = "OUTPUT_TOO_LONG"
+    EVAL_BUSY = "EVAL_BUSY"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
