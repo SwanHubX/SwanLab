@@ -132,4 +132,12 @@ class EvalServerRejection(Exception):
         super().__init__(text)
 
 
-__all__ = ["EvalErrorCode", "EvalServerRejection"]
+class EvalMediaUploadError(Exception):
+    """图片证据上传失败；区分可重试的存储/网络失败与需要调用方排障的确定失败。"""
+
+    def __init__(self, message: str, *, retryable: bool = True) -> None:
+        self.retryable = retryable
+        super().__init__(message)
+
+
+__all__ = ["EvalErrorCode", "EvalServerRejection", "EvalMediaUploadError"]

@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 
 from swanlab.sdk.internal.core_python.eval import EvalErrorCode, EvalServerRejection
+from swanlab.sdk.internal.core_python.eval.errors import EvalMediaUploadError
 from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
 
 
@@ -820,6 +821,297 @@ def test_create_samples_finish_flow_through_a_local_fake_gateway_with_retry(tmp_
             "datasetVersionId": DATASET_VERSION_ID,
             "revision": 1,
             "status": "FINISHED",
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+class FakeStorageResponse:
+    def __init__(self, status_code=204):
+        self.status_code = status_code
+
+
+class FakeStorageSession:
+    def __init__(self, *responses):
+        self.calls: list[dict] = []
+        self._responses = list(responses or [FakeStorageResponse()])
+
+    def post(self, url, *, data, files, timeout):  # noqa: ANN001 - requests 的签名
+        self.calls.append({"url": url, "data": data, "files": files, "timeout": timeout})
+        return self._responses.pop(0) if self._responses else FakeStorageResponse()
+
+
+def test_upload_media_requests_a_post_policy_and_posts_the_form_unmodified():
+    policy = {
+        "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/server-generated.png",
+        "url": "https://storage.test/private-bucket",
+        "fields": {
+            "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/server-generated.png",
+            "Content-Type": "image/png",
+            "policy": "signed-policy",
+            "x-amz-signature": "sig",
+        },
+    }
+    gateway = FakeSession([FakeResponse(200, policy)])
+    storage = FakeStorageSession(FakeStorageResponse(204))
+    t = HttpEvalTransport(
+        gateway,
+        "http://localhost:8000/api",
+        username="alice",
+        project="mnist",
+        timeout=5,
+        storage_session=storage,
+    )
+    data = b"\x89PNG\r\n\x1a\n" + b"x" * 32
+    key = t.upload_media(
+        {
+            "project_id": PROJECT_ID,
+            "eval_id": EVAL_ID,
+            "mime_type": "image/png",
+            "size": len(data),
+            "name": "input.png",
+            "data": data,
+        }
+    )
+    assert key == policy["key"]
+    assert gateway.calls == [
+        (
+            f"http://localhost:8000/api/projects/alice/mnist/evals/{EVAL_ID}/media/presign",
+            {"mimeType": "image/png", "size": len(data)},
+        )
+    ]
+    assert len(storage.calls) == 1
+    assert storage.calls[0]["url"] == policy["url"]
+    assert storage.calls[0]["data"] == policy["fields"]  # 不改服务端固定的策略字段
+    assert storage.calls[0]["files"] == {"file": ("input.png", data, "image/png")}
+
+
+def test_upload_media_classifies_storage_failures_as_retryable_or_not():
+    policy = {
+        "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png",
+        "url": "https://storage.test/bucket",
+        "fields": {"key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png"},
+    }
+    request = {
+        "project_id": PROJECT_ID,
+        "eval_id": EVAL_ID,
+        "mime_type": "image/png",
+        "size": 8,
+        "data": b"\x89PNG\r\n\x1a\n",
+    }
+    for status, retryable in ((503, True), (400, False), (403, False)):
+        t = HttpEvalTransport(
+            FakeSession([FakeResponse(200, policy)]),
+            "http://localhost:8000/api",
+            username="alice",
+            project="mnist",
+            storage_session=FakeStorageSession(FakeStorageResponse(status)),
+        )
+        with pytest.raises(EvalMediaUploadError) as excinfo:
+            t.upload_media(request)
+        assert excinfo.value.retryable is retryable
+
+
+def test_presign_failures_are_classified_and_never_touch_storage():
+    request = {
+        "project_id": PROJECT_ID,
+        "eval_id": EVAL_ID,
+        "mime_type": "image/png",
+        "size": 8,
+        "data": b"\x89PNG\r\n\x1a\n",
+    }
+    for status, retryable in (
+        (400, False),
+        (401, False),
+        (403, False),
+        (404, False),
+        (501, False),
+        (408, True),
+        (429, True),
+        (502, True),
+        (503, True),
+    ):
+        storage = FakeStorageSession()
+        t = HttpEvalTransport(
+            FakeSession([FakeResponse(status, {"code": "MEDIA_UPLOAD_UNSUPPORTED", "message": "nope"})]),
+            "http://localhost:8000/api",
+            username="alice",
+            project="mnist",
+            storage_session=storage,
+        )
+        with pytest.raises(EvalMediaUploadError) as excinfo:
+            t.upload_media(request)
+        assert excinfo.value.retryable is retryable
+        assert storage.calls == []
+
+
+def test_sample_writes_only_house_media_refs_not_local_or_signed_data():
+    session = FakeSession([FakeResponse(200)])
+    media = {
+        "input": [
+            {
+                "local_file": f"media/{EVAL_ID}/local.png",
+                "mime_type": "image/png",
+                "size": 123,
+                "width": 32,
+                "height": 16,
+                "name": "input.png",
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png",
+                "url": "https://storage.test/signed",
+                "fields": {"policy": "signed"},
+            }
+        ],
+        "output": [],
+    }
+    transport(session).log_sample(sample_payload(media=media))
+    body = session.calls[0][1]
+    assert body["samples"][0]["media"] == {
+        "input": [
+            {
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png",
+                "mimeType": "image/png",
+                "width": 32,
+                "height": 16,
+                "name": "input.png",
+            }
+        ],
+        "output": [],
+    }
+    assert "local_file" not in str(body)
+    assert "signed" not in str(body)
+
+
+def test_sample_refuses_to_write_a_media_reference_before_upload():
+    session = FakeSession([FakeResponse(200)])
+    with pytest.raises(ValueError, match="no uploaded key"):
+        transport(session).log_sample(sample_payload(media={"input": [{"mime_type": "image/png"}]}))
+    assert session.calls == []
+
+
+def test_media_upload_real_session_policy_then_multipart_then_sample(tmp_path):
+    """真实 Session + 本地 HTTP：POST policy 表单上传成功后才写 House 引用；503 后重新领 policy。"""
+    import json as _json
+    import struct
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    from swanlab.sdk.internal.core_python.eval import EvalRun
+    from swanlab.sdk.internal.pkg.client.session import SessionWithRetry
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + struct.pack(">I", 13)
+        + b"IHDR"
+        + struct.pack(">IIBBBBB", 32, 16, 8, 2, 0, 0, 0)
+        + b"\x00\x00\x00\x00"
+    )
+    state = {"presigns": 0, "storage_fail_once": True}
+    requests_seen: list[tuple[str, bytes, dict]] = []
+    storage_forms: list[tuple[bytes, str]] = []
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_POST(self):  # noqa: N802 - http.server 的接口
+            length = int(self.headers.get("Content-Length", 0))
+            raw = self.rfile.read(length)
+            requests_seen.append((self.path, raw, dict(self.headers)))
+            if self.path == "/api/projects/alice/mnist/evals":
+                self._reply(201, {"evalId": EVAL_ID})
+                return
+            if self.path == f"/api/projects/alice/mnist/evals/{EVAL_ID}/media/presign":
+                state["presigns"] += 1
+                key = f"eval-media/{PROJECT_ID}/{EVAL_ID}/server-{state['presigns']}.png"
+                self._reply(
+                    200,
+                    {
+                        "key": key,
+                        "url": f"http://127.0.0.1:{self.server.server_port}/storage/private",
+                        "fields": {
+                            "key": key,
+                            "Content-Type": "image/png",
+                            "policy": "signed-policy",
+                        },
+                    },
+                )
+                return
+            if self.path == "/storage/private":
+                if state["storage_fail_once"]:
+                    state["storage_fail_once"] = False
+                    self._reply(503, {})
+                    return
+                storage_forms.append((raw, self.headers.get("Content-Type", "")))
+                self._reply(204, {})
+                return
+            if self.path == f"/api/house/eval/{EVAL_ID}/samples":
+                self._reply(200, {"accepted": 1})
+                return
+            self._reply(404, {})
+
+        def _reply(self, status, body):
+            payload = _json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if status != 204:
+                self.wfile.write(payload)
+
+        def log_message(self, format, *args):  # noqa: A002 - 静音
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), _Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = _ClientLike(SessionWithRetry(), base_url=f"http://127.0.0.1:{server.server_port}/api")
+        transport = HttpEvalTransport.from_client(client, username="alice", project="mnist", timeout=5)
+        run = EvalRun(
+            run_id="run_cuid",
+            step=1,
+            dataset="mnist",
+            dataset_version="v1",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            manifest_digest=DATASET_VERSION_ID,
+            project_id=PROJECT_ID,
+            eval_id=EVAL_ID,
+            state_dir=tmp_path,
+            transport=transport,
+        )
+        run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png]})
+        assert run.flush() == 1  # create 成功，存储 503 让 sample 留队
+        pending = run._queue.pending()
+        assert [r.kind for r in pending] == ["sample"]
+        assert "key" not in pending[0].payload["media"]["input"][0]
+        assert run.flush() == 1
+        assert run.pending == 0
+        assert state["presigns"] == 2  # 每次上传尝试都重新领取 policy
+        presign_bodies = [
+            _json.loads(raw) for path, raw, _ in requests_seen if path.endswith(f"/evals/{EVAL_ID}/media/presign")
+        ]
+        assert presign_bodies == [
+            {"mimeType": "image/png", "size": len(png)},
+            {"mimeType": "image/png", "size": len(png)},
+        ]
+        assert len(storage_forms) == 1
+        form_body, content_type = storage_forms[0]
+        assert content_type.startswith("multipart/form-data; boundary=")
+        assert b'name="policy"' in form_body and b"signed-policy" in form_body
+        assert b'name="Content-Type"' in form_body and b"image/png" in form_body
+        assert b'name="key"' in form_body
+        assert b"server-2.png" in form_body
+        assert b'name="file"' in form_body and png in form_body
+        sample_body = _json.loads(
+            [raw for path, raw, _ in requests_seen if path.endswith(f"/house/eval/{EVAL_ID}/samples")][0]
+        )
+        assert sample_body["samples"][0]["media"] == {
+            "input": [
+                {
+                    "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/server-2.png",
+                    "mimeType": "image/png",
+                    "width": 32,
+                    "height": 16,
+                }
+            ]
         }
     finally:
         server.shutdown()

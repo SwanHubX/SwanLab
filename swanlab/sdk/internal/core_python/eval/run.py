@@ -15,10 +15,17 @@ samples / finish 直连 House）。摘要、计数、覆盖全部由 House 从 s
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Optional, Union
 
-from .errors import EvalErrorCode, EvalServerRejection
+from .errors import EvalErrorCode, EvalMediaUploadError, EvalServerRejection
 from .ids import is_valid_eval_id, is_valid_manifest_digest, new_eval_id
+from .media import (
+    MEDIA_ROLES,
+    media_local_path,
+    prepare_media,
+    remove_staged_media,
+)
 from .queue import EvalQueue, QueueRecord
 from .refs import ensure_metric_id, ensure_scoring_rule_ref
 from .revisions import RevisionCounter
@@ -131,6 +138,7 @@ class EvalRun:
         import pathlib
 
         base = pathlib.Path(state_dir) if state_dir is not None else pathlib.Path(".swanlab/eval")
+        self._state_dir = base
         self._queue = EvalQueue(base / "queue", self.eval_id)
         self._revisions = RevisionCounter(base / "revisions" / f"{self.eval_id}.json", self.eval_id)
 
@@ -297,6 +305,7 @@ class EvalRun:
         judged: Optional[str] = None,
         output: Optional[str] = None,
         reason: Optional[str] = None,
+        media: Optional[Mapping[str, Any]] = None,
     ) -> int:
         """上报一条逐题结果，返回它所属的修订号。
 
@@ -310,6 +319,11 @@ class EvalRun:
         ``failed``            **不得有**   规则跑挂；带分数会让"规则自己否认的分数"进均值
         都没有                —          拒绝：既不贡献覆盖也不贡献判定
         ====================  =========  ==============================================
+
+        ``media`` 可选地携带图片证据，按角色分组：``{"input": [...], "output": [...],
+        "reason": [...]}``。每项可以是本地路径、bytes 或二进制文件对象；仅支持 png/jpeg/webp，
+        每个字段最多 8 张、单张最多 10MB。文件在调用点校验并快照到本地队列目录，上传发生在
+        ``flush()``；预签名 URL/表单字段不落盘，样本只引用上传成功后的对象 key。
         """
         self._ensure_running("log_sample")
         resolved_metric = self._resolve_metric(metric)
@@ -318,12 +332,11 @@ class EvalRun:
         # 先校验（不改集合）→ 入队 → 再登记：入队失败时本地状态不动，调用方原样重试不会被误报重复。
         prospective_revision = self._current_revision if self._revision_open else self._revisions.last_revision + 1
         self._samples.check(resolved_metric, sample_id, prospective_revision)
+        prepared_media = prepare_media(media, state_dir=self._state_dir, eval_id=self.eval_id)
         # 逐题判分不独立成修订：同一 rev 的样本共享修订号，由 finish() 封当前修订。
-        revision = self._open_revision()
-        self._queue.enqueue(
-            "sample",
-            revision,
-            {
+        try:
+            revision = self._open_revision()
+            payload: dict[str, Any] = {
                 "sample_id": sample_id,
                 "metric": resolved_metric,
                 "value": value,
@@ -331,8 +344,13 @@ class EvalRun:
                 "output": output,
                 "reason": reason,
                 **self._house_scope(),
-            },
-        )
+            }
+            if prepared_media is not None:
+                payload["media"] = prepared_media
+            self._queue.enqueue("sample", revision, payload)
+        except BaseException:
+            remove_staged_media(self._state_dir, prepared_media)
+            raise
         self._samples.adopt(resolved_metric, sample_id, revision)
         return revision
 
@@ -479,20 +497,24 @@ class EvalRun:
 
         def send(record) -> bool:  # noqa: ANN001
             nonlocal sent
-            method = {
-                "create": self._transport.create,
-                "sample": self._transport.log_sample,
-                "finish": self._transport.finish,
-            }[record.kind]
-            payload = record.to_payload()
             if record.kind in ("sample", "finish"):
                 # 旧版本地队列可能没有直写 House 的字段：用对象当前的身份补齐，避免发空 projectId。
-                if not payload.get("project_id"):
-                    payload["project_id"] = self.project_id
-                if not payload.get("dataset_version_id"):
-                    payload["dataset_version_id"] = self.manifest_digest
+                if not record.payload.get("project_id"):
+                    record.payload["project_id"] = self.project_id
+                if not record.payload.get("dataset_version_id"):
+                    record.payload["dataset_version_id"] = self.manifest_digest
             try:
+                if record.kind == "sample":
+                    self._upload_sample_media(record)
+                method = {
+                    "create": self._transport.create,
+                    "sample": self._transport.log_sample,
+                    "finish": self._transport.finish,
+                }[record.kind]
+                payload = record.to_payload()
                 method(payload)
+                if record.kind == "sample":
+                    remove_staged_media(self._state_dir, record.payload.get("media"))
                 if record.kind == "finish":
                     # 重放成功 = 服务端确已封口：把状态对齐到这条记录（重启后 local 可能是 RUNNING）
                     status = record.payload.get("status")
@@ -503,6 +525,10 @@ class EvalRun:
             except (ConnectionError, TimeoutError, OSError):
                 # 只把"网络类失败"当作可重试：记录保留，下次重放同一条。
                 return False
+            except EvalMediaUploadError as exc:
+                if exc.retryable:
+                    return False
+                raise
             except EvalServerRejection as rejection:
                 # 各种拒绝的处置不同：刷新水位 / 换修订 / 补数据 / 直接失败。除"这条记录永远不可能
                 # 成功"的那几种外，记录一律保留，由调用方按处置结果决定何时重放——flush() 不去猜
@@ -526,6 +552,7 @@ class EvalRun:
                     metric = record.payload.get("metric")
                     if isinstance(sample_id, str) and isinstance(metric, str):
                         self._samples.discard(metric, sample_id, record.revision)
+                    remove_staged_media(self._state_dir, record.payload.get("media"))
                 raise rejection
             # 其它异常（例如配置缺失、未知错误）是配置/编程错误，必须让调用方看见，
             # 不能被"0 条已发送"悄悄吞掉；此时记录同样保留在盘上。
@@ -534,6 +561,48 @@ class EvalRun:
 
         list(self._queue.drain(send, drop_dead=self._is_dead_rejection))
         return sent
+
+    def _upload_sample_media(self, record: QueueRecord) -> None:
+        """在写 sample 前上传尚未上传的图片；成功后把 key 落队列，重试不再重复上传。"""
+        media = record.payload.get("media")
+        if not media:
+            return
+        if not isinstance(media, Mapping):
+            raise RuntimeError("queued sample media must be an object")
+        for role in MEDIA_ROLES:
+            items = media.get(role, [])
+            if not isinstance(items, list):
+                raise RuntimeError(f"queued sample media[{role!r}] must be a list")
+            for item in items:
+                if not isinstance(item, dict):
+                    raise RuntimeError(f"queued sample media[{role!r}] item must be an object")
+                existing_key = item.get("key")
+                if isinstance(existing_key, str) and existing_key:
+                    continue
+                local_file = media_local_path(self._state_dir, item)
+                if local_file is None or not local_file.exists():
+                    raise RuntimeError(
+                        f"queued sample media file is missing for role {role!r}; cannot upload this sample"
+                    )
+                data = local_file.read_bytes()
+                upload_payload = {
+                    "project_id": record.payload.get("project_id"),
+                    "eval_id": record.eval_id,
+                    "mime_type": item.get("mime_type"),
+                    "size": len(data),
+                    "data": data,
+                }
+                if item.get("name") is not None:
+                    upload_payload["name"] = item["name"]
+                key = self._transport.upload_media(upload_payload)
+                if not isinstance(key, str) or not key:
+                    raise RuntimeError("media upload did not return an object key")
+                item["key"] = key
+                self._queue.persist(record)
+                try:
+                    local_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _is_dead_rejection(self, record: Any, exc: BaseException) -> bool:
         return isinstance(exc, EvalServerRejection) and exc.code in self.DEAD_REJECTIONS.get(record.kind, ())
