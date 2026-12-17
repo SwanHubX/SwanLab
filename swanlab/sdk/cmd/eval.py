@@ -103,6 +103,23 @@ def create_eval(
     - 要写更高修订：完成 rev N 后调用 ``reopen_revision()``（或续传同一个 ``eval_id``），
       状态回到 ``RUNNING``，下一批样本进入 N+1。
 
+    **拒绝与恢复指引**（``EvalServerRejection``）：
+
+    - 先看 ``rejection.retryable``：它表示“同一条记录原样重放是否可能成功”，不是“以后还有救”。
+      ``True`` 时记录保留、稍后再次 ``flush()`` 同一条即可（``EVAL_BUSY`` /
+      ``MEDIA_STORAGE_UNAVAILABLE`` / ``OUTCOME_UNKNOWN``，``next_action == "retry"``；SDK 不做
+      自动退避，也不解析 ``Retry-After``）。
+    - ``STALE_REVISION``：``retryable=False``、``next_action == "resync_revision"``；先调用
+      ``resync_revision(currentRevision)`` 采纳服务端水位，默认丢弃更旧修订的待发记录并计入
+      ``EvalRun.stale_dropped``（句柄内可读计数，不持久化到磁盘）。
+    - ``REVISION_CLOSED``：``retryable=False``、``next_action == "reopen_revision"``；不要重放
+      同一条记录，调用 ``reopen_revision()`` 开 N+1。已确认封口修订的待发记录不会在重启或
+      reopen 后阻塞新修订，其清理计数为 ``EvalRun.closed_dropped``（与 ``stale_dropped`` 一样
+      是句柄内可观察计数，不承诺跨句柄累计）。
+    - 其它拒绝的 ``next_action``（如 ``report_missing_metrics`` / ``report_samples`` /
+      ``adopt_server_status``）见 :class:`swanlab.sdk.internal.core_python.eval.errors.EvalServerRejection`
+      类文档的逐码表；错误 ``message`` 缺少指引时也会附带对应提示。
+
     **媒体证据（图片/音频/视频）示例**：``log_sample(media=...)`` 的 ``input`` / ``output`` / ``reason``
     每个字段接受本地路径、bytes 或二进制文件对象；每字段最多 8 项（图片+音频+视频合计，允许混排并
     保持上报顺序）。图片仅 png/jpeg/webp（单张 ≤10 MiB），音频仅 audio/mpeg、audio/wav（单张 ≤25 MiB），
