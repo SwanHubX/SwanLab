@@ -148,7 +148,7 @@ class EvalServerRejection(Exception):
 
 
 class EvalMediaUploadError(Exception):
-    """图片证据上传失败；区分可重试的存储/网络失败与需要调用方排障的确定失败。"""
+    """媒体证据上传失败；区分可重试的存储/网络失败与需要调用方排障的确定失败。"""
 
     def __init__(self, message: str, *, retryable: bool = True) -> None:
         self.retryable = retryable

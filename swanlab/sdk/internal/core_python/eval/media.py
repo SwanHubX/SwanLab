@@ -1,8 +1,9 @@
-"""评测样本图片证据：本地校验、尺寸读取与队列暂存。
+"""评测样本媒体证据：本地校验、类型/尺寸读取与队列暂存。
 
-图片只允许 png/jpeg/webp，单字段最多 8 张、单张最多 10MB。`log_sample()` 在调用点完成
-校验并把字节快照到本地队列目录，队列只保存本地文件引用与待写元数据；预签名 URL / 表单
-字段绝不落盘，上传在 `flush()` 发送样本前完成。
+支持图片（png/jpeg/webp，≤10 MiB）、音频（mpeg/wav，≤25 MiB）与视频（mp4/webm，
+≤100 MiB）。每个字段（input/output/reason）最多 8 项，按图片+音频+视频合计，允许混排
+并保持上报顺序。`log_sample()` 在调用点完成校验并把字节快照到本地队列目录，队列只保存
+本地文件引用与待写元数据；预签名 URL / 表单字段绝不落盘，上传在 `flush()` 发送样本前完成。
 """
 
 from __future__ import annotations
@@ -16,14 +17,54 @@ from typing import Any, Optional
 
 MEDIA_ROLES = ("input", "output", "reason")
 MAX_MEDIA_PER_FIELD = 8
-MAX_MEDIA_BYTES = 10 * 1024 * 1024
+IMAGE_MIME_TYPES = ("image/png", "image/jpeg", "image/webp")
+AUDIO_MIME_TYPES = ("audio/mpeg", "audio/wav")
+VIDEO_MIME_TYPES = ("video/mp4", "video/webm")
+ALLOWED_MIME_TYPES = IMAGE_MIME_TYPES + AUDIO_MIME_TYPES + VIDEO_MIME_TYPES
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_AUDIO_BYTES = 25 * 1024 * 1024
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
+MAX_MEDIA_BYTES = MAX_VIDEO_BYTES
+MAX_MEDIA_BYTES_BY_MIME = {
+    "image/png": MAX_IMAGE_BYTES,
+    "image/jpeg": MAX_IMAGE_BYTES,
+    "image/webp": MAX_IMAGE_BYTES,
+    "audio/mpeg": MAX_AUDIO_BYTES,
+    "audio/wav": MAX_AUDIO_BYTES,
+    "video/mp4": MAX_VIDEO_BYTES,
+    "video/webm": MAX_VIDEO_BYTES,
+}
 MAX_MEDIA_NAME_BYTES = 256
 MAX_MEDIA_DIMENSION = 100000
-ALLOWED_MIME_TYPES = ("image/png", "image/jpeg", "image/webp")
-_MIME_EXTENSIONS = {
+MIME_EXTENSIONS = {
     "image/png": "png",
     "image/jpeg": "jpg",
     "image/webp": "webp",
+    "audio/mpeg": "mp3",
+    "audio/wav": "wav",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+}
+_HEADER_BYTES = 64
+_STREAM_CHUNK_BYTES = 64 * 1024
+_MP4_NON_VIDEO_BRANDS = {
+    b"avif",
+    b"avis",
+    b"heic",
+    b"heix",
+    b"hevc",
+    b"hevx",
+    b"mif1",
+    b"msf1",
+    b"M4A ",
+    b"M4B ",
+    b"M4P ",
+    b"F4A ",
+    b"3gp4",
+    b"3gp5",
+    b"3gp6",
+    b"3gp7",
+    b"qt  ",
 }
 
 
@@ -36,6 +77,52 @@ def detect_image_mime(data: bytes) -> Optional[str]:
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return None
+
+
+def detect_media_mime(data: bytes) -> Optional[str]:
+    """按文件签名识别支持的图片/音频/视频类型，不信任扩展名或调用方声明。"""
+    image_mime = detect_image_mime(data)
+    if image_mime is not None:
+        return image_mime
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if _looks_like_mp3(data):
+        return "audio/mpeg"
+    if _looks_like_mp4(data):
+        return "video/mp4"
+    if _looks_like_webm(data):
+        return "video/webm"
+    return None
+
+
+def _looks_like_mp3(data: bytes) -> bool:
+    if data.startswith(b"ID3"):
+        return True
+    if len(data) < 2 or data[0] != 0xFF:
+        return False
+    header = data[1]
+    if (header & 0xE0) != 0xE0:
+        return False
+    if ((header >> 3) & 0x03) == 0x01:
+        return False
+    if ((header >> 1) & 0x03) == 0x00:
+        return False
+    return True
+
+
+def _looks_like_mp4(data: bytes) -> bool:
+    if len(data) < 12 or data[4:8] != b"ftyp":
+        return False
+    box_size = int.from_bytes(data[:4], "big")
+    if box_size not in (0, 1) and box_size < 8:
+        return False
+    return data[8:12] not in _MP4_NON_VIDEO_BRANDS
+
+
+def _looks_like_webm(data: bytes) -> bool:
+    if not data.startswith(b"\x1a\x45\xdf\xa3"):
+        return False
+    return b"matroska" not in data[:1024]
 
 
 def read_image_dimensions(data: bytes, mime_type: str) -> tuple[Optional[int], Optional[int]]:
@@ -130,9 +217,26 @@ def _normalize_spec(media: Any) -> Optional[dict[str, list[Any]]]:
                 f"media[{role!r}] must be a path, bytes, file object, or a list of them, got {type(spec).__name__}"
             )
         if len(items) > MAX_MEDIA_PER_FIELD:
-            raise ValueError(f"media[{role!r}] has {len(items)} image(s); the limit is {MAX_MEDIA_PER_FIELD} per field")
+            raise ValueError(
+                f"media[{role!r}] has {len(items)} media item(s); the limit is {MAX_MEDIA_PER_FIELD} per field"
+            )
         normalized[role] = items
     return normalized or None
+
+
+def _unsupported_media_error(*, role: str, index: int) -> ValueError:
+    return ValueError(
+        f"media[{role!r}][{index}] is not a supported image, audio or video: "
+        "only png, jpeg, webp, mp3, wav, mp4 and webm are allowed"
+    )
+
+
+def _oversized_media_error(*, role: str, index: int, size: int, mime_type: str) -> ValueError:
+    limit = MAX_MEDIA_BYTES_BY_MIME[mime_type]
+    return ValueError(
+        f"media[{role!r}][{index}] is {size} bytes; the limit for {mime_type} is "
+        f"{limit} bytes ({limit // (1024 * 1024)} MiB) per file"
+    )
 
 
 def _read_source(source: Any, *, role: str, index: int) -> tuple[bytes, Optional[str]]:
@@ -144,7 +248,7 @@ def _read_source(source: Any, *, role: str, index: int) -> tuple[bytes, Optional
         name = path.name or None
         _validate_media_name(name, role=role, index=index)
         with path.open("rb") as handle:
-            data = _read_limited(handle, role=role, index=index)
+            data = _read_media_stream(handle, role=role, index=index)
     elif hasattr(source, "read"):
         raw_name = getattr(source, "name", None)
         if isinstance(raw_name, os.PathLike):
@@ -152,13 +256,11 @@ def _read_source(source: Any, *, role: str, index: int) -> tuple[bytes, Optional
         if isinstance(raw_name, str) and raw_name:
             name = os.path.basename(raw_name) or None
         _validate_media_name(name, role=role, index=index)
-        data = _read_limited(source, role=role, index=index)
+        data = _read_media_stream(source, role=role, index=index)
     else:
         raise TypeError(
             f"media[{role!r}][{index}] must be a path, bytes, or a binary file object, got {type(source).__name__}"
         )
-    if len(data) > MAX_MEDIA_BYTES:
-        raise ValueError(f"media[{role!r}][{index}] is larger than {MAX_MEDIA_BYTES} bytes; the limit is 10MB per file")
     if not data:
         raise ValueError(f"media[{role!r}][{index}] is empty")
     return data, name
@@ -180,12 +282,21 @@ def _validate_media_name(name: Optional[str], *, role: str, index: int) -> None:
         raise ValueError(f"media[{role!r}][{index}] name must not contain control characters")
 
 
-def _read_limited(handle: Any, *, role: str, index: int) -> bytes:
-    """从普通文件或短读流累积读取到 EOF，最多读 ``MAX_MEDIA_BYTES + 1`` 字节。"""
+def _read_media_stream(handle: Any, *, role: str, index: int) -> bytes:
+    """先读取头部识别类型，再按该类型上限最多读到 ``limit + 1`` 字节。"""
     chunks: list[bytes] = []
     total = 0
-    while total <= MAX_MEDIA_BYTES:
-        chunk = handle.read(MAX_MEDIA_BYTES + 1 - total)
+    mime_type: Optional[str] = None
+    limit = MAX_MEDIA_BYTES
+    while True:
+        if mime_type is None:
+            read_size = max(1, _HEADER_BYTES - total)
+        else:
+            remaining = limit + 1 - total
+            if remaining <= 0:
+                break
+            read_size = min(_STREAM_CHUNK_BYTES, remaining)
+        chunk = handle.read(read_size)
         if isinstance(chunk, str):
             raise TypeError(f"media[{role!r}][{index}] file object returned str; open it in binary mode")
         if chunk is None:
@@ -195,7 +306,29 @@ def _read_limited(handle: Any, *, role: str, index: int) -> bytes:
         data_chunk = bytes(chunk)
         chunks.append(data_chunk)
         total += len(data_chunk)
-    return b"".join(chunks)
+        if mime_type is None and total >= _HEADER_BYTES:
+            mime_type = detect_media_mime(b"".join(chunks))
+            if mime_type is None:
+                raise _unsupported_media_error(role=role, index=index)
+            limit = MAX_MEDIA_BYTES_BY_MIME[mime_type]
+        if total > limit:
+            if mime_type is None:
+                mime_type = detect_media_mime(b"".join(chunks))
+                if mime_type is None:
+                    raise _unsupported_media_error(role=role, index=index)
+                limit = MAX_MEDIA_BYTES_BY_MIME[mime_type]
+            raise _oversized_media_error(role=role, index=index, size=total, mime_type=mime_type)
+    data = b"".join(chunks)
+    if not data:
+        return data
+    if mime_type is None:
+        mime_type = detect_media_mime(data)
+        if mime_type is None:
+            raise _unsupported_media_error(role=role, index=index)
+        limit = MAX_MEDIA_BYTES_BY_MIME[mime_type]
+    if len(data) > limit:
+        raise _oversized_media_error(role=role, index=index, size=len(data), mime_type=mime_type)
+    return data
 
 
 def _write_spool_file(media_dir: pathlib.Path, payload: bytes, extension: str) -> pathlib.Path:
@@ -223,7 +356,7 @@ def prepare_media(
     state_dir: pathlib.Path | str,
     eval_id: str,
 ) -> Optional[dict[str, list[dict[str, Any]]]]:
-    """校验并在本地暂存图片，返回可写入离线队列的媒体描述。
+    """校验并在本地暂存媒体，返回可写入离线队列的媒体描述。
 
     调用点就能发现不支持的类型、超限数量/大小与不可读文件；所有文件先落本地，不在这里
     发任何网络请求。空数组是合法值（House 用它表示显式清空该槽），必须原样保留。
@@ -240,22 +373,26 @@ def prepare_media(
             refs: list[dict[str, Any]] = []
             for index, source in enumerate(sources):
                 data, name = _read_source(source, role=role, index=index)
-                mime_type = detect_image_mime(data)
+                mime_type = detect_media_mime(data)
                 if mime_type is None:
-                    raise ValueError(
-                        f"media[{role!r}][{index}] is not a supported image: only png, jpeg and webp are allowed"
-                    )
-                width, height = read_image_dimensions(data, mime_type)
-                if (
-                    width is not None
-                    and height is not None
-                    and (not (1 <= width <= MAX_MEDIA_DIMENSION) or not (1 <= height <= MAX_MEDIA_DIMENSION))
-                ):
-                    raise ValueError(
-                        f"media[{role!r}][{index}] dimensions {width}x{height} are outside "
-                        f"1..{MAX_MEDIA_DIMENSION} pixels"
-                    )
-                staged_path = _write_spool_file(media_dir, data, _MIME_EXTENSIONS[mime_type])
+                    raise _unsupported_media_error(role=role, index=index)
+                limit = MAX_MEDIA_BYTES_BY_MIME[mime_type]
+                if len(data) > limit:
+                    raise _oversized_media_error(role=role, index=index, size=len(data), mime_type=mime_type)
+                width: Optional[int] = None
+                height: Optional[int] = None
+                if mime_type in IMAGE_MIME_TYPES:
+                    width, height = read_image_dimensions(data, mime_type)
+                    if (
+                        width is not None
+                        and height is not None
+                        and (not (1 <= width <= MAX_MEDIA_DIMENSION) or not (1 <= height <= MAX_MEDIA_DIMENSION))
+                    ):
+                        raise ValueError(
+                            f"media[{role!r}][{index}] dimensions {width}x{height} are outside "
+                            f"1..{MAX_MEDIA_DIMENSION} pixels"
+                        )
+                staged_path = _write_spool_file(media_dir, data, MIME_EXTENSIONS[mime_type])
                 staged.append(staged_path)
                 item: dict[str, Any] = {
                     "local_file": staged_path.relative_to(root).as_posix(),
@@ -343,11 +480,20 @@ def house_media_payload(media: Optional[Mapping[str, Any]]) -> Optional[dict[str
 
 __all__ = [
     "ALLOWED_MIME_TYPES",
+    "AUDIO_MIME_TYPES",
+    "IMAGE_MIME_TYPES",
+    "MAX_AUDIO_BYTES",
+    "MAX_IMAGE_BYTES",
     "MAX_MEDIA_DIMENSION",
     "MAX_MEDIA_BYTES",
+    "MAX_MEDIA_BYTES_BY_MIME",
     "MAX_MEDIA_NAME_BYTES",
     "MAX_MEDIA_PER_FIELD",
+    "MAX_VIDEO_BYTES",
     "MEDIA_ROLES",
+    "MIME_EXTENSIONS",
+    "VIDEO_MIME_TYPES",
+    "detect_media_mime",
     "detect_image_mime",
     "house_media_payload",
     "media_local_path",

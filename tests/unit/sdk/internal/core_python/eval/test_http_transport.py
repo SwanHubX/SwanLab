@@ -10,6 +10,7 @@ import pytest
 from swanlab.sdk.internal.core_python.eval import EvalErrorCode, EvalServerRejection
 from swanlab.sdk.internal.core_python.eval.errors import EvalMediaUploadError
 from swanlab.sdk.internal.core_python.eval.http import HttpEvalTransport
+from swanlab.sdk.internal.core_python.eval.media import MAX_AUDIO_BYTES, MAX_VIDEO_BYTES
 
 
 class FakeResponse:
@@ -950,6 +951,71 @@ def test_upload_media_requests_a_post_policy_and_posts_the_form_unmodified():
     assert storage.calls[0]["files"] == {"file": ("input.png", data, "image/png")}
 
 
+def test_upload_media_supports_audio_and_video_and_enforces_their_limits():
+    for mime_type, extension, limit in (
+        ("audio/mpeg", "mp3", MAX_AUDIO_BYTES),
+        ("audio/wav", "wav", MAX_AUDIO_BYTES),
+        ("video/mp4", "mp4", MAX_VIDEO_BYTES),
+        ("video/webm", "webm", MAX_VIDEO_BYTES),
+    ):
+        policy = {
+            "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/server-generated.{extension}",
+            "url": "https://storage.test/private-bucket",
+            "fields": {"key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/server-generated.{extension}"},
+        }
+        gateway = FakeSession([FakeResponse(200, policy)])
+        storage = FakeStorageSession(FakeStorageResponse(204))
+        t = transport(gateway, storage)
+        data = b"x" * 16
+        key = t.upload_media(
+            {
+                "project_id": PROJECT_ID,
+                "eval_id": EVAL_ID,
+                "mime_type": mime_type,
+                "size": len(data),
+                "data": data,
+            }
+        )
+        assert key == policy["key"]
+        assert gateway.calls == [
+            (
+                f"http://localhost:8000/api/projects/alice/mnist/evals/{EVAL_ID}/media/presign",
+                {"mimeType": mime_type, "size": len(data)},
+            )
+        ]
+        assert storage.calls[0]["files"] == {"file": (f"media.{extension}", data, mime_type)}
+
+        rejected_gateway = FakeSession()
+        rejected_storage = FakeStorageSession()
+        with pytest.raises(ValueError, match="exceeds"):
+            transport(rejected_gateway, rejected_storage).upload_media(
+                {
+                    "project_id": PROJECT_ID,
+                    "eval_id": EVAL_ID,
+                    "mime_type": mime_type,
+                    "size": limit + 1,
+                    "data": b"",
+                }
+            )
+        assert rejected_gateway.calls == [] and rejected_storage.calls == []
+
+
+def test_upload_media_rejects_unsupported_mime_before_network():
+    gateway = FakeSession()
+    storage = FakeStorageSession()
+    with pytest.raises(ValueError, match="unsupported media mimeType"):
+        transport(gateway, storage).upload_media(
+            {
+                "project_id": PROJECT_ID,
+                "eval_id": EVAL_ID,
+                "mime_type": "audio/ogg",
+                "size": 4,
+                "data": b"OggS",
+            }
+        )
+    assert gateway.calls == [] and storage.calls == []
+
+
 def test_upload_media_classifies_storage_failures_as_retryable_or_not():
     policy = {
         "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png",
@@ -1037,6 +1103,62 @@ def test_sample_writes_only_house_media_refs_not_local_or_signed_data():
     }
     assert "local_file" not in str(body)
     assert "signed" not in str(body)
+
+
+def test_sample_preserves_mixed_media_order_and_audio_video_refs():
+    session = FakeSession([FakeResponse(200)])
+    media = {
+        "input": [
+            {
+                "local_file": f"media/{EVAL_ID}/one.png",
+                "mime_type": "image/png",
+                "size": 123,
+                "width": 32,
+                "height": 16,
+                "name": "input.png",
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png",
+            },
+            {
+                "local_file": f"media/{EVAL_ID}/two.mp3",
+                "mime_type": "audio/mpeg",
+                "size": 456,
+                "name": "clip.mp3",
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/two.mp3",
+            },
+            {
+                "local_file": f"media/{EVAL_ID}/three.mp4",
+                "mime_type": "video/mp4",
+                "size": 789,
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/three.mp4",
+            },
+        ],
+        "output": [],
+    }
+    transport(session).log_sample(sample_payload(media=media))
+    body = session.calls[0][1]
+    assert body["samples"][0]["media"] == {
+        "input": [
+            {
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/one.png",
+                "mimeType": "image/png",
+                "width": 32,
+                "height": 16,
+                "name": "input.png",
+            },
+            {
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/two.mp3",
+                "mimeType": "audio/mpeg",
+                "name": "clip.mp3",
+            },
+            {
+                "key": f"eval-media/{PROJECT_ID}/{EVAL_ID}/three.mp4",
+                "mimeType": "video/mp4",
+            },
+        ],
+        "output": [],
+    }
+    assert "local_file" not in str(body)
+    assert "size" not in str(body)
 
 
 def test_sample_refuses_to_write_a_media_reference_before_upload():
