@@ -492,14 +492,18 @@ class TestRevisionClosedRecovery:
             self.closed_revisions = set(closed_revisions)
 
         def log_sample(self, payload):  # noqa: ANN001, D102
-            self.calls.append(("log_sample", payload.get("revision")))
+            self._record("log_sample", payload)
             if payload.get("revision") in self.closed_revisions:
                 raise EvalServerRejection(EvalErrorCode.REVISION_CLOSED)
 
         def finish(self, payload):  # noqa: ANN001, D102
-            self.calls.append(("finish", payload.get("revision")))
+            self._record("finish", payload)
             if payload.get("revision") in self.closed_revisions:
                 raise EvalServerRejection(EvalErrorCode.REVISION_CLOSED)
+
+    @staticmethod
+    def _call_revisions(transport):
+        return [(name, payload.get("revision")) for name, payload in transport.calls]
 
     def _run(self, tmp_path, transport, **kw):
         return EvalRun(
@@ -528,7 +532,7 @@ class TestRevisionClosedRecovery:
         run.finish()
         transport.calls.clear()
         assert run.flush() == 2
-        assert transport.calls == [("log_sample", 2), ("finish", 2)]
+        assert self._call_revisions(transport) == [("log_sample", 2), ("finish", 2)]
         assert run.state == "FINISHED"
         assert run.pending == 0
         assert run.closed_dropped == 1
@@ -562,7 +566,7 @@ class TestRevisionClosedRecovery:
         run.log_sample(sample_id="q2", value=0.7, judged="correct")
         run.finish()
         assert run.flush() == 2
-        assert transport.calls == [("log_sample", 2), ("finish", 2)]
+        assert self._call_revisions(transport) == [("log_sample", 2), ("finish", 2)]
 
     def test_create_record_is_kept_while_closed_revision_records_are_dropped(self, tmp_path):
         transport = self._ClosedServer({1})
@@ -602,7 +606,7 @@ class TestRevisionClosedRecovery:
         restarted.finish()
         transport.calls.clear()
         assert restarted.flush() == 2
-        assert transport.calls == [("log_sample", 2), ("finish", 2)]
+        assert self._call_revisions(transport) == [("log_sample", 2), ("finish", 2)]
         assert restarted.state == "FINISHED"
 
     def test_unconfirmed_local_finish_is_still_replayed_after_reopen(self, tmp_path):
