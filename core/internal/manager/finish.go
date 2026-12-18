@@ -158,6 +158,9 @@ func (s *Session) completeOnlineFinish(ctx context.Context) error {
 	if s.cfg.NormalizedMode() != config.ModeOnline || s.uploadDrainPrepared {
 		return nil
 	}
+	// 训练已经结束且本地终态与数据已落盘：只要会话仍处于云端恢复中（PENDING）状态，
+	// 就停止后台恢复并按永久接入失败收尾，不再等待其恢复；保留本地副本供 swanlab sync。
+	s.abandonPendingAttach()
 	if err := s.waitAttach(ctx); err != nil {
 		if isContextErr(err) {
 			return err

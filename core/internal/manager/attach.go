@@ -31,9 +31,14 @@ const (
 	attachServerPoll = time.Second
 )
 
-// errAttachStopped 表示会话已经结束或正在退出，不能再保存云端资源。
-// 这是正常的停止条件，不应记录为云端连接永久失败。
-var errAttachStopped = errors.New("cloud attach stopped by session lifecycle")
+var (
+	// errAttachStopped 表示会话已经结束或正在退出，不能再保存云端资源。
+	// 这是正常的停止条件，不应记录为云端连接永久失败。
+	errAttachStopped = errors.New("cloud attach stopped by session lifecycle")
+	// errAttachAbandoned 表示训练结束时云端仍未恢复，主动放弃后台接入；
+	// 本地数据已保存，可稍后通过 swanlab sync 补传。
+	errAttachAbandoned = errors.New("connection to SwanLab online service did not recover before the run finished")
+)
 
 // attachTiming 控制连接重试的等待时间和超时；零值字段使用默认值。
 type attachTiming struct {
@@ -128,6 +133,24 @@ func (s *Session) waitAttach(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// abandonPendingAttach 在训练结束时停止仍处于云端恢复中（CLOUD_STATE_PENDING）的后台接入。
+//
+// 判断只依赖云端状态，不区分导致未恢复的具体错误（健康探针不可达、认证/业务接口重试、
+// 网络错误等）。先取消并等待连接任务退出，避免与 tryAttach 的完成路径竞态：若任务在退出前
+// 已成功接入，保留已挂载的云端资源并交由正常排空流程上传；否则将云端状态标记为失败，
+// 让收尾流程立即释放会话并保留本地副本供后续同步。返回 true 表示确实放弃了未完成的恢复。
+func (s *Session) abandonPendingAttach() bool {
+	if state, _, _ := s.cloudStatus(); state != operationv1.CloudState_CLOUD_STATE_PENDING {
+		return false
+	}
+	s.stopAttach()
+	if state, _, _ := s.cloudStatus(); state != operationv1.CloudState_CLOUD_STATE_PENDING {
+		return false
+	}
+	s.markCloudFailed(errAttachAbandoned)
+	return true
 }
 
 // runAttach 按退避重试创建云端实验，直到成功、遇到不可恢复错误或任务被取消。

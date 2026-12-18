@@ -160,7 +160,8 @@ class Settings(BaseSettings):
 
     * `disabled`: Degrade to disabled mode and stop recording when SwanLab online service is unreachable or authentication fails.
     * `offline`: Keep online mode and save locally while retrying the connection on transient outages,
-      or fall back to offline mode on auth/unrecoverable errors.
+      or fall back to offline mode on auth/unrecoverable errors. If cloud recovery is still pending
+      when the run finishes, stop retrying and keep the data locally for `swanlab sync`.
     * `raise`: Fail initialization when SwanLab online service is unreachable or authentication fails.
     """
 
