@@ -68,7 +68,8 @@ def test_run_init_failure_aborts_core_and_cleans_hooks():
     assert components.start.called
     assert components.stop.called
     mock_unregister.assert_called_once()
-    mock_signal.assert_called_with(signal.SIGINT, signal.getsignal(signal.SIGINT))
+    mock_signal.assert_any_call(signal.SIGINT, signal.getsignal(signal.SIGINT))
+    mock_signal.assert_any_call(signal.SIGTERM, signal.getsignal(signal.SIGTERM))
     assert sys.excepthook is original_excepthook
     assert not has_run()
 
@@ -141,6 +142,7 @@ def test_abort_init_is_idempotent():
     run._atexit_registered = False
     run._excepthook_installed = False
     run._sigint_installed = False
+    run._sigterm_installed = False
     run._fork_registered = False
     run._probe_started = True
     run._components_started = True

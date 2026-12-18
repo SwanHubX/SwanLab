@@ -1716,11 +1716,10 @@ func TestShutdownBoundsCrashLogWait(t *testing.T) {
 	}
 }
 
-func TestRecoverOnlineFinishWaitsForAttachAndBackfills(t *testing.T) {
+func TestRecoverOnlineFinishAbandonsPendingAttach(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var backendUp atomic.Bool
-	cloud.ServeRun(clienttest.RunSpec{ExpID: "exp-wait", Slug: "slug-wait", ServerUp: &backendUp})
-	uploaded := serveMetricsUploadOK(cloud)
+	cloud.ServeRun(clienttest.RunSpec{ExpID: "exp-abandon", Slug: "slug-abandon", ServerUp: &backendUp})
 
 	mgr := newInstantTestManager()
 	cfg := startSettings(t, cloud)
@@ -1733,7 +1732,7 @@ func TestRecoverOnlineFinishWaitsForAttachAndBackfills(t *testing.T) {
 	startRes, err := mgr.DeliverRunStart(context.Background(), cfg, &runv1.StartRecord{
 		Id:      cfg.RunID,
 		Project: "demo",
-		Name:    "wait-attach",
+		Name:    "abandon-attach",
 	})
 	if err != nil {
 		t.Fatalf("DeliverRunStart: %v", err)
@@ -1752,36 +1751,39 @@ func TestRecoverOnlineFinishWaitsForAttachAndBackfills(t *testing.T) {
 		t.Fatalf("UpsertScalars: %v", upsertErr)
 	}
 
-	// 后端仍不可达时调用 DeliverRunFinish：应完成本地收尾但不提前放行 Confirm。
+	// 训练结束时后端仍未恢复：本地终态落盘后立即放弃后台接入，不再等待云端恢复。
+	finishStarted := time.Now()
 	if finErr := mgr.DeliverRunFinish(context.Background(), startRes.SessionID, finishRecord(runv1.RunState_RUN_STATE_CRASHED, "boom")); finErr != nil {
 		t.Fatalf("DeliverRunFinish: %v", finErr)
 	}
-
-	shortCtx, shortCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
-	defer shortCancel()
-	if _, confErr := mgr.Confirm(shortCtx, startRes.SessionID); !errors.Is(confErr, context.DeadlineExceeded) {
-		t.Fatalf("Confirm before attach err=%v, want context.DeadlineExceeded", confErr)
+	s, err := mgr.session(startRes.SessionID)
+	if err != nil {
+		t.Fatalf("session after DeliverRunFinish: %v", err)
 	}
-	if got := mgr.SessionCount(); got != 1 {
-		t.Fatalf("SessionCount while waiting attach = %d, want 1", got)
+	waitManagerCond(t, "session gives up pending attach", func() bool {
+		return s.stateSnapshot() == RunStateFailed
+	})
+	if state, _, cloudErr := s.cloudStatus(); state != operationv1.CloudState_CLOUD_STATE_FAILED ||
+		!errors.Is(cloudErr, errAttachAbandoned) {
+		t.Fatalf("cloudStatus = (%v, %v), want FAILED with errAttachAbandoned", state, cloudErr)
+	}
+	if elapsed := time.Since(finishStarted); elapsed > time.Second {
+		t.Fatalf("finish took %v waiting for cloud recovery, want prompt abandon", elapsed)
 	}
 
-	// 后端恢复后接入完成，收尾流程继续补传历史记录与崩溃日志并上报终态。
-	backendUp.Store(true)
 	confirmRes, err := mgr.Confirm(context.Background(), startRes.SessionID)
 	if err != nil {
-		t.Fatalf("Confirm after recovery: %v", err)
+		t.Fatalf("Confirm: %v", err)
 	}
-	if confirmRes.ReleaseFailed || !confirmRes.Released {
-		t.Fatalf("Confirm result = %+v, want Released=true and ReleaseFailed=false", confirmRes)
+	if !confirmRes.ReleaseFailed || confirmRes.Retryable || !confirmRes.Released {
+		t.Fatalf("Confirm result = %+v, want ReleaseFailed=true Retryable=false Released=true", confirmRes)
 	}
-	if got := cloud.CountFor(http.MethodPut, "/api/project/alice/demo/runs/exp-wait/state"); got != 1 {
-		t.Fatalf("stop_experiment calls = %d, want 1", got)
+	if !strings.Contains(confirmRes.Message, "saved locally") ||
+		!strings.Contains(confirmRes.Message, "did not recover before the run finished") {
+		t.Fatalf("Confirm message = %q, want saved locally + abandon reason", confirmRes.Message)
 	}
-	select {
-	case <-uploaded:
-	default:
-		t.Fatal("expected scalar/log metrics upload before Confirm completes")
+	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 0 {
+		t.Fatalf("experiment creates = %d, want 0 while backend is down", got)
 	}
 	if got := mgr.SessionCount(); got != 0 {
 		t.Fatalf("SessionCount after confirm = %d, want 0", got)
@@ -1789,12 +1791,93 @@ func TestRecoverOnlineFinishWaitsForAttachAndBackfills(t *testing.T) {
 	if got := mgr.healthReg.Len(); got != 0 {
 		t.Fatalf("health sites = %d, want 0", got)
 	}
+
+	// 本地副本必须完整保留（Start + Scalar + Finish），供后续 swanlab sync 补传。
+	records := readStore(t, runFilePath(t, cfg))
+	var sawStart, sawScalar, sawFinish bool
+	for _, rec := range records {
+		sawStart = sawStart || rec.GetStart() != nil
+		sawScalar = sawScalar || rec.GetScalar() != nil
+		sawFinish = sawFinish || rec.GetFinish() != nil
+	}
+	if !sawStart || !sawScalar || !sawFinish {
+		t.Fatalf("local store records start=%v scalar=%v finish=%v, want all true", sawStart, sawScalar, sawFinish)
+	}
+
+	// 放弃之后后端恢复也不应再补建实验。
+	backendUp.Store(true)
+	time.Sleep(30 * time.Millisecond)
+	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 0 {
+		t.Fatalf("experiment creates after finish = %d, want 0", got)
+	}
 }
 
-func TestRecoverOnlineFinishAttachesConcurrentlyNoDeadlock(t *testing.T) {
+func TestRecoverOnlineFinishAbandonsRetryingAttachWithHealthyProbes(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeHealth(nil, nil, 0)
+	var authCalls atomic.Int32
+	cloud.Handle(http.MethodGet, "/api/auth/verify", func(w http.ResponseWriter, _ *http.Request) {
+		authCalls.Add(1)
+		clienttest.WriteJSON(w, http.StatusBadGateway, map[string]any{"message": "auth unavailable"})
+	})
+
+	mgr := newInstantTestManager()
+	cfg := startSettings(t, cloud)
+	cfg.RecoverOnline = true
+	cfg.HealthProbeInterval = 0.005
+	cfg.HealthProbeTimeout = 0.2
+	cfg.HealthDegradeThreshold = 1
+	cfg.HealthRecoverThreshold = 1
+
+	startRes, err := mgr.DeliverRunStart(context.Background(), cfg, &runv1.StartRecord{
+		Id:      cfg.RunID,
+		Project: "demo",
+		Name:    "retry-attach",
+	})
+	if err != nil {
+		t.Fatalf("DeliverRunStart: %v", err)
+	}
+	t.Cleanup(func() { closeStartedSession(t, mgr, startRes.SessionID) })
+
+	s, err := mgr.session(startRes.SessionID)
+	if err != nil {
+		t.Fatalf("session: %v", err)
+	}
+	waitManagerCond(t, "attach retries while health probes remain normal", func() bool {
+		return authCalls.Load() > 0
+	})
+	if state, _, _ := s.cloudStatus(); state != operationv1.CloudState_CLOUD_STATE_PENDING {
+		t.Fatalf("cloud state = %v, want PENDING while attach retries", state)
+	}
+	if s.isSiteReadDegraded() {
+		t.Fatal("site must stay healthy; test covers pending attach retries, not health-probe outage")
+	}
+
+	if finErr := mgr.DeliverRunFinish(context.Background(), startRes.SessionID, finishRecord(runv1.RunState_RUN_STATE_FINISHED, "")); finErr != nil {
+		t.Fatalf("DeliverRunFinish: %v", finErr)
+	}
+	waitManagerCond(t, "session gives up retrying attach", func() bool {
+		return s.stateSnapshot() == RunStateFailed
+	})
+
+	confirmRes, err := mgr.Confirm(context.Background(), startRes.SessionID)
+	if err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	if !confirmRes.ReleaseFailed || confirmRes.Retryable || !confirmRes.Released {
+		t.Fatalf("Confirm result = %+v, want ReleaseFailed=true Retryable=false Released=true", confirmRes)
+	}
+	if !strings.Contains(confirmRes.Message, "saved locally") {
+		t.Fatalf("Confirm message = %q, want saved locally", confirmRes.Message)
+	}
+	if mgr.SessionCount() != 0 || mgr.healthReg.Len() != 0 {
+		t.Fatalf("leaked resources: sessions=%d healthSites=%d", mgr.SessionCount(), mgr.healthReg.Len())
+	}
+}
+
+func TestRecoverOnlineFinishAbandonsConcurrentAttachWithoutDeadlock(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	cloud.ServeRun(clienttest.RunSpec{ExpID: "exp-conc", Slug: "slug-conc"})
-	_ = serveMetricsUploadOK(cloud)
 
 	entered := make(chan struct{})
 	release := make(chan struct{})
@@ -1826,26 +1909,37 @@ func TestRecoverOnlineFinishAttachesConcurrentlyNoDeadlock(t *testing.T) {
 	t.Cleanup(func() { closeStartedSession(t, mgr, startRes.SessionID) })
 
 	<-entered
-	// 接入正在等待实验响应时并发触发 DeliverRunFinish 与 Confirm，随后放行实验响应。
-	if finErr := mgr.DeliverRunFinish(context.Background(), startRes.SessionID, finishRecord(runv1.RunState_RUN_STATE_FINISHED, "")); finErr != nil {
-		t.Fatalf("DeliverRunFinish: %v", finErr)
-	}
-	confirmDone := make(chan error, 1)
+	// 接入正在等待实验响应时训练结束：应取消在途请求并立即放弃，不能等待服务端响应。
+	finishDone := make(chan error, 1)
 	go func() {
-		_, confErr := mgr.Confirm(context.Background(), startRes.SessionID)
-		confirmDone <- confErr
+		finishDone <- mgr.DeliverRunFinish(context.Background(), startRes.SessionID, finishRecord(runv1.RunState_RUN_STATE_FINISHED, ""))
 	}()
-
-	close(release)
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
+	var finErr error
 	select {
-	case confErr := <-confirmDone:
-		if confErr != nil {
-			t.Fatalf("Confirm: %v", confErr)
-		}
+	case finErr = <-finishDone:
 	case <-timer.C:
-		t.Fatal("Confirm timed out waiting for concurrent attach")
+		close(release)
+		t.Fatal("DeliverRunFinish deadlocked on concurrent attach")
+	}
+	close(release)
+	if finErr != nil {
+		t.Fatalf("DeliverRunFinish: %v", finErr)
+	}
+
+	confirmRes, err := mgr.Confirm(context.Background(), startRes.SessionID)
+	if err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	if !confirmRes.ReleaseFailed || confirmRes.Retryable || !confirmRes.Released {
+		t.Fatalf("Confirm result = %+v, want ReleaseFailed=true Retryable=false Released=true", confirmRes)
+	}
+	if !strings.Contains(confirmRes.Message, "saved locally") {
+		t.Fatalf("Confirm message = %q, want saved locally", confirmRes.Message)
+	}
+	if mgr.SessionCount() != 0 || mgr.healthReg.Len() != 0 {
+		t.Fatalf("leaked resources: sessions=%d healthSites=%d", mgr.SessionCount(), mgr.healthReg.Len())
 	}
 }
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import atexit
 import socket
-import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -13,6 +12,7 @@ import pytest
 
 import swanlab
 from swanlab.exceptions import AuthenticationError
+from swanlab.proto.swanlab.operation.v1.operation_pb2 import CLOUD_STATE_FAILED
 from swanlab.sdk.internal.core_python import client as py_client
 from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.internal.run import clear_run
@@ -58,10 +58,23 @@ def _base_settings(
     return Settings.model_validate(data)
 
 
+def _wait_for_cloud_attach(run: Any, timeout: float = 8.0) -> None:
+    """等待 Go Core 在后台恢复完成云端接入，再继续后续训练/结束流程。"""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        run._sync_cloud_status()
+        if run._path:
+            return
+        if run._cloud_state == CLOUD_STATE_FAILED:
+            pytest.fail(f"run {run.id} failed to attach: {run._cloud_error}")
+        time.sleep(0.05)
+    pytest.fail(f"run {run.id} did not attach to mock cloud within {timeout}s")
+
+
 def test_online_init_502_recovers_and_keeps_url_after_context_exit(
     tmp_path: Path, require_core_binary, start_mock_cloud, assert_no_owned_core_process
 ):
-    """init 时后端返回 502，训练继续写入本地；退出 with 后恢复建实验并保留可读的 run.url。"""
+    """init 时后端返回 502，训练继续写入本地；训练期间恢复建实验，退出 with 后保留可读的 run.url。"""
     if py_client.exists():
         py_client.reset()
     with start_mock_cloud(server_status=502, house_status=502) as cloud:
@@ -80,6 +93,7 @@ def test_online_init_502_recovers_and_keeps_url_after_context_exit(
             with state.lock:
                 state.server_status = 200
                 state.house_status = 200
+            _wait_for_cloud_attach(run)
 
         assert run.path == f"/@alice/recover-e2e/{run.id}"
         assert run.url == f"{cloud.url}/@alice/recover-e2e/runs/{run.id}"
@@ -90,41 +104,55 @@ def test_online_init_502_recovers_and_keeps_url_after_context_exit(
     assert state.stop_states == ["FINISHED"]
 
 
-def test_online_zero_record_finish_waits_for_cloud_recovery(
-    tmp_path: Path, require_core_binary, start_mock_cloud, assert_no_owned_core_process
+@pytest.mark.parametrize(
+    "cloud_kwargs",
+    [
+        pytest.param({"server_status": 502, "house_status": 502}, id="waiting_for_health_recovery"),
+        pytest.param(
+            {"server_status": 200, "house_status": 200, "login_status": 500},
+            id="retrying_cloud_attach",
+        ),
+    ],
+)
+def test_online_finish_abandons_pending_cloud_recovery(
+    tmp_path: Path, monkeypatch, cloud_kwargs, require_core_binary, start_mock_cloud, assert_no_owned_core_process
 ):
-    """未记录任何指标时调用 finish，必须等待云端恢复并完成建实验。"""
+    """训练结束时仍处于云端恢复中状态：无论卡在探针还是接入重试，finish 都应放弃并保留本地数据。"""
     if py_client.exists():
         py_client.reset()
-    with start_mock_cloud(server_status=502, house_status=502) as cloud:
+    warnings: list[str] = []
+    errors: list[str] = []
+    monkeypatch.setattr(console, "warning", lambda *args, **kwargs: warnings.append(" ".join(map(str, args))))
+    monkeypatch.setattr(console, "error", lambda *args, **kwargs: errors.append(" ".join(map(str, args))))
+
+    with start_mock_cloud(**cloud_kwargs) as cloud:
         state = cloud.state
+        run = swanlab.init(
+            mode="online",
+            on_online_error="offline",
+            project="abandon-unrecovered",
+            settings=_base_settings(cloud.url, tmp_path / "logs"),
+        )
+        run.log({"loss": 0.5}, step=1)
+        started = time.monotonic()
+        run.finish()
+        assert time.monotonic() - started < 3.0, "finish must not wait for cloud recovery"
 
-        def _recover_later() -> None:
-            time.sleep(0.6)
-            with state.lock:
-                state.server_status = 200
-                state.house_status = 200
+        assert run._cloud_state == CLOUD_STATE_FAILED
+        assert any("saved locally" in message for message in errors)
+        assert any("swanlab sync" in message for message in warnings)
+        run_files = list(Path(run.dir).glob("run-*.swanlab"))
+        assert run_files and run_files[0].stat().st_size > 0
 
-        timer = threading.Thread(target=_recover_later, daemon=True)
-        try:
-            run = swanlab.init(
-                mode="online",
-                on_online_error="offline",
-                project="zero-wait",
-                settings=_base_settings(cloud.url, tmp_path / "logs"),
-            )
-            t0 = time.monotonic()
-            timer.start()
-            run.finish()
-            elapsed = time.monotonic() - t0
-            assert elapsed >= 0.5
-            assert run.url == f"{cloud.url}/@alice/zero-wait/runs/{run.id}"
-        finally:
-            timer.join(timeout=2.0)
+        # 放弃之后后端恢复，也不应再补建实验或上传；当前会话已经结束。
+        with state.lock:
+            state.server_status = 200
+            state.house_status = 200
+            state.login_status = 200
 
     assert_no_owned_core_process()
-    assert state.exp_creates == 1
-    assert state.stop_states == ["FINISHED"]
+    assert state.exp_creates == 0
+    assert state.stop_states == []
 
 
 def test_online_skip_store_disabled_during_outage_recovery(
@@ -153,6 +181,7 @@ def test_online_skip_store_disabled_during_outage_recovery(
         with state.lock:
             state.server_status = 200
             state.house_status = 200
+        _wait_for_cloud_attach(run)
         run.finish()
 
     assert_no_owned_core_process()
@@ -338,6 +367,7 @@ def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
         with state.lock:
             state.server_status = 200
             state.house_status = 200
+        _wait_for_cloud_attach(resumed)
         resumed.log({"loss": 4.0}, step=4)
         resumed.finish()
 
@@ -396,6 +426,7 @@ def test_explicit_login_outage_then_init_recovers_online(
         # 3. 后端恢复上线，等待 Go Core 完成附着与补传
         cloud = start_mock_cloud(server_status=200, house_status=200, port=free_port)
         state = cloud.state
+        _wait_for_cloud_attach(run)
         run.log({"loss": 0.2}, step=2)
         run.finish()
 
