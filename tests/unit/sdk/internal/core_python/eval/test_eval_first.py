@@ -483,6 +483,152 @@ class TestServerRejections:
         assert run.pending == 1
 
 
+class TestRevisionClosedRecovery:
+    """REVISION_CLOSED 之后同一句柄开更高修订：旧修订的待发记录不能重放或挡住新修订。"""
+
+    class _ClosedServer(RecordingTransport):
+        def __init__(self, closed_revisions):
+            super().__init__()
+            self.closed_revisions = set(closed_revisions)
+
+        def log_sample(self, payload):  # noqa: ANN001, D102
+            self._record("log_sample", payload)
+            if payload.get("revision") in self.closed_revisions:
+                raise EvalServerRejection(EvalErrorCode.REVISION_CLOSED)
+
+        def finish(self, payload):  # noqa: ANN001, D102
+            self._record("finish", payload)
+            if payload.get("revision") in self.closed_revisions:
+                raise EvalServerRejection(EvalErrorCode.REVISION_CLOSED)
+
+    @staticmethod
+    def _call_revisions(transport):
+        return [(name, payload.get("revision")) for name, payload in transport.calls]
+
+    def _run(self, tmp_path, transport, **kw):
+        return EvalRun(
+            run_id="run-1",
+            step=1,
+            dataset="mnist",
+            dataset_version="v2",
+            scoring_rule="exact_match@v1",
+            metric="accuracy",
+            state_dir=tmp_path,
+            transport=transport,
+            **kw,
+        )
+
+    def test_reopen_same_handle_flushes_only_the_new_revision(self, tmp_path):
+        transport = self._ClosedServer({1})
+        run = self._run(tmp_path, transport)
+        assert run.log_sample(sample_id="q_late", value=0.5, judged="correct") == 1
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
+        assert run.pending == 0
+        assert run.closed_dropped == 1
+        assert run.reopen_revision() == 2
+        assert run.log_sample(sample_id="q_late", value=0.7, judged="correct") == 2
+        run.finish()
+        transport.calls.clear()
+        assert run.flush() == 2
+        assert self._call_revisions(transport) == [("log_sample", 2), ("finish", 2)]
+        assert run.state == "FINISHED"
+        assert run.pending == 0
+        assert run.closed_dropped == 1
+
+    def test_closed_revision_drops_all_pending_records_of_that_revision(self, tmp_path):
+        transport = self._ClosedServer({1})
+        run = self._run(tmp_path, transport)
+        run.log_sample(sample_id="q1", value=0.5, judged="correct")
+        run.log_sample(sample_id="q2", value=0.5, judged="correct")
+        run.finish()
+        with pytest.raises(EvalServerRejection) as excinfo:
+            run.flush()
+        assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
+        assert run.pending == 0
+        assert run.closed_dropped == 3
+        assert run.reopen_revision() == 2
+        assert run.log_sample(sample_id="q1", value=0.6, judged="correct") == 2
+
+    def test_records_queued_after_rejection_are_dropped_on_reopen(self, tmp_path):
+        transport = self._ClosedServer({1})
+        run = self._run(tmp_path, transport)
+        run.log_sample(sample_id="q1", value=0.5, judged="correct")
+        with pytest.raises(EvalServerRejection):
+            run.flush()
+        run.log_sample(sample_id="q2", value=0.5, judged="correct")
+        assert run.pending == 1
+        assert run.reopen_revision() == 2
+        assert run.pending == 0
+        assert run.closed_dropped == 2
+        transport.calls.clear()
+        run.log_sample(sample_id="q2", value=0.7, judged="correct")
+        run.finish()
+        assert run.flush() == 2
+        assert self._call_revisions(transport) == [("log_sample", 2), ("finish", 2)]
+
+    def test_create_record_is_kept_while_closed_revision_records_are_dropped(self, tmp_path):
+        transport = self._ClosedServer({1})
+        run = self._run(tmp_path, transport)
+        run._revisions.adopt(1)
+        run._closed_revisions.add(1)
+        run._queue.enqueue(
+            "sample",
+            1,
+            {
+                "sample_id": "q_old",
+                "metric": "accuracy",
+                "value": 1.0,
+                "judged": "correct",
+                "output": None,
+                "reason": None,
+                "project_id": None,
+                "dataset_version_id": None,
+            },
+        )
+        assert run.reopen_revision() == 2
+        assert run.closed_dropped == 1
+        assert [r.kind for r in run._queue.pending()] == ["create"]
+
+    def test_rebuilt_handle_does_not_replay_the_closed_revision(self, tmp_path):
+        transport = self._ClosedServer({1})
+        first = self._run(tmp_path, transport)
+        first.log_sample(sample_id="q_late", value=0.5, judged="correct")
+        with pytest.raises(EvalServerRejection):
+            first.flush()
+        assert first.pending == 0
+        assert first.closed_dropped == 1
+
+        restarted = self._run(tmp_path, transport, eval_id=first.eval_id)
+        assert restarted.pending == 0
+        assert restarted.log_sample(sample_id="q_after", value=1.0, judged="correct") == 2
+        restarted.finish()
+        transport.calls.clear()
+        assert restarted.flush() == 2
+        assert self._call_revisions(transport) == [("log_sample", 2), ("finish", 2)]
+        assert restarted.state == "FINISHED"
+
+    def test_unconfirmed_local_finish_is_still_replayed_after_reopen(self, tmp_path):
+        transport = RecordingTransport()
+        run = self._run(tmp_path, transport)
+        run.log_sample(sample_id="q1", value=0.5, judged="correct")
+        run.finish()
+        assert run.reopen_revision() == 2
+        run.log_sample(sample_id="q2", value=0.7, judged="correct")
+        run.finish()
+        assert run.closed_dropped == 0
+        assert run.flush() == 5
+        assert [name for name, _ in transport.calls] == [
+            "create",
+            "log_sample",
+            "finish",
+            "log_sample",
+            "finish",
+        ]
+        assert run.state == "FINISHED"
+
+
 class TestMetricAndScoringRuleRefs:
     """两个引用字段：`metric` 必须已是规范 Series key，`scoring_rule` 形如 name@version。"""
 

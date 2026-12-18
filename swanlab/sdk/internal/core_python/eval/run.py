@@ -9,6 +9,7 @@ samples / finish 直连 House）。摘要、计数、覆盖全部由 House 从 s
 - 创建即 ``RUNNING``；``finish()`` 之后不可再上报（``log_sample`` 抛错）；
 - 要出更高修订：``reopen_revision()`` 把状态带回 ``RUNNING`` 并打开下一个修订，或用同一
   ``eval_id`` 续传（新对象从修订号状态文件继续，首条样本进入 N+1）；再 ``finish()`` 封口；
+  已确认封口（``REVISION_CLOSED``）的旧修订待发记录不会再重放，并计入 ``closed_dropped``；
 - ``log_sample()`` 要求 sample_id 合法且在本评测内唯一；
 - ``dataset_version`` 必须已归一化，未归一化直接拒绝而不是替调用方改写。
 """
@@ -133,6 +134,9 @@ class EvalRun:
         self._current_revision: int = 0
         #: 因 STALE_REVISION 被丢弃的过期记录数（不静默：它说明本地水位曾落后于服务端）
         self.stale_dropped: int = 0
+        #: 因修订已封口（REVISION_CLOSED）被移出待发队列的旧修订记录数（不静默丢弃）
+        self.closed_dropped: int = 0
+        self._closed_revisions: set[int] = set()
         self._transport: EvalTransport = transport or RecordingTransport()
 
         import pathlib
@@ -467,10 +471,42 @@ class EvalRun:
         用于 rev N 已封口（``FINISHED``/``FAILED``）或 ``REVISION_CLOSED`` 之后继续写：
         本地状态回到 ``RUNNING``，后续 ``log_sample`` 落在 N+1，再由 ``finish`` 封口。
         House 对更高修订写入/封口会把整条评估带回 ``RUNNING``。
+
+        已被服务端确认封口（``REVISION_CLOSED``）的修订留下的待发记录（``create``
+        除外）不会再重放，也不会阻塞新修订：它们会移出队列并计入 :attr:`closed_dropped`。
+        尚未确认封口的本地记录不受影响（例如刚 ``finish()`` 还没 ``flush()`` 的修订）。
         """
+        self._drop_closed_revisions()
         self._state = RUNNING
         self._revision_open = False
         return self._open_revision()
+
+    def _drop_closed_revisions(self) -> int:
+        """把已确认封口修订的待发记录（``create`` 除外）移出队列并计数。
+
+        这些记录重放多少次都只会再收到同一个 ``REVISION_CLOSED``，留在队首会把更高
+        修订的新样本/封口全部挡住。出队不是静默丢失：每条都计入 :attr:`closed_dropped`，
+        同时释放样本标识与本地暂存媒体，调用方可在新修订里重报同一题。
+        """
+        if not self._closed_revisions:
+            return 0
+        kept = []
+        dropped = 0
+        for record in self._queue.pending():
+            if record.kind != "create" and record.revision in self._closed_revisions:
+                dropped += 1
+                if record.kind == "sample":
+                    sample_id = record.payload.get("sample_id")
+                    metric = record.payload.get("metric")
+                    if isinstance(sample_id, str) and isinstance(metric, str):
+                        self._samples.discard(metric, sample_id, record.revision)
+                remove_staged_media(self._state_dir, record.payload.get("media"))
+                continue
+            kept.append(record)
+        if dropped:
+            self._queue._rewrite(kept)  # noqa: SLF001 - 同一个模块的队列内务
+            self.closed_dropped += dropped
+        return dropped
 
     #: 按记录类型区分"这条记录本身永远不会成功"的业务拒绝：内容不变，重放多少次都是同一个答复。
     #: 留在队首会把它后面的记录（包括用来补数据的那条）全部挡住，所以让它出队；拒绝照样抛给调用方。
@@ -496,6 +532,8 @@ class EvalRun:
 
         发送函数返回 False（例如网络错误）时立即停止，剩余记录原样留在盘上。
         被 :attr:`DEAD_REJECTIONS` 拒绝的那一条会出队（它永远不可能成功），其余保留。
+        ``REVISION_CLOSED`` 表示该修订已被服务端封口：这个修订的待发记录（``create``
+        除外）全部移出队列并计入 :attr:`closed_dropped`，避免下一次重放/新修订被它们阻塞。
         """
         sent = 0
 
@@ -557,13 +595,20 @@ class EvalRun:
                     if isinstance(sample_id, str) and isinstance(metric, str):
                         self._samples.discard(metric, sample_id, record.revision)
                     remove_staged_media(self._state_dir, record.payload.get("media"))
+                if rejection.code is EvalErrorCode.REVISION_CLOSED and record.kind != "create":
+                    self._closed_revisions.add(record.revision)
                 raise rejection
             # 其它异常（例如配置缺失、未知错误）是配置/编程错误，必须让调用方看见，
             # 不能被"0 条已发送"悄悄吞掉；此时记录同样保留在盘上。
             sent += 1
             return True
 
-        list(self._queue.drain(send, drop_dead=self._is_dead_rejection))
+        try:
+            list(self._queue.drain(send, drop_dead=self._is_dead_rejection))
+        except EvalServerRejection as rejection:
+            if rejection.code is EvalErrorCode.REVISION_CLOSED:
+                self._drop_closed_revisions()
+            raise
         return sent
 
     def _upload_sample_media(self, record: QueueRecord) -> None:
