@@ -2,10 +2,12 @@
 package fs
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 const (
@@ -114,10 +116,41 @@ func MirrorPath(base, name string) string {
 	return filepath.Join(append([]string{base}, WindowsParts(name)...)...)
 }
 
+type atomicOps struct {
+	write          func(*os.File, []byte) error
+	sync           func(*os.File) error
+	chmod          func(string, os.FileMode) error
+	bestEffortPerm bool
+}
+
+func defaultAtomicOps(bestEffortPerm bool) atomicOps {
+	return atomicOps{
+		write:          writeFileData,
+		sync:           (*os.File).Sync,
+		chmod:          os.Chmod,
+		bestEffortPerm: bestEffortPerm,
+	}
+}
+
+func isIgnorableChmodErr(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL)
+}
+
+func isUnsupportedSyncErr(err error) bool {
+	return errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.EINVAL)
+}
+
 // WriteAtomic 将 data 原子写入 path：创建同目录临时文件 → 写入 → 可选 fsync → chmod → rename → 可选 syncDir。
-// 任一步失败均不会破坏已有目标文件，且会清理临时文件。
+// 任一步失败均不会破坏已有目标文件，且会清理临时文件；不支持 fsync 的文件系统（EINVAL/ErrUnsupported）自动降级。
 func WriteAtomic(path string, data []byte, perm os.FileMode, durable bool) error {
-	return writeAtomic(path, data, perm, durable, writeFileData)
+	return writeAtomic(path, data, perm, durable, defaultAtomicOps(false))
+}
+
+// WriteAtomicBestEffortPerm 与 WriteAtomic 相同，但在不支持 chmod 的文件系统
+// （如 SMB/CIFS、NFS root_squash、对象存储 FUSE）上忽略权限设置错误，保留挂载默认权限。
+// 适用于非安全敏感数据文件（如 checkpoint.json）；port-file 等 0600 敏感文件应继续使用 WriteAtomic。
+func WriteAtomicBestEffortPerm(path string, data []byte, perm os.FileMode, durable bool) error {
+	return writeAtomic(path, data, perm, durable, defaultAtomicOps(true))
 }
 
 func writeAtomic(
@@ -125,7 +158,7 @@ func writeAtomic(
 	data []byte,
 	perm os.FileMode,
 	durable bool,
-	writeFn func(*os.File, []byte) error,
+	ops atomicOps,
 ) error {
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp.*")
@@ -140,12 +173,12 @@ func writeAtomic(
 		}
 	}()
 
-	if err = writeFn(tmp, data); err != nil {
+	if err = ops.write(tmp, data); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if durable {
-		if err = tmp.Sync(); err != nil {
+		if err = ops.sync(tmp); err != nil && !isUnsupportedSyncErr(err) {
 			_ = tmp.Close()
 			return fmt.Errorf("sync temp file: %w", err)
 		}
@@ -153,8 +186,10 @@ func writeAtomic(
 	if err = tmp.Close(); err != nil {
 		return fmt.Errorf("close temp file: %w", err)
 	}
-	if err = os.Chmod(tmpName, perm); err != nil {
-		return fmt.Errorf("chmod temp file: %w", err)
+	if err = ops.chmod(tmpName, perm); err != nil {
+		if !ops.bestEffortPerm || !isIgnorableChmodErr(err) {
+			return fmt.Errorf("chmod temp file: %w", err)
+		}
 	}
 	if err = os.Rename(tmpName, path); err != nil {
 		return fmt.Errorf("commit atomic file: %w", err)

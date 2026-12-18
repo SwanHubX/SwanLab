@@ -221,7 +221,7 @@ def test_get_operation_stats_handles_prestart_and_transient_errors(patch_sync_de
     assert core.deliver_sync_start(DeliverSyncStartRequest()).success is True
     assert core.deliver_sync_flush().success is True
 
-    sync_rpcs[0].stats_error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "temporary blip")
+    sync_rpcs[0].stats_error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "temporary blip")
     err_stats = core.get_operation_stats()
     assert err_stats.success is False
     assert "temporary blip" in err_stats.message

@@ -2,7 +2,7 @@
 @author: Nexisato
 @file: test_impl_sync.py
 @time: 2026/11/18
-@description: create_core_sync 路由、缺失二进制回退与 client.current_api_key 兜底测试。
+@description: create_core_sync 的 CoreGo 路由、core_python 回切、缺失二进制回退与 client.current_api_key 兜底测试。
 """
 
 from pathlib import Path
@@ -19,19 +19,7 @@ from swanlab.sdk.internal.pkg import helper
 from swanlab.sdk.protocol import CoreEnum
 
 
-def test_create_core_sync_defaults_to_core_sync_python(monkeypatch):
-    def fail() -> Path:
-        raise AssertionError("default python sync path must not locate core binary")
-
-    monkeypatch.setattr(runtime_module, "locate_core_binary", fail)
-
-    core = impl.create_core_sync()
-
-    assert helper.get_core_impl() == "python"
-    assert isinstance(core, CoreSyncPython)
-
-
-def test_create_core_sync_core_go_opt_in(monkeypatch, tmp_path: Path):
+def test_create_core_sync_uses_core_go_when_binary_available(monkeypatch, tmp_path: Path):
     helper.set_core_impl(CoreEnum.CORE)
     binary = tmp_path / "swanlab-core"
     binary.write_text("#!/bin/sh\n", encoding="utf-8")

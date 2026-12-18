@@ -177,7 +177,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                     self._detach
                     and not launcher.owns_process
                     and exc.stage is Stage.SPINUP
-                    and exc.reason in (ReasonCode.FAILED_PRECONDITION, ReasonCode.GRPC_UNAVAILABLE)
+                    and exc.reason in (ReasonCode.FAILED_PRECONDITION, ReasonCode.RPC_UNAVAILABLE)
                 )
                 if not retryable_shutdown or attempt == max_attempts - 1:
                     raise
@@ -252,8 +252,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                     failure.stage,
                     failure.reason,
                     f"{failure.message}; owned core process exited",
-                    grpc_name=failure.grpc_name,
-                    grpc_code=failure.grpc_code,
+                    status_name=failure.status_name,
+                    status_code=failure.status_code,
                     detail=failure.detail,
                     cause=failure,
                     retryable=False,
