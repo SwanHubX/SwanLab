@@ -326,8 +326,11 @@ def test_stale_revision_becomes_a_rejection_carrying_the_watermark():
     rejection = excinfo.value
     assert rejection.code is EvalErrorCode.STALE_REVISION
     assert rejection.server_revision == 7
-    assert rejection.retryable is True
+    # 原样重放同一条会再次 409：必须先 resync_revision() 采纳水位
+    assert rejection.retryable is False
+    assert rejection.next_action == "resync_revision"
     assert "currentRevision=7" in str(rejection) and "resync_revision()" in str(rejection)
+    assert str(rejection).count("resync_revision()") == 1
 
 
 def test_revision_closed_is_distinguishable_and_carries_no_watermark():
@@ -336,8 +339,14 @@ def test_revision_closed_is_distinguishable_and_carries_no_watermark():
     )
     with pytest.raises(EvalServerRejection) as excinfo:
         transport(session).finish(finish_payload(revision=9))
-    assert excinfo.value.code is EvalErrorCode.REVISION_CLOSED
-    assert excinfo.value.server_revision is None
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.REVISION_CLOSED
+    assert rejection.server_revision is None
+    # 修订已封口：不要重放同一条，保留的数据不会丢，调用 reopen_revision() 开 N+1
+    assert rejection.retryable is False
+    assert rejection.next_action == "reopen_revision"
+    assert "reopen_revision()" in str(rejection)
+    assert "data is kept" in str(rejection)
 
 
 def test_batch_409_with_a_codes_list_is_understood():
@@ -562,8 +571,11 @@ def test_eval_busy_503_is_typed_and_retryable():
     )
     with pytest.raises(EvalServerRejection) as excinfo:
         transport(session).log_sample(sample_payload())
-    assert excinfo.value.code is EvalErrorCode.EVAL_BUSY
-    assert excinfo.value.retryable is True
+    rejection = excinfo.value
+    assert rejection.code is EvalErrorCode.EVAL_BUSY
+    assert rejection.retryable is True
+    assert rejection.next_action == "retry"
+    assert "retry flush() later" in str(rejection)
 
 
 def test_media_rejections_are_typed_and_carry_the_sample_id():
@@ -624,8 +636,10 @@ def test_media_rejections_are_typed_and_carry_the_sample_id():
     rejection = excinfo.value
     assert rejection.code is EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE
     assert rejection.retryable is True
+    assert rejection.next_action == "retry"
     assert rejection.sample_id == "q_001"
     assert "MEDIA_STORAGE_UNAVAILABLE" in str(rejection)
+    assert "retry flush() later" in str(rejection)
 
 
 # --------------------------------------------------------------------------- error translation
@@ -666,13 +680,92 @@ def test_the_same_body_at_400_and_elsewhere_means_different_things():
             transport(other).finish(finish_payload(revision=1))
         assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN, status
         assert excinfo.value.retryable is True, status
-        assert "METRIC_NOT_REPORTED" in str(excinfo.value)  # 上游原话仍然带出来
+        assert excinfo.value.next_action == "retry", status
+        text = str(excinfo.value)
+        assert "METRIC_NOT_REPORTED" in text  # 上游原话仍然带出来
+        assert "retry flush() later" in text
+        assert text.count("the server did not confirm the outcome") == 1
 
 
 def test_summary_and_sealing_codes_are_gone():
     """新写契约不再有 summary 调用，也没有封口中间态码。"""
     assert not hasattr(HttpEvalTransport, "log_summary")
     assert not hasattr(EvalErrorCode, "SEAL_IN_PROGRESS")
+
+
+# code -> (retryable, next_action, hint cue expected in message when not already present)
+_RECOVERY_TABLE = {
+    EvalErrorCode.STALE_REVISION: (False, "resync_revision", "resync_revision()"),
+    EvalErrorCode.REVISION_CLOSED: (False, "reopen_revision", "reopen_revision()"),
+    EvalErrorCode.DIGEST_MISMATCH: (False, "fix_manifest_digest", "replaying the same record will not succeed"),
+    EvalErrorCode.EVAL_METRICS_IMMUTABLE: (False, "fix_declaration", "declared metrics are fixed per evalId"),
+    EvalErrorCode.TERMINAL_STATE_CONFLICT: (False, "adopt_server_status", "adopt the server's currentStatus"),
+    EvalErrorCode.METRIC_NOT_REPORTED: (False, "report_missing_metrics", "report the missing metrics"),
+    EvalErrorCode.METRIC_NOT_DECLARED: (False, "fix_metric", "use a metric declared"),
+    EvalErrorCode.REVISION_HAS_NO_SAMPLES: (False, "report_samples", "report samples first"),
+    EvalErrorCode.EVAL_NOT_DECLARED: (False, "create_eval", "ensure the evaluation was created"),
+    EvalErrorCode.DECLARATION_MISMATCH: (False, "fix_declaration", "align project_id/dataset_version"),
+    EvalErrorCode.INVALID_SAMPLE: (False, "fix_sample", "fix this sample"),
+    EvalErrorCode.OUTPUT_TOO_LONG: (False, "shorten_output", "shorten output/reason"),
+    EvalErrorCode.INVALID_MEDIA: (False, "fix_media", "fix this media reference"),
+    EvalErrorCode.MEDIA_OBJECT_INVALID: (False, "fix_media", "fix or re-upload"),
+    EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE: (True, "retry", "retry flush() later"),
+    EvalErrorCode.EVAL_BUSY: (True, "retry", "retry flush() later"),
+    EvalErrorCode.OUTCOME_UNKNOWN: (True, "retry", "retry flush() later"),
+}
+
+
+def test_every_error_code_pins_retryable_and_next_action():
+    """完整对照表：只有“同一条记录原样重放可能成功”的码为 retryable，下一步动作由码唯一决定。"""
+    assert set(_RECOVERY_TABLE) == set(EvalErrorCode)
+    retryable_codes = {code for code, (retryable, _, _) in _RECOVERY_TABLE.items() if retryable}
+    assert retryable_codes == {
+        EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE,
+        EvalErrorCode.EVAL_BUSY,
+        EvalErrorCode.OUTCOME_UNKNOWN,
+    }
+    for code, (retryable, next_action, cue) in _RECOVERY_TABLE.items():
+        rejection = EvalServerRejection(code, message="server said no")
+        assert rejection.retryable is retryable, code
+        assert rejection.next_action == next_action, code
+        text = str(rejection)
+        assert code.value in text
+        assert cue in text, (code, text)
+        # 只补一次：已经带指引的消息不再追加同一段提示
+        with_cue = EvalServerRejection(code, message=f"server said no: {cue}")
+        assert str(with_cue).count(cue) == 1, code
+
+
+def test_recovery_hint_is_appended_once_and_keeps_structured_diagnostics():
+    """文案回归：缺指引时补上，已有指引时不重复；原有诊断字段不丢。"""
+    closed = EvalServerRejection(EvalErrorCode.REVISION_CLOSED, message="revision is sealed")
+    assert str(closed).startswith("REVISION_CLOSED: revision is sealed")
+    assert closed.retryable is False
+    assert closed.next_action == "reopen_revision"
+    assert "your data is kept" in str(closed) and "do not replay this record" in str(closed)
+    assert str(closed).count("reopen_revision()") == 1
+
+    stale_already = EvalServerRejection(
+        EvalErrorCode.STALE_REVISION,
+        server_revision=7,
+        message="STALE_REVISION: stale (currentRevision=7; adopt it with resync_revision() before replaying)",
+    )
+    assert "currentRevision=7" in str(stale_already)
+    assert "adopt it with resync_revision()" in str(stale_already)
+    assert str(stale_already).count("resync_revision()") == 1  # 原文已有指引，不再追加
+    assert stale_already.next_action == "resync_revision"
+
+    busy = EvalServerRejection(EvalErrorCode.EVAL_BUSY, message="could not acquire eval write lock")
+    assert busy.retryable is True and busy.next_action == "retry"
+    assert "the record is kept" in str(busy) and "retry flush() later" in str(busy)
+
+    unknown = EvalServerRejection(
+        EvalErrorCode.OUTCOME_UNKNOWN,
+        message="HTTP 502: not the contracted status; the server did not confirm the outcome, so this record must be replayed",
+    )
+    assert str(unknown).count("the server did not confirm the outcome") == 1
+    assert "the record is kept" in str(unknown) and "retry flush() later" in str(unknown)
+    assert unknown.retryable is True and unknown.next_action == "retry"
 
 
 # --------------------------------------------------------------------------- client mode
