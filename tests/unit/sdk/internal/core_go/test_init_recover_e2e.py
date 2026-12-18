@@ -104,6 +104,34 @@ def test_online_init_502_recovers_and_keeps_url_after_context_exit(
     assert state.stop_states == ["FINISHED"]
 
 
+@pytest.mark.parametrize("status", [400, 408, 422])
+def test_online_startup_server_status_enters_recovery(
+    tmp_path: Path, status, require_core_binary, start_mock_cloud, assert_no_owned_core_process
+):
+    """正常启动时项目接口返回非认证 4xx，Go core 应进入恢复而非抛错中断训练。"""
+    if py_client.exists():
+        py_client.reset()
+    # 登录与 /api/auth/verify 正常，项目接口返回服务端状态
+    with start_mock_cloud(server_status=status, house_status=200, login_status=200) as cloud:
+        state = cloud.state
+        run = swanlab.init(
+            mode="online",
+            on_online_error="offline",
+            project="server-status-recover",
+            settings=_base_settings(cloud.url, tmp_path / "logs"),
+        )
+        assert run.mode == "online"
+        run.log({"loss": 0.5}, step=1)
+        started = time.monotonic()
+        run.finish()
+        assert time.monotonic() - started < 3.0
+        run_files = list(Path(run.dir).glob("run-*.swanlab"))
+        assert run_files and run_files[0].stat().st_size > 0
+
+    assert_no_owned_core_process()
+    assert state.exp_creates == 0
+
+
 @pytest.mark.parametrize(
     "cloud_kwargs",
     [
@@ -112,6 +140,7 @@ def test_online_init_502_recovers_and_keeps_url_after_context_exit(
             {"server_status": 200, "house_status": 200, "login_status": 500},
             id="retrying_cloud_attach",
         ),
+        pytest.param({"server_status": 400, "house_status": 400}, id="login_4xx_enters_recovery"),
     ],
 )
 def test_online_finish_abandons_pending_cloud_recovery(

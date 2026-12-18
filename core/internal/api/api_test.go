@@ -317,6 +317,8 @@ func TestExperimentSummaryRejectsInvalidCreatedAt(t *testing.T) {
 	svc, _ := newTestClient(t, cloud, client.Options{})
 	if _, err := svc.ExperimentSummary(context.Background(), "proj-1", "exp-1", ""); err == nil {
 		t.Fatal("expected error for empty createdAt")
+	} else if !client.IsInvalidResponse(err) {
+		t.Fatalf("err = %v, want ErrInvalidResponse so startup treats it as a cloud failure", err)
 	}
 	if got := cloud.CountFor(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-1"); got != 0 {
 		t.Fatalf("summary requests = %d, want 0", got)

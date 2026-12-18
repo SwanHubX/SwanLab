@@ -221,13 +221,16 @@ func (c *Client) ExperimentSummary(
 	ctx context.Context,
 	projectID, experimentID, createdAt string,
 ) (*Summary, error) {
+	path := fmt.Sprintf("/house/metrics/summaries/%s/%s", pathSegment(projectID), pathSegment(experimentID))
 	seconds, err := parseResponseTimestamp(createdAt)
 	if err != nil {
-		return nil, fmt.Errorf("api: invalid experiment createdAt %q: %w", createdAt, err)
+		return nil, client.NewProtocolError(
+			http.MethodGet, path, "invalid_experiment",
+			fmt.Sprintf("invalid experiment createdAt %q: %v", createdAt, err), err)
 	}
 	res, err := c.http.Do(ctx, client.Request{
 		Method: http.MethodGet,
-		Path:   fmt.Sprintf("/house/metrics/summaries/%s/%s", pathSegment(projectID), pathSegment(experimentID)),
+		Path:   path,
 		// "all" 取值与 Python requests 对 bool 的序列化保持一致（"True"）。
 		Query: map[string]string{"all": "True", "createdAt": strconv.FormatInt(seconds, 10)},
 	})

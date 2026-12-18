@@ -144,8 +144,9 @@ def init(
     :param mode: Run mode. Options: "online" (sync to cloud), "local" (local only),
         "offline" (save locally for later sync), "disabled" (no logging). Defaults to "online".
     :param on_online_error: Behavior when SwanLab online service fails to connect or authenticate
-        in online mode. Transient connection/server failures and authentication errors (401/403)
-        are handled according to this policy; configuration errors still raise. Options: "offline"
+        during startup in online mode. Server responses (non-auth 4xx/5xx, malformed responses),
+        connection failures and authentication errors (401/403) are handled according to this policy;
+        local configuration/parameter errors still raise. Options: "offline"
         (keep online mode and save locally while retrying the connection on transient outages, or
         fall back to offline mode on auth/unrecoverable errors; stop pending cloud recovery when the
         run finishes and keep data locally for sync), "disabled" (no logging), "raise".

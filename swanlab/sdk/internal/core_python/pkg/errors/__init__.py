@@ -32,10 +32,9 @@ def classify_start_error(exc: BaseException) -> CoreErrorKind:
         status = getattr(exc.response, "status_code", None)
         if status in (401, 403):
             return CORE_ERROR_KIND_AUTH
-        # 没有响应通常意味着请求未完成或响应无法解析，按服务异常处理
-        if status is None or status in (408, 429) or status >= 500:
-            return CORE_ERROR_KIND_TRANSIENT
-        return CORE_ERROR_KIND_OTHER
+        # 服务端已响应（包括任意 4xx/5xx 或不可解析的响应体）都属于云端失败，
+        # 启动阶段统一按瞬态处理，交由 on_online_error 降级，不因服务端状态中断训练。
+        return CORE_ERROR_KIND_TRANSIENT
     # 注意：InvalidURL 等配置错误是 RequestException 的子类，必须先判断，
     # 避免坏 URL 被当成瞬时错误降级。
     if isinstance(exc, _CONFIG_ERRORS):

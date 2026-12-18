@@ -792,6 +792,24 @@ class TestInitOnlineStartFallback:
         with pytest.raises(RuntimeError):
             init(mode="online", project=PROJECT, on_online_error="raise")
 
+    @pytest.mark.parametrize("status", [400, 408, 422])
+    def test_project_server_status_degrades_to_offline(self, logged_in_client, rsps, offline_warnings, status):
+        """服务端返回的 4xx 不应中断训练，默认按策略降级。"""
+        rsps.add(responses_lib.GET, self.PROJECT_URL, json={"message": "server status"}, status=status)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        run.finish()
+
+    @pytest.mark.parametrize("status", [400, 408, 422])
+    def test_project_server_status_with_raise_policy(self, logged_in_client, rsps, status):
+        """显式 on_online_error='raise' 时，服务端 4xx 仍按用户要求抛错。"""
+        rsps.add(responses_lib.GET, self.PROJECT_URL, json={"message": "server status"}, status=status)
+
+        with pytest.raises(RuntimeError):
+            init(mode="online", project=PROJECT, on_online_error="raise")
+
     def test_project_forbidden_degrades_to_offline(self, logged_in_client, rsps, offline_warnings, offline_errors):
         rsps.add(responses_lib.GET, self.PROJECT_URL, json={"message": "forbidden"}, status=403)
 
@@ -939,6 +957,16 @@ class TestInitOnlineLoginFallback:
 
     def test_login_503_degrades_to_offline(self, rsps, mock_online_settings, offline_warnings):
         rsps.add(responses_lib.POST, self.LOGIN_URL, status=503)
+
+        run = init(mode="online", project=PROJECT)
+
+        self._assert_offline_run(run, offline_warnings)
+        run.finish()
+
+    @pytest.mark.parametrize("status", [400, 408, 422])
+    def test_login_server_status_degrades_to_offline(self, rsps, mock_online_settings, offline_warnings, status):
+        """登录接口返回任意服务端 4xx 时，同样降级而不中断训练。"""
+        rsps.add(responses_lib.POST, self.LOGIN_URL, json={"message": "server status"}, status=status)
 
         run = init(mode="online", project=PROJECT)
 

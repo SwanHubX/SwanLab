@@ -119,15 +119,24 @@ def test_invalid_login_payload_is_transient_but_not_recoverable():
     assert not is_recoverable_login_error(exc)
 
 
-def test_recoverable_login_error_keeps_network_and_5xx():
-    """网络错误和 408/429/5xx 允许后台恢复；401/403 与配置错误不允许。"""
+@pytest.mark.parametrize("status", [400, 404, 408, 409, 422, 429, 500, 503, 504])
+def test_server_status_login_error_is_recoverable(status):
+    """服务端返回的任意非认证状态（4xx/5xx）都允许后台恢复，不因状态码中断训练。"""
+    exc = _wrap(ApiError(MagicMock(status_code=status), method="POST", code=status))
+
+    assert is_transient_login_error(exc)
+    assert is_recoverable_login_error(exc)
+    assert not is_login_auth_error(exc)
+
+
+def test_network_error_is_recoverable_but_auth_and_config_are_not():
+    """网络错误允许后台恢复；401/403 与配置错误走认证/参数错误路径。"""
     assert is_recoverable_login_error(_wrap(requests.ConnectionError("boom")))
-    for status in (408, 429, 500, 503):
-        assert is_recoverable_login_error(_wrap(ApiError(MagicMock(status_code=status), method="POST", code=status)))
     for status in (401, 403):
-        assert not is_recoverable_login_error(
-            _wrap(ApiError(MagicMock(status_code=status), method="POST", code=status))
-        )
+        exc = _wrap(ApiError(MagicMock(status_code=status), method="POST", code=status))
+        assert not is_transient_login_error(exc)
+        assert not is_recoverable_login_error(exc)
+        assert is_login_auth_error(exc)
     assert not is_recoverable_login_error(_wrap(requests.exceptions.InvalidURL("bad url")))
 
 

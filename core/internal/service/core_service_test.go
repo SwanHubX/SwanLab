@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -512,9 +513,23 @@ func TestDeliverRunStartMapsCloudErrors(t *testing.T) {
 		want codes.Code
 	}{
 		{"auth", client.ErrNotAuthenticated, codes.Unauthenticated},
-		{"not found", &client.APIError{StatusCode: 404}, codes.NotFound},
+		{"bad request", &client.APIError{StatusCode: 400}, codes.Unavailable},
+		{"not found", &client.APIError{StatusCode: 404}, codes.Unavailable},
+		{"request timeout", &client.APIError{StatusCode: 408}, codes.Unavailable},
+		{"unprocessable", &client.APIError{StatusCode: 422}, codes.Unavailable},
+		{"rate limited", &client.APIError{StatusCode: 429, Retryable: true}, codes.Unavailable},
 		{"unavailable", &client.APIError{StatusCode: 503, Retryable: true}, codes.Unavailable},
+		{
+			"invalid response",
+			client.NewProtocolError(http.MethodGet, "/api/project/alice/demo", "invalid_project", "missing cuid", nil),
+			codes.Unavailable,
+		},
+		{"wrapped invalid response", fmt.Errorf("start: %w", client.ErrInvalidResponse), codes.Unavailable},
+		{"server unreachable", fmt.Errorf("%w: /api/health", manager.ErrServerUnreachable), codes.Unavailable},
 		{"invalid start", fmt.Errorf("start: %w", manager.ErrInvalidStartRecord), codes.InvalidArgument},
+		{"invalid settings", fmt.Errorf("start: %w", manager.ErrInvalidSettings), codes.InvalidArgument},
+		{"missing key", client.ErrMissingAPIKey, codes.InvalidArgument},
+		{"local error", fmt.Errorf("local store unavailable"), codes.Internal},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

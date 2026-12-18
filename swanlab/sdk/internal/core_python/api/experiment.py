@@ -55,11 +55,9 @@ def create_or_resume_experiment(
     if resume == "must":
         if run_id is None:
             raise ValueError("run_id must be provided when resume is 'must'")
-        try:
-            client.get(f"/project/{username}/{project}/runs/{run_id}", retries=retries)
-        except ApiError as e:
-            if e.response.status_code == 404 and e.response.reason == "Not Found":
-                raise RuntimeError(f"Experiment {run_id} does not exist in project {project}")
+        # 服务端返回的状态（包括 404）保留为 ApiError，由启动阶段统一决定降级；
+        # 本地缺少 run_id 仍由上面的 ValueError 直接报错。
+        client.get(f"/project/{username}/{project}/runs/{run_id}", retries=retries)
     labels = [{"name": tag} for tag in tags] if tags else []
     current_ts = Timestamp()
     current_ts.GetCurrentTime()
@@ -91,9 +89,15 @@ def create_or_resume_experiment(
         exp_resp = client.get(f"/project/{username}/{project}/runs/{experiment['cuid']}", retries=retries)
         created_at_for_response = exp_resp.data.get("createdAt", "")
         if not created_at_for_response:
-            raise ValueError(
-                f"SwanLab online service did not return createdAt for experiment {experiment['cuid']}; "
-                "please upgrade your SwanLab deployment"
+            raise ApiError(
+                None,
+                method="GET",
+                code="invalid_experiment",
+                message=(
+                    f"SwanLab online service did not return createdAt for experiment {experiment['cuid']}; "
+                    "please upgrade your SwanLab deployment"
+                ),
+                retryable=False,
             )
         experiment["createdAt"] = created_at_for_response
     return resp.data, resp.raw.status_code == 201
@@ -112,9 +116,18 @@ def get_experiment_summary(
     :param experiment_id: 所属实验ID
     :param created_at: 实验创建时间（ISO 8601 字符串或秒/毫秒时间戳），作为数据入库时间的查询下界
     :param retries: 覆盖会话默认重试次数；None 使用会话默认值
-    :raises ValueError: created_at 缺失或无法解析时抛出，避免回退到全历史扫描导致慢查询
+    :raises ApiError: created_at 缺失或无法解析时抛出，避免回退到全历史扫描导致慢查询
     """
-    ts = parse_resp_timestamp_s(created_at)
+    try:
+        ts = parse_resp_timestamp_s(created_at)
+    except ValueError as e:
+        raise ApiError(
+            None,
+            method="GET",
+            code="invalid_experiment",
+            message=f"SwanLab online service returned an invalid experiment createdAt {created_at!r}: {e}",
+            retryable=False,
+        ) from e
     resp = client.get(
         f"/house/metrics/summaries/{project_id}/{experiment_id}",
         {"all": True, "createdAt": ts},

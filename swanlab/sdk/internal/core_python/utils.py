@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.run.v1.run_pb2 import StartRecord
 from swanlab.sdk.internal.core_python.api.experiment import (
     create_or_resume_experiment as api_create_or_resume_experiment,
@@ -64,7 +65,14 @@ def prepare_experiment_start(record: StartRecord, *, retries: Optional[int] = No
         created_at=record.started_at,
         retries=retries,
     )
-    assert experiment.get("name"), "create_or_resume_experiment() returned an experiment without a name."
+    if not experiment.get("name"):
+        raise ApiError(
+            None,
+            method="POST",
+            code="invalid_experiment",
+            message="SwanLab online service returned an experiment without a name.",
+            retryable=False,
+        )
 
     return PrepareExperimentStartResult(
         username=username,

@@ -44,14 +44,16 @@ def _unwrap_auth_error(exc: BaseException) -> BaseException:
 
 def is_transient_login_error(exc: BaseException) -> bool:
     """
-    判断登录异常是否属于服务不可用类错误。
+    判断登录异常是否来自服务端状态，允许按策略恢复或降级。
 
     Client 首次认证会把底层异常统一包装为 ``AuthenticationError``，原始异常保留在 ``__cause__`` 中， 因此这里只解包一层即可判断真实原因。
+    服务端返回的任意 HTTP 状态（除 401/403 由 ``is_login_auth_error`` 单独归类）或不可解析的响应，
+    都属于云端失败，不应中断训练；本地配置与参数错误仍返回 False 并由调用方抛出。
     """
     exc = _unwrap_auth_error(exc)
     if isinstance(exc, ApiError):
         status = getattr(exc.response, "status_code", None)
-        return status is None or status in (408, 429) or status >= 500
+        return status not in (401, 403)
     # URL / 协议配置错误重试和降级都无法解决
     if isinstance(exc, (InvalidURL, MissingSchema, InvalidSchema)):
         return False
@@ -62,8 +64,8 @@ def is_recoverable_login_error(exc: BaseException) -> bool:
     """
     判断登录失败是否允许交给 Core 在后台重试。
 
-    网络错误和 408/429/5xx 可以重试；2xx 但响应不是有效 JSON，或缺少
-    ``sid``/``expiredAt``/用户信息，属于服务端协议错误，重试不会成功。
+    网络错误和服务端响应错误可以交给 Go Core 继续恢复；2xx 但响应不是有效 JSON，或缺少
+    ``sid``/``expiredAt``/用户信息，属于不可恢复的响应协议错误，重试不会成功，但仍会走离线降级。
     不满足恢复条件时按 ``on_online_error`` 降级，不改变 CorePython/#1816 的行为。
     """
     exc = _unwrap_auth_error(exc)

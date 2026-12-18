@@ -5,6 +5,7 @@ from unittest.mock import MagicMock
 import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.run.v1.run_pb2 import RUN_STATE_ABORTED, RUN_STATE_FINISHED
 from swanlab.sdk.internal.core_python.api import experiment as experiment_api
 
@@ -96,10 +97,35 @@ def test_resume_raises_when_get_also_missing_created_at(monkeypatch):
     monkeypatch.setattr(experiment_api.client, "post", post)
     monkeypatch.setattr(experiment_api.client, "get", get)
 
-    with pytest.raises(ValueError, match="upgrade your SwanLab deployment"):
+    with pytest.raises(ApiError, match="upgrade your SwanLab deployment") as exc_info:
         _call_create_or_resume()
+    assert exc_info.value.code == "invalid_experiment"
 
     get.assert_called_once_with("/project/alice/demo/runs/experiment-id", retries=None)
+
+
+def test_resume_must_not_found_keeps_server_api_error(monkeypatch):
+    """resume=must 查不到实验时保留服务端 ApiError，由启动阶段决定降级而非中断训练。"""
+    response = SimpleNamespace(status_code=404, reason="Not Found", url="https://api.test/runs/experiment-id")
+    get = MagicMock(side_effect=ApiError(response, method="GET", code="not_found", message="not found"))
+    monkeypatch.setattr(experiment_api.client, "get", get)
+
+    with pytest.raises(ApiError) as exc_info:
+        experiment_api.create_or_resume_experiment(
+            "alice",
+            "demo",
+            name="test-run",
+            resume="must",
+            run_id="experiment-id",
+            color="#abcdef",
+            description=None,
+            job_type=None,
+            group=None,
+            tags=None,
+            created_at=_created_at(),
+        )
+
+    assert exc_info.value.response.status_code == 404
 
 
 def test_create_or_resume_experiment_forwards_retries(monkeypatch):
