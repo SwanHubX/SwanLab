@@ -82,6 +82,19 @@ def _in_main_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
 
 
+def _finish_on_signal(run: "Run", message: str, error: str) -> None:
+    """信号 handler 的公共收尾逻辑。
+
+    Python 信号 handler 在主线程同步执行期间事件循环无法推进，因此不能无限等待
+    依赖事件循环的 asyncio async_log 任务，否则 SIGINT / SIGTERM 收尾会死锁。
+    """
+    if not run.alive:
+        return
+    with safe.block(message="SwanLab failed to finish run on signal"):
+        console.info(message)
+        run.finish(state="aborted", error=error, async_log_timeout=0)
+
+
 def with_api(cmd: str, must_alive: bool = True):
     """Run API 装饰器，统一处理：fork 检测、存活校验、线程安全
 
@@ -263,22 +276,19 @@ class Run:
         KeyboardInterrupt 可能无法正常传播到 excepthook。
         此 handler 作为额外防线，在信号层直接处理。
         """
-        if self.alive:
-            console.info("KeyboardInterrupt by user")
-            import traceback
-
-            stack = "".join(traceback.format_stack(frame)).strip() if frame is not None else ""
-            error = f"KeyboardInterrupt by user\n{stack}" if stack else "KeyboardInterrupt by user"
-            self.finish(state="aborted", error=error)
-        # 恢复原始 handler 并重新发送信号，让进程正常终止
-        signal.signal(signal.SIGINT, self._original_sigint_handler)
-        if self._original_sigint_handler is signal.SIG_IGN:
-            return  # Signal was ignored, do nothing.
-        if callable(self._original_sigint_handler):
-            self._original_sigint_handler(signum, frame)
-        else:
-            # The default handler (SIG_DFL) raises KeyboardInterrupt.
-            raise KeyboardInterrupt
+        stack = "".join(traceback.format_stack(frame)).strip() if frame is not None else ""
+        error = f"KeyboardInterrupt by user\n{stack}" if stack else "KeyboardInterrupt by user"
+        try:
+            _finish_on_signal(self, "KeyboardInterrupt by user", error)
+        finally:
+            # 恢复原始 handler 并重新发送信号，让进程正常终止
+            signal.signal(signal.SIGINT, self._original_sigint_handler)
+            if self._original_sigint_handler is not signal.SIG_IGN:
+                if callable(self._original_sigint_handler):
+                    self._original_sigint_handler(signum, frame)
+                else:
+                    # The default handler (SIG_DFL) raises KeyboardInterrupt.
+                    raise KeyboardInterrupt
 
     def _handle_sigterm(self, signum: int, frame: Any) -> None:
         """SIGTERM handler：在进程被终止前将实验标记为 aborted。
@@ -286,17 +296,16 @@ class Run:
         SIGTERM 的默认处理会直接终止进程，既不抛出异常也不执行 atexit。
         结束实验后恢复原始 handler 并重新发送信号，进程仍以 SIGTERM 的退出码结束。
         """
-        if self.alive:
-            console.info("Terminated by SIGTERM")
-            self.finish(state="aborted", error="Terminated by SIGTERM")
-        signal.signal(signal.SIGTERM, self._original_sigterm_handler)
-        if self._original_sigterm_handler is signal.SIG_IGN:
-            return
-        if callable(self._original_sigterm_handler):
-            self._original_sigterm_handler(signum, frame)
-        else:
-            # SIG_DFL：handler 已恢复为默认处理，重新发送信号让进程照常终止
-            os.kill(os.getpid(), signal.SIGTERM)
+        try:
+            _finish_on_signal(self, "Terminated by SIGTERM", "Terminated by SIGTERM")
+        finally:
+            signal.signal(signal.SIGTERM, self._original_sigterm_handler)
+            if self._original_sigterm_handler is not signal.SIG_IGN:
+                if callable(self._original_sigterm_handler):
+                    self._original_sigterm_handler(signum, frame)
+                else:
+                    # SIG_DFL：handler 已恢复为默认处理，重新发送信号让进程照常终止
+                    os.kill(os.getpid(), signal.SIGTERM)
 
     def _handle_atexit(self) -> None:
         """程序正常退出时自动结束当前运行"""
