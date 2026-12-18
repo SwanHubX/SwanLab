@@ -142,23 +142,42 @@ func (s *Session) waitAttach(ctx context.Context) error {
 // 已成功接入，保留已挂载的云端资源并交由正常排空流程上传；否则将云端状态标记为失败，
 // 让收尾流程立即释放会话并保留本地副本供后续同步。返回 true 表示确实放弃了未完成的恢复。
 func (s *Session) abandonPendingAttach() bool {
-	if state, _, _ := s.cloudStatus(); state != operationv1.CloudState_CLOUD_STATE_PENDING {
+	s.cloudMu.Lock()
+	if s.cloudState != operationv1.CloudState_CLOUD_STATE_PENDING {
+		s.cloudMu.Unlock()
 		return false
 	}
+	s.attachAbandoning = true
+	s.cloudMu.Unlock()
+
 	s.stopAttach()
-	if state, _, _ := s.cloudStatus(); state != operationv1.CloudState_CLOUD_STATE_PENDING {
-		return false
+
+	s.cloudMu.Lock()
+	if s.cloudState == operationv1.CloudState_CLOUD_STATE_PENDING {
+		s.cloudState = operationv1.CloudState_CLOUD_STATE_FAILED
+		s.cloudErr = errAttachAbandoned
 	}
-	s.markCloudFailed(errAttachAbandoned)
-	return true
+	abandoned := s.cloudState == operationv1.CloudState_CLOUD_STATE_FAILED && errors.Is(s.cloudErr, errAttachAbandoned)
+	s.attachAbandoning = false
+	s.closeAttachDoneLocked()
+	s.cloudMu.Unlock()
+	return abandoned
 }
 
 // runAttach 按退避重试创建云端实验，直到成功、遇到不可恢复错误或任务被取消。
 // 站点健康检查恢复只用于提前唤醒；多个会话同时恢复时随机错开请求。
 func (s *Session) runAttach(ctx context.Context, params attachParams) {
-	// 退出时关闭 attachDone，让等待连接结果的结束流程可以继续；
-	// 不修改 cloudState：既不能标记为成功，也不能误报为永久失败。
-	defer s.closeAttachDone()
+	// 退出时先结算状态，再关闭 attachDone，让等待连接结果的收尾流程看到最终状态。
+	// 普通取消（shutdown/rollback）保持 PENDING；训练结束触发的放弃则落为 FAILED。
+	defer func() {
+		s.cloudMu.Lock()
+		if s.attachAbandoning && s.cloudState == operationv1.CloudState_CLOUD_STATE_PENDING {
+			s.cloudState = operationv1.CloudState_CLOUD_STATE_FAILED
+			s.cloudErr = errAttachAbandoned
+		}
+		s.closeAttachDoneLocked()
+		s.cloudMu.Unlock()
+	}()
 	timing := params.timing.withDefaults()
 	var siteUpdates <-chan struct{}
 	if s.site != nil {
