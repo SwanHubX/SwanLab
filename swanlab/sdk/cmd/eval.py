@@ -102,6 +102,9 @@ def create_eval(
       回退到 ``RUNNING`` 并把那个修订重新打开，补报落回**同一个**修订后可以再封；
     - 要写更高修订：完成 rev N 后调用 ``reopen_revision()``（或续传同一个 ``eval_id``），
       状态回到 ``RUNNING``，下一批样本进入 N+1。
+    - 若写入/封口收到 ``REVISION_CLOSED``（该修订已被服务端封口）：该修订的待发记录
+      （``create`` 除外）会移出队列并计入 ``EvalRun.closed_dropped``，不会在下次
+      ``flush()`` 重放或阻塞新修订；``reopen_revision()`` 后在 N+1 修订重报即可。
 
     **拒绝与恢复指引**（``EvalServerRejection``）：
 

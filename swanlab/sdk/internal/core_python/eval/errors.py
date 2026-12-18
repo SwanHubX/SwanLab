@@ -10,8 +10,9 @@
      ``STALE_REVISION``              本地修订落后于服务端写水位：先采纳服务端
                                      ``currentRevision``（:meth:`EvalRun.resync_revision`），
                                      再重放；原样重试同一条只会再被拒
-     ``REVISION_CLOSED``             该修订已收尾：开更高修订
-                                     （:meth:`EvalRun.reopen_revision`）
+     ``REVISION_CLOSED``             该修订已收尾：旧修订的待发记录（``create``
+                                     除外）移出队列并计入 ``closed_dropped``；开更高
+                                     修订（:meth:`EvalRun.reopen_revision`）
      ``DIGEST_MISMATCH``             create 时同一版本已登记了不同内容：内容寻址冲突，
                                      重试永远不会成功
      ``EVAL_METRICS_IMMUTABLE``      create 时同一 ``evalId`` 已用另一组指标声明过：
