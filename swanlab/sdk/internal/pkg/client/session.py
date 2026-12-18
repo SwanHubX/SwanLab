@@ -9,7 +9,7 @@
 import contextvars
 import copy
 import time
-from typing import Optional
+from typing import Dict, Optional
 
 from requests import Session
 from requests.adapters import HTTPAdapter
@@ -27,14 +27,20 @@ TRACE_ID = "swanlab.client"
 # 保留 2 次重试（最多 3 次请求）覆盖瞬时抖动，仍低于会话默认的 5 次，避免 Cloud 不可用时 init 阻塞过久。
 # 注意：启动业务请求仍使用会话默认 timeout（见 #1795），连接黑洞时最坏耗时会随重试次数放大。
 STARTUP_RETRIES = 2
+# 派生 adapter 缓存上限，只用于防止异常入参让缓存无限增长
+_MAX_RETRY_ADAPTER_CACHE = 16
 # 用于存储当前请求的重试次数，避免在请求中传递 retries 参数
 request_retries_ctx: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("request_retries", default=None)
 request_log_error_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar("request_log_error", default=True)
+# 临时网络/5xx 日志降级为 debug：重试与最终错误共用同一个开关，避免调用方传两个参数。
+request_quiet_transient_ctx: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "request_quiet_transient", default=False
+)
 
 
 class WarningRetry(Retry):
     """
-    在每次触发重试时打印 warning 日志。
+    在每次触发重试时打印 warning 日志；允许在可后台恢复的启动探测中降级为 debug。
     """
 
     def increment(self, method=None, url=None, response=None, error=None, _pool=None, _stacktrace=None):
@@ -44,8 +50,12 @@ class WarningRetry(Retry):
         status = getattr(response, "status", None) if response is not None else None
         reason = f"status={status}" if status is not None else f"error={error!r}"
         retry_count = len(new_retry.history)
+        msg = f"[HTTP] retry #{retry_count} {method or 'UNKNOWN'} {url or ''} because {reason}"
 
-        console.warning(f"[HTTP] retry #{retry_count} {method or 'UNKNOWN'} {url or ''} because {reason}")
+        if request_quiet_transient_ctx.get():
+            console.debug(msg)
+        else:
+            console.warning(msg)
 
         return new_retry
 
@@ -58,6 +68,33 @@ class TimeoutHTTPAdapter(HTTPAdapter):
     def __init__(self, *args, **kwargs):
         self.timeout = kwargs.pop("timeout", None)
         super().__init__(*args, **kwargs)
+        # 按 retries 缓存的派生 adapter
+        self._retry_adapters: Dict[int, "TimeoutHTTPAdapter"] = {}
+
+    def __copy__(self):
+        """
+        拷贝时与原 adapter 共用连接池。
+
+        HTTPAdapter 实现了 __getstate__/__setstate__，copy.copy 会调用 __setstate__，
+        其中重新执行 init_poolmanager() 并清空 proxy_manager，副本因此拿不到共用连接池。
+        PoolManager 与 ProxyManager 都是线程安全的，可以直接共用。
+        """
+        clone = object.__new__(self.__class__)
+        clone.__dict__.update(self.__dict__)
+        # 新副本使用独立的缓存
+        clone._retry_adapters = {}
+        return clone
+
+    def _derive(self, retries: int) -> "TimeoutHTTPAdapter":
+        """返回 retries 对应的派生 adapter，同一 retries 只创建一次。"""
+        adapter = self._retry_adapters.get(retries)
+        if adapter is None:
+            adapter = copy.copy(self)
+            adapter.max_retries = self.max_retries.new(total=retries)
+            # 限制缓存规模，避免异常入参让缓存无限增长
+            if len(self._retry_adapters) < _MAX_RETRY_ADAPTER_CACHE:
+                self._retry_adapters[retries] = adapter
+        return adapter
 
     def send(self, request, *args, **kwargs):
         if self.timeout is not None and kwargs.get("timeout") is None:
@@ -66,15 +103,14 @@ class TimeoutHTTPAdapter(HTTPAdapter):
         # 2. 直接从上下文中读取 retries，无需触碰 request.headers
         retries = request_retries_ctx.get()
 
-        if retries is not None:
-            if not isinstance(retries, int) or retries < 0:
-                raise ValueError(f"Invalid retry count: '{retries}'. Must be a non-negative integer.")
+        if retries is None:
+            return super().send(request, *args, **kwargs)
 
-            adapter = copy.copy(self)
-            adapter.max_retries = self.max_retries.new(total=retries)
-            return super(TimeoutHTTPAdapter, adapter).send(request, **kwargs)
+        if not isinstance(retries, int) or retries < 0:
+            raise ValueError(f"Invalid retry count: '{retries}'. Must be a non-negative integer.")
 
-        return super().send(request, *args, **kwargs)
+        # 调用基类实现，避免在派生 adapter 上再次派生
+        return HTTPAdapter.send(self._derive(retries), request, *args, **kwargs)
 
 
 class SessionWithRetry(Session):
@@ -85,13 +121,16 @@ class SessionWithRetry(Session):
     def request(self, method, url, *args, **kwargs):
         retries = kwargs.pop("retries", None)
         log_error = kwargs.pop("log_error", True)
+        quiet_transient = kwargs.pop("quiet_transient", False)
 
         retries_token = request_retries_ctx.set(retries) if retries is not None else None
         log_error_token = request_log_error_ctx.set(log_error)
+        quiet_token = request_quiet_transient_ctx.set(quiet_transient)
         try:
             return super().request(method, url, *args, **kwargs)
         finally:
             # 请求结束后清理上下文，避免影响复用该线程的其他请求。
+            request_quiet_transient_ctx.reset(quiet_token)
             request_log_error_ctx.reset(log_error_token)
             if retries_token is not None:
                 request_retries_ctx.reset(retries_token)
@@ -126,12 +165,17 @@ class SessionWithRetry(Session):
         if decoded is not None:
             error_code, error_message = decoded
 
-        # 4. 记录错误日志
+        # 4. 记录错误日志（可后台恢复的临时 HTTP 状态支持按调用方开关降级为 debug）
         if request_log_error_ctx.get():
-            console.error(
+            log_msg = (
                 f"[HTTP] {method} {request.url} -> {response.status_code} ({elapsed_ms:.0f}ms) trace:{trace_id}"
                 f" | [ERR] code={error_code} message={error_message}"
             )
+            is_transient_status = response.status_code in (408, 429) or response.status_code >= 500
+            if is_transient_status and request_quiet_transient_ctx.get():
+                console.debug(log_msg)
+            else:
+                console.error(log_msg)
         # 5. 抛出友好的自定义 ApiError
         raise ApiError(response, method=method, trace_id=trace_id, code=error_code, message=error_message)
 

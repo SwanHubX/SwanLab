@@ -10,6 +10,7 @@ DataStore 大致代码借鉴自 W&B
 """
 
 import struct
+import threading
 import zlib
 from pathlib import Path
 from typing import IO, Any, Optional, Protocol, Tuple
@@ -58,12 +59,18 @@ class DataStoreWriterProtocol(Protocol):
 
 
 class DataStoreWriter(DataStoreWriterProtocol):
-    """追加写入器，持有一个长期打开的二进制文件句柄。"""
+    """追加写入器，持有一个长期打开的二进制文件句柄。
+
+    同一个文件可能被多个线程写入（消费线程写训练记录，硬件监控线程写系统指标），
+    因此 write/ensure_flushed/close 由同一把锁串行化：记录分块、文件写入与 _index
+    更新必须在同一个临界区内完成，否则一条记录会被另一条记录从中间插入，CRC 校验失败。
+    """
 
     def __init__(self):
         self._fp: Optional[IO[Any]] = None
         self._index: int = 0
         self._flush_offset: int = 0
+        self._lock = threading.Lock()
 
     def open(self, filename: Union[Path, str]) -> None:
         """创建并初始化文件，文件已存在时抛出 FileExistsError。
@@ -90,31 +97,32 @@ class DataStoreWriter(DataStoreWriterProtocol):
 
     def write(self, data: bytes) -> None:
         """写入任意字节，遵循 LevelDB log 分块规范。"""
-        assert self._fp is not None, "writer is not open"
-        offset = self._index % LEVELDBLOG_BLOCK_LEN
-        space_left = LEVELDBLOG_BLOCK_LEN - offset
-        data_used = 0
-        data_left = len(data)
-        # 剩余空间不足一个 header：填充 0，归位到下一个块
-        if space_left < LEVELDBLOG_HEADER_LEN:
-            self._fp.write(b"\x00" * space_left)
-            self._index += space_left
-            space_left = LEVELDBLOG_BLOCK_LEN
-        # 数据可以放入当前块
-        if data_left + LEVELDBLOG_HEADER_LEN <= space_left:
-            self._write_record(data)
-        # 否则分块写入
-        else:
-            data_room = space_left - LEVELDBLOG_HEADER_LEN
-            self._write_record(data[:data_room], LEVELDBLOG_FIRST)
-            data_used += data_room
-            data_left -= data_room
-            assert data_left, "data_left should be non-zero"
-            while data_left > LEVELDBLOG_DATA_LEN:
-                self._write_record(data[data_used : data_used + LEVELDBLOG_DATA_LEN], LEVELDBLOG_MIDDLE)
-                data_used += LEVELDBLOG_DATA_LEN
-                data_left -= LEVELDBLOG_DATA_LEN
-            self._write_record(data[data_used:], LEVELDBLOG_LAST)
+        with self._lock:
+            assert self._fp is not None, "writer is not open"
+            offset = self._index % LEVELDBLOG_BLOCK_LEN
+            space_left = LEVELDBLOG_BLOCK_LEN - offset
+            data_used = 0
+            data_left = len(data)
+            # 剩余空间不足一个 header：填充 0，归位到下一个块
+            if space_left < LEVELDBLOG_HEADER_LEN:
+                self._fp.write(b"\x00" * space_left)
+                self._index += space_left
+                space_left = LEVELDBLOG_BLOCK_LEN
+            # 数据可以放入当前块
+            if data_left + LEVELDBLOG_HEADER_LEN <= space_left:
+                self._write_record(data)
+            # 否则分块写入
+            else:
+                data_room = space_left - LEVELDBLOG_HEADER_LEN
+                self._write_record(data[:data_room], LEVELDBLOG_FIRST)
+                data_used += data_room
+                data_left -= data_room
+                assert data_left, "data_left should be non-zero"
+                while data_left > LEVELDBLOG_DATA_LEN:
+                    self._write_record(data[data_used : data_used + LEVELDBLOG_DATA_LEN], LEVELDBLOG_MIDDLE)
+                    data_used += LEVELDBLOG_DATA_LEN
+                    data_left -= LEVELDBLOG_DATA_LEN
+                self._write_record(data[data_used:], LEVELDBLOG_LAST)
         # 不在每次 write 后调用 flush/fsync：高频指标会产生大量磁盘 IO；文件位于 NAS 等网络文件系统时，
         # 网络重试还可能使写入线程长时间阻塞。正常关闭时由 close() 统一 flush；代价是进程异常退出时可能
         # 丢失尚在 Python 缓冲区中的尾部数据。若需要增强耐久性，应采用按批次或定时刷新，而非逐条刷新。
@@ -127,15 +135,17 @@ class DataStoreWriter(DataStoreWriterProtocol):
         # self._flush_offset = self._index
 
     def ensure_flushed(self) -> None:
-        assert self._fp is not None, "writer is not open"
-        self._fp.flush()
+        with self._lock:
+            assert self._fp is not None, "writer is not open"
+            self._fp.flush()
 
     def close(self) -> None:
-        if self._fp is None:
-            return
-        self._fp.flush()
-        self._fp.close()
-        self._fp = None
+        with self._lock:
+            if self._fp is None:
+                return
+            self._fp.flush()
+            self._fp.close()
+            self._fp = None
 
     def _write_record(self, data: bytes, data_type: int = LEVELDBLOG_FULL) -> None:
         assert self._fp is not None

@@ -8,6 +8,7 @@
 import signal
 import sys
 import threading
+from typing import cast
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
@@ -60,6 +61,11 @@ def _make_real_finish_run() -> Run:
     run._original_sigint_handler = signal.SIG_DFL
     run._original_sigterm_handler = signal.SIG_DFL
     run._is_main_thread = True
+    run._atexit_registered = True
+    run._excepthook_installed = True
+    run._sigint_installed = True
+    run._sigterm_installed = True
+    run._fork_registered = True
     return run
 
 
@@ -86,6 +92,7 @@ class TestFinish:
             patch("swanlab.sdk.internal.run.greeting.goodbye"),
             patch("swanlab.sdk.internal.run.run_with_progress") as mock_run_with_progress,
             patch("swanlab.sdk.internal.run.atexit.unregister"),
+            patch("swanlab.sdk.internal.run.fork.unregister") as mock_fork_unregister,
             patch("swanlab.sdk.internal.run.signal.signal"),
             patch("swanlab.sdk.internal.run.console.reset"),
             patch("swanlab.sdk.internal.run._current_run", run),
@@ -100,10 +107,13 @@ class TestFinish:
             # confirm 失败（如存在未确认上传记录）时也照常清理全局实例，失败原因已在 finish 内报告
             assert run_module._current_run is None
 
-        mock_run_with_progress.assert_called_once_with(
-            stats_fn=run._core.get_operation_stats,
-            blocking_fn=run._core.confirm_run_finish,
-        )
+        kwargs = mock_run_with_progress.call_args.kwargs
+        assert kwargs["stats_fn"] == run._core.get_operation_stats
+        kwargs["blocking_fn"]()
+        core = cast(MagicMock, run._core)
+        core.confirm_run_finish.assert_called_once()
+        core.close.assert_called_once()
+        mock_fork_unregister.assert_called_once()
 
 
 class TestExcepthook:
@@ -262,7 +272,7 @@ class TestSigtermHandler:
 
 
 class TestSigintRegistration:
-    """Run.__init__ 的 SIGINT 注册应只在主线程进行（Ray actor 等非主线程环境不注册、不崩溃）"""
+    """Run.__init__ 的 SIGINT / SIGTERM 注册应只在主线程进行（Ray actor 等非主线程环境不注册、不崩溃）"""
 
     def setup_method(self):
         self._saved_excepthook = sys.excepthook
@@ -288,7 +298,7 @@ class TestSigintRegistration:
             return Run(ctx)
 
     def test_register_in_main_thread(self):
-        """主线程 init：正常注册 SIGINT handler"""
+        """主线程 init：正常注册 SIGINT 与 SIGTERM handler"""
         run = self._init_run()
         assert run._is_main_thread is True
         assert signal.getsignal(signal.SIGINT) == run._handle_sigint
@@ -324,18 +334,45 @@ class TestFinishSigintRestore:
         sys.excepthook = self._saved_excepthook
 
     def test_restore_only_in_main_thread(self):
-        """finish() 仅在主线程恢复原 handler（否则非主线程下会抛 ValueError）"""
-        # 主线程恢复 SIGINT 与 SIGTERM 两个 handler
-        for is_main_thread, expected_calls in ((True, 2), (False, 0)):
+        """清理钩子时仅当前为主线程才恢复 handler（子线程调用 signal.signal 会抛 ValueError）"""
+        for in_main_thread, expected_calls in ((True, 2), (False, 0)):
             run = _make_real_finish_run()
-            run._is_main_thread = is_main_thread
+            run._sigint_installed = True
+            run._sigterm_installed = True
             with (
                 patch("swanlab.sdk.internal.run.greeting.goodbye"),
                 patch("swanlab.sdk.internal.run.run_with_progress") as mock_rwp,
                 patch("swanlab.sdk.internal.run.atexit.unregister"),
                 patch("swanlab.sdk.internal.run.signal.signal") as mock_signal,
+                patch("swanlab.sdk.internal.run._in_main_thread", return_value=in_main_thread),
                 patch("swanlab.sdk.internal.run.console.reset"),
             ):
                 mock_rwp.return_value = ConfirmRunFinishResponse(success=True, message="OK")
                 run.finish()
             assert mock_signal.call_count == expected_calls
+
+    def test_finish_in_worker_thread_keeps_sigint_hook(self):
+        """主线程 init()、子线程 finish()：不抛 ValueError，信号标记留给主线程收尾"""
+        run = _make_real_finish_run()
+        errors: list[BaseException] = []
+
+        def target():
+            try:
+                run.finish()
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with (
+            patch("swanlab.sdk.internal.run.greeting.goodbye"),
+            patch("swanlab.sdk.internal.run.run_with_progress") as mock_rwp,
+            patch("swanlab.sdk.internal.run.console.reset"),
+        ):
+            mock_rwp.return_value = ConfirmRunFinishResponse(success=True, message="OK")
+            worker = threading.Thread(target=target)
+            worker.start()
+            worker.join(timeout=10)
+
+        assert not errors, f"子线程 finish() 抛出异常: {errors}"
+        assert run.alive is False
+        assert run._sigint_installed is True
+        assert run._sigterm_installed is True

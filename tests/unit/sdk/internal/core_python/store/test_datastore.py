@@ -6,7 +6,9 @@
 """
 
 import struct
+import threading
 from pathlib import Path
+from typing import IO, Any, cast
 
 import pytest
 
@@ -121,6 +123,100 @@ class TestMultiBlockWrite:
         results = read_all(p)
         assert results[0] == b"a" * first_len
         assert results[1] == second
+
+
+# ---------------------------------------------------------------------------
+# 并发写入
+# ---------------------------------------------------------------------------
+
+
+class _PausingFile:
+    """在「记录头已写出、记录数据未写出」处暂停，稳定复现两线程交错写入。"""
+
+    def __init__(self, fp):
+        self._fp = fp
+        self._writes = 0
+        self.header_written = threading.Event()
+        self.resume = threading.Event()
+
+    def write(self, data):
+        self._writes += 1
+        # 第 1 次是 chunk 头，第 2 次是 chunk 数据；在第 2 次之前留出窗口给另一个线程
+        if self._writes == 2:
+            self.header_written.set()
+            self.resume.wait(timeout=0.3)
+        return self._fp.write(data)
+
+    def flush(self):
+        return self._fp.flush()
+
+    def close(self):
+        return self._fp.close()
+
+
+class TestConcurrentWrite:
+    def test_record_is_not_interleaved_by_other_thread(self, tmp_path: Path):
+        """一条记录会被另一线程从「头」与「数据」之间插入时，写入必须串行化。"""
+        p = tmp_path / "concurrent.swanlab"
+        first, second = b"training metric", b"system metric"
+        w = DataStoreWriter()
+        w.open(str(p))
+        proxy = _PausingFile(w._fp)
+        # 用代理包住文件句柄，以便在「记录头」与「记录数据」之间插入另一个线程的写入
+        w._fp = cast(IO[Any], proxy)
+        errors: list[BaseException] = []
+
+        def write_first():
+            try:
+                w.write(first)
+            except BaseException as e:  # pragma: no cover - 失败时由断言暴露
+                errors.append(e)
+
+        def write_second():
+            assert proxy.header_written.wait(5)
+            try:
+                w.write(second)
+            finally:
+                # 无论是否拿到锁都要放行第一个线程，避免用例卡死
+                proxy.resume.set()
+
+        t = threading.Thread(target=write_first)
+        t.start()
+        write_second()
+        t.join(timeout=5)
+        w.close()
+
+        assert not errors
+        assert read_all(p) == [first, second]
+
+    def test_multithreaded_writes_are_all_readable(self, tmp_path: Path):
+        """多线程并发写入后，所有记录都能被完整读出。"""
+        p = tmp_path / "concurrent.swanlab"
+        w = DataStoreWriter()
+        w.open(str(p))
+        expected: list[bytes] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def worker(k: int):
+            try:
+                for i in range(200):
+                    payload = f"{k}-{i}".encode().ljust(64, b"x")
+                    with lock:
+                        expected.append(payload)
+                    w.write(payload)
+            except BaseException as e:  # pragma: no cover - 失败时由断言暴露
+                errors.append(e)
+
+        threads = [threading.Thread(target=worker, args=(k,)) for k in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        w.close()
+
+        assert not errors
+        assert sorted(read_all(p)) == sorted(expected)
 
 
 # ---------------------------------------------------------------------------
