@@ -32,7 +32,7 @@ from requests.exceptions import RequestException
 from swanlab.exceptions import ApiError
 
 from .errors import EvalErrorCode, EvalMediaUploadError, EvalServerRejection
-from .media import ALLOWED_MIME_TYPES, MAX_MEDIA_BYTES, house_media_payload
+from .media import ALLOWED_MIME_TYPES, MAX_MEDIA_BYTES_BY_MIME, MIME_EXTENSIONS, house_media_payload
 
 #: ``output``/``reason`` 的单字段上限。:meth:`EvalRun.log_sample` 已经在调用点拒绝超长文本；
 #: 这里只是传输层不再裁切的说明位（House 写侧同样会拒绝 ``OUTPUT_TOO_LONG``）。
@@ -398,10 +398,11 @@ class HttpEvalTransport:
             raise ValueError("media upload needs mime_type")
         if mime_type not in ALLOWED_MIME_TYPES:
             raise ValueError(f"unsupported media mimeType {mime_type!r}")
+        max_bytes = MAX_MEDIA_BYTES_BY_MIME[mime_type]
         if not isinstance(size, int) or isinstance(size, bool) or size <= 0:
             raise ValueError("media upload needs a positive size")
-        if size > MAX_MEDIA_BYTES:
-            raise ValueError(f"media upload size {size} exceeds {MAX_MEDIA_BYTES} bytes")
+        if size > max_bytes:
+            raise ValueError(f"media upload size {size} exceeds {max_bytes} bytes for {mime_type}")
         if not isinstance(data, (bytes, bytearray, memoryview)):
             raise ValueError("media upload needs bytes")
         if len(data) != size:
@@ -434,9 +435,9 @@ class HttpEvalTransport:
             raise RuntimeError("media presign response is missing url")
         if not isinstance(fields, dict):
             raise RuntimeError("media presign response is missing fields")
-        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}.get(mime_type, "bin")
+        extension = MIME_EXTENSIONS.get(mime_type, "bin")
         raw_name = payload.get("name")
-        filename = raw_name if isinstance(raw_name, str) and raw_name else f"image.{extension}"
+        filename = raw_name if isinstance(raw_name, str) and raw_name else f"media.{extension}"
         try:
             upload_response = self._storage_session.post(
                 url,

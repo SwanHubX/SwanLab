@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
+from .media import MIME_EXTENSIONS
+
 
 class EvalTransport(Protocol):
     """一次评测所需的动作：创建、上传证据、写样本、封口。"""
@@ -41,7 +43,7 @@ class RecordingTransport:
     def upload_media(self, payload: dict[str, Any]) -> str:
         self._record("upload_media", payload)
         self._uploaded += 1
-        extension = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[payload["mime_type"]]
+        extension = MIME_EXTENSIONS[payload["mime_type"]]
         return f"eval-media/{payload['project_id']}/{payload['eval_id']}/test-{self._uploaded}.{extension}"
 
     def log_sample(self, payload: dict[str, Any]) -> None:

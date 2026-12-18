@@ -320,11 +320,12 @@ class EvalRun:
         都没有                —          拒绝：既不贡献覆盖也不贡献判定
         ====================  =========  ==============================================
 
-        ``media`` 可选地携带图片证据，按角色分组：``{"input": [...], "output": [...],
-        "reason": [...]}``。每项可以是本地路径、bytes 或二进制文件对象；仅支持 png/jpeg/webp，
-        每个字段最多 8 张、单张最多 10MB；可选文件名按 UTF-8 ≤256 字节且不含控制字符，宽高
-        范围 1..100000。文件在调用点校验并快照到本地队列目录，上传发生在 ``flush()``；
-        预签名 URL/表单字段不落盘，样本只引用上传成功后的对象 key。
+        ``media`` 可选地携带图片/音频/视频证据，按角色分组：``{"input": [...], "output": [...],
+        "reason": [...]}``。每项可以是本地路径、bytes 或二进制文件对象；支持 png/jpeg/webp（图片
+        ≤10 MiB）、audio/mpeg 与 audio/wav（音频 ≤25 MiB）、video/mp4 与 video/webm（视频 ≤100 MiB）；
+        每个字段最多 8 项（图片+音频+视频合计，允许混排并保持顺序）；可选文件名按 UTF-8 ≤256 字节
+        且不含控制字符，图片宽高范围 1..100000。文件在调用点校验并快照到本地队列目录，上传发生在
+        ``flush()``；预签名 URL/表单字段不落盘，样本只引用上传成功后的对象 key。
         """
         self._ensure_running("log_sample")
         resolved_metric = self._resolve_metric(metric)
@@ -566,7 +567,7 @@ class EvalRun:
         return sent
 
     def _upload_sample_media(self, record: QueueRecord) -> None:
-        """在写 sample 前上传尚未上传的图片；成功后把 key 落队列，重试不再重复上传。"""
+        """在写 sample 前上传尚未上传的媒体；成功后把 key 落队列，重试不再重复上传。"""
         media = record.payload.get("media")
         if not media:
             return
