@@ -103,10 +103,12 @@ def create_eval(
     - 要写更高修订：完成 rev N 后调用 ``reopen_revision()``（或续传同一个 ``eval_id``），
       状态回到 ``RUNNING``，下一批样本进入 N+1。
 
-    **图片证据（VLM）示例**：``log_sample(media=...)`` 的 ``input`` / ``output`` / ``reason``
-    每个字段接受本地路径、bytes 或二进制文件对象（最多 8 张，单张 ≤10MB，仅 png/jpeg/webp；
-    可选文件名按 UTF-8 ≤256 字节且不含控制字符，宽高范围 1..100000）。
-    图片先快照到本地队列；``flush()`` 时先领取 Server 的预签名 POST policy 上传，成功后才把
+    **媒体证据（图片/音频/视频）示例**：``log_sample(media=...)`` 的 ``input`` / ``output`` / ``reason``
+    每个字段接受本地路径、bytes 或二进制文件对象；每字段最多 8 项（图片+音频+视频合计，允许混排并
+    保持上报顺序）。图片仅 png/jpeg/webp（单张 ≤10 MiB），音频仅 audio/mpeg、audio/wav（单张 ≤25 MiB），
+    视频仅 video/mp4、video/webm（单张 ≤100 MiB）；可选文件名按 UTF-8 ≤256 字节且不含控制字符，
+    图片宽高范围 1..100000。
+    媒体先快照到本地队列；``flush()`` 时先领取 Server 的预签名 POST policy 上传，成功后才把
     服务端生成的 key 写进样本引用。预签名 URL 与表单字段不落盘：
 
     >>> ev = swanlab.create_eval(step=100, dataset="vqa", dataset_version="v1",
@@ -115,8 +117,8 @@ def create_eval(
     >>> ev.log_sample(
     ...     sample_id="q_1", value=1.0, judged="correct", output="a red apple",
     ...     media={
-    ...         "input": ["images/q_1.png"],
-    ...         "output": [answer_png_bytes],
+    ...         "input": ["images/q_1.png", "audio/question.wav"],
+    ...         "output": [answer_png_bytes, "video/answer.mp4"],
     ...         "reason": [open("images/q_1_reason.jpg", "rb")],
     ...     },
     ... )

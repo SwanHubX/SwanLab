@@ -1,4 +1,4 @@
-"""评测图片证据的本地校验、暂存与上传前语义。"""
+"""评测媒体证据（图片/音频/视频）的本地校验、暂存与上传前语义。"""
 
 from __future__ import annotations
 
@@ -11,11 +11,17 @@ import pytest
 
 from swanlab.sdk.internal.core_python.eval.errors import EvalErrorCode, EvalServerRejection
 from swanlab.sdk.internal.core_python.eval.media import (
-    MAX_MEDIA_BYTES,
+    MAX_AUDIO_BYTES,
+    MAX_IMAGE_BYTES,
+    MAX_MEDIA_BYTES_BY_MIME,
     MAX_MEDIA_DIMENSION,
     MAX_MEDIA_NAME_BYTES,
     MAX_MEDIA_PER_FIELD,
+    MAX_VIDEO_BYTES,
+    MIME_EXTENSIONS,
     detect_image_mime,
+    detect_media_mime,
+    house_media_payload,
     prepare_media,
     read_image_dimensions,
 )
@@ -54,6 +60,26 @@ def webp_vp8x_bytes(width: int = 120, height: int = 80) -> bytes:
         + (width - 1).to_bytes(3, "little")
         + (height - 1).to_bytes(3, "little")
     )
+
+
+def mp3_bytes() -> bytes:
+    return b"ID3\x04\x00\x00\x00\x00\x00\x00" + b"\x00" * 16
+
+
+def mp3_frame_bytes() -> bytes:
+    return b"\xff\xfb\x90\x64" + b"\x00" * 16
+
+
+def wav_bytes() -> bytes:
+    return b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + b"\x00" * 16
+
+
+def mp4_bytes() -> bytes:
+    return b"\x00\x00\x00\x18ftypisom" + b"\x00" * 12
+
+
+def webm_bytes() -> bytes:
+    return b"\x1a\x45\xdf\xa3" + b"\x00" * 16
 
 
 class _NamedBytesIO(io.BytesIO):
@@ -115,13 +141,138 @@ class TestImageValidation:
         too_many = [png_bytes()] * (MAX_MEDIA_PER_FIELD + 1)
         with pytest.raises(ValueError, match="limit is 8"):
             prepare_media({"input": too_many}, state_dir=tmp_path, eval_id="a" * 32)
-        oversized = b"\x89PNG\r\n\x1a\n" + b"x" * MAX_MEDIA_BYTES
-        with pytest.raises(ValueError, match="10MB"):
+        oversized = b"\x89PNG\r\n\x1a\n" + b"x" * MAX_IMAGE_BYTES
+        with pytest.raises(ValueError, match="limit for image/png"):
             prepare_media({"input": oversized}, state_dir=tmp_path, eval_id="a" * 32)
-        with pytest.raises(ValueError, match="not a supported image"):
+        with pytest.raises(ValueError, match="not a supported image, audio or video"):
             prepare_media({"input": b"GIF89a"}, state_dir=tmp_path, eval_id="a" * 32)
         with pytest.raises(ValueError, match="empty"):
             prepare_media({"input": b""}, state_dir=tmp_path, eval_id="a" * 32)
+
+    def test_mixed_media_slots_preserve_order_and_use_combined_eight_item_limit(self, tmp_path: Path) -> None:
+        mixed = [
+            png_bytes(32, 16),
+            mp3_bytes(),
+            jpeg_bytes(64, 48),
+            wav_bytes(),
+            webp_vp8x_bytes(120, 80),
+            mp4_bytes(),
+            webm_bytes(),
+            mp3_frame_bytes(),
+        ]
+        state = tmp_path / "state"
+        prepared = prepare_media({"input": mixed}, state_dir=state, eval_id="c" * 32)
+        assert prepared is not None
+        refs = prepared["input"]
+        assert [item["mime_type"] for item in refs] == [
+            "image/png",
+            "audio/mpeg",
+            "image/jpeg",
+            "audio/wav",
+            "image/webp",
+            "video/mp4",
+            "video/webm",
+            "audio/mpeg",
+        ]
+        assert [MIME_EXTENSIONS[item["mime_type"]] for item in refs] == [
+            "png",
+            "mp3",
+            "jpg",
+            "wav",
+            "webp",
+            "mp4",
+            "webm",
+            "mp3",
+        ]
+        assert [(item.get("width"), item.get("height")) for item in refs] == [
+            (32, 16),
+            (None, None),
+            (64, 48),
+            (None, None),
+            (120, 80),
+            (None, None),
+            (None, None),
+            (None, None),
+        ]
+        for item, extension in zip(refs, ["png", "mp3", "jpg", "wav", "webp", "mp4", "webm", "mp3"]):
+            assert item["local_file"].endswith(f".{extension}")
+
+        with pytest.raises(ValueError, match="limit is 8"):
+            prepare_media({"input": [*mixed, png_bytes()]}, state_dir=state, eval_id="d" * 32)
+
+    def test_audio_and_video_size_limits_are_enforced_by_mime(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import swanlab.sdk.internal.core_python.eval.media as media_module
+
+        assert MAX_IMAGE_BYTES == 10 * 1024 * 1024
+        assert MAX_AUDIO_BYTES == 25 * 1024 * 1024
+        assert MAX_VIDEO_BYTES == 100 * 1024 * 1024
+        assert MAX_MEDIA_BYTES_BY_MIME == {
+            "image/png": MAX_IMAGE_BYTES,
+            "image/jpeg": MAX_IMAGE_BYTES,
+            "image/webp": MAX_IMAGE_BYTES,
+            "audio/mpeg": MAX_AUDIO_BYTES,
+            "audio/wav": MAX_AUDIO_BYTES,
+            "video/mp4": MAX_VIDEO_BYTES,
+            "video/webm": MAX_VIDEO_BYTES,
+        }
+
+        class _CountingStream(io.BytesIO):
+            def __init__(self, data: bytes) -> None:
+                super().__init__(data)
+                self.bytes_read = 0
+
+            def read(self, size: int | None = -1) -> bytes:
+                chunk = super().read(size)
+                self.bytes_read += len(chunk)
+                return chunk
+
+        cases = [
+            ("image/png", png_bytes()),
+            ("audio/mpeg", mp3_bytes()),
+            ("audio/wav", wav_bytes()),
+            ("video/mp4", mp4_bytes()),
+            ("video/webm", webm_bytes()),
+        ]
+        for mime_type, header in cases:
+            with monkeypatch.context() as patch:
+                patch.setitem(media_module.MAX_MEDIA_BYTES_BY_MIME, mime_type, 72)
+                stream = _CountingStream(header + b"\x00" * 1000)
+                with pytest.raises(ValueError, match=f"limit for {mime_type}"):
+                    prepare_media({"input": [stream]}, state_dir=tmp_path / "state", eval_id="e" * 32)
+                assert stream.bytes_read == 73
+                prepared = prepare_media(
+                    {"input": [header + b"\x00" * (72 - len(header))]},
+                    state_dir=tmp_path / "state",
+                    eval_id="e" * 32,
+                )
+                assert prepared is not None
+                assert prepared["input"][0]["size"] == 72
+
+    def test_detects_supported_audio_and_video_signatures(self) -> None:
+        for data, mime in [
+            (png_bytes(), "image/png"),
+            (jpeg_bytes(), "image/jpeg"),
+            (webp_vp8x_bytes(), "image/webp"),
+            (mp3_bytes(), "audio/mpeg"),
+            (mp3_frame_bytes(), "audio/mpeg"),
+            (wav_bytes(), "audio/wav"),
+            (mp4_bytes(), "video/mp4"),
+            (webm_bytes(), "video/webm"),
+        ]:
+            assert detect_media_mime(data) == mime
+        for unsupported in (
+            b"GIF89a",
+            b"OggS" + b"\x00" * 16,
+            b"fLaC" + b"\x00" * 16,
+            b"\x00\x00\x00\x18ftypavif" + b"\x00" * 12,
+            b"\x00\x00\x00\x18ftypM4A " + b"\x00" * 12,
+            b"\x00\x00\x00\x18ftypqt  " + b"\x00" * 12,
+            b"\x1a\x45\xdf\xa3" + b"\x00" * 16 + b"matroska",
+            b"",
+        ):
+            assert detect_media_mime(unsupported) is None
 
     def test_failed_preparation_cleans_already_staged_files(self, tmp_path: Path) -> None:
         state = tmp_path / "state"
@@ -291,6 +442,42 @@ def test_log_sample_stages_media_and_flush_uploads_before_sending_the_sample(tmp
     ]
     assert refs["output"][0]["mime_type"] == "image/webp"
     assert all("url" not in r and "fields" not in r and r["key"] for refs_ in refs.values() for r in refs_)
+    assert not (tmp_path / "media" / run.eval_id).exists() or not list((tmp_path / "media" / run.eval_id).iterdir())
+
+
+def test_log_sample_uploads_mixed_image_audio_video_in_declared_order(tmp_path: Path) -> None:
+    transport = _RunTransport()
+    run = make_run(tmp_path, transport)
+    run.log_sample(
+        sample_id="q_1",
+        value=1.0,
+        judged="correct",
+        media={
+            "input": [png_bytes(32, 16), mp3_bytes(), mp4_bytes()],
+            "output": [wav_bytes(), webm_bytes()],
+        },
+    )
+    assert run.flush() == 2
+    uploaded = [payload for name, payload in transport.calls if name == "upload_media"]
+    assert [payload["mime_type"] for payload in uploaded] == [
+        "image/png",
+        "audio/mpeg",
+        "video/mp4",
+        "audio/wav",
+        "video/webm",
+    ]
+    sample_payload = [payload for name, payload in transport.calls if name == "log_sample"][0]
+    refs = house_media_payload(sample_payload["media"])
+    assert refs is not None
+    assert [item["key"].rsplit(".", 1)[-1] for item in refs["input"]] == ["png", "mp3", "mp4"]
+    assert [item["key"].rsplit(".", 1)[-1] for item in refs["output"]] == ["wav", "webm"]
+    assert refs["input"][0]["mimeType"] == "image/png"
+    assert (refs["input"][0]["width"], refs["input"][0]["height"]) == (32, 16)
+    for item in refs["input"][1:] + refs["output"]:
+        assert "width" not in item and "height" not in item
+        assert "local_file" not in item and "size" not in item
+        assert "url" not in item and "fields" not in item
+    assert run._queue.pending() == []
     assert not (tmp_path / "media" / run.eval_id).exists() or not list((tmp_path / "media" / run.eval_id).iterdir())
 
 
