@@ -232,11 +232,12 @@ func (*TeardownServiceResponse) Descriptor() ([]byte, []int) {
 
 // DeliverRunStart 请求，生命周期函数，运行正式开始
 type DeliverRunStartRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CoreSettings  *v1.CoreSettings       `protobuf:"bytes,1,opt,name=core_settings,json=coreSettings,proto3" json:"core_settings,omitempty"` // Run 服务配置
-	StartRecord   *v11.StartRecord       `protobuf:"bytes,2,opt,name=start_record,json=startRecord,proto3" json:"start_record,omitempty"`    // Run 创建记录
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                 protoimpl.MessageState `protogen:"open.v1"`
+	CoreSettings          *v1.CoreSettings       `protobuf:"bytes,1,opt,name=core_settings,json=coreSettings,proto3" json:"core_settings,omitempty"`                               // Run 服务配置
+	StartRecord           *v11.StartRecord       `protobuf:"bytes,2,opt,name=start_record,json=startRecord,proto3" json:"start_record,omitempty"`                                  // Run 创建记录
+	SupportsSessionResume bool                   `protobuf:"varint,3,opt,name=supports_session_resume,json=supportsSessionResume,proto3" json:"supports_session_resume,omitempty"` // 客户端支持控制连接断开后的 session 恢复与 reattach
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *DeliverRunStartRequest) Reset() {
@@ -281,6 +282,13 @@ func (x *DeliverRunStartRequest) GetStartRecord() *v11.StartRecord {
 		return x.StartRecord
 	}
 	return nil
+}
+
+func (x *DeliverRunStartRequest) GetSupportsSessionResume() bool {
+	if x != nil {
+		return x.SupportsSessionResume
+	}
+	return false
 }
 
 // DeliverRunStart 响应
@@ -1286,10 +1294,11 @@ const file_swanlab_grpc_core_v1_core_proto_rawDesc = "" +
 	"\x14SpinupServiceRequest\"\x17\n" +
 	"\x15SpinupServiceResponse\"\x18\n" +
 	"\x16TeardownServiceRequest\"\x19\n" +
-	"\x17TeardownServiceResponse\"\xa5\x01\n" +
+	"\x17TeardownServiceResponse\"\xdd\x01\n" +
 	"\x16DeliverRunStartRequest\x12K\n" +
 	"\rcore_settings\x18\x01 \x01(\v2&.swanlab.settings.core.v1.CoreSettingsR\fcoreSettings\x12>\n" +
-	"\fstart_record\x18\x02 \x01(\v2\x1b.swanlab.run.v1.StartRecordR\vstartRecord\"\xb6\x03\n" +
+	"\fstart_record\x18\x02 \x01(\v2\x1b.swanlab.run.v1.StartRecordR\vstartRecord\x126\n" +
+	"\x17supports_session_resume\x18\x03 \x01(\bR\x15supportsSessionResume\"\xb6\x03\n" +
 	"\x17DeliverRunStartResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12-\n" +

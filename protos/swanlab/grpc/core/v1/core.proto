@@ -87,6 +87,7 @@ message TeardownServiceResponse {
 message DeliverRunStartRequest {
     swanlab.settings.core.v1.CoreSettings core_settings = 1; // Run 服务配置
     swanlab.run.v1.StartRecord start_record             = 2; // Run 创建记录
+    bool supports_session_resume                        = 3; // 客户端支持控制连接断开后的 session 恢复与 reattach
 }
 
 // 启动失败的错误分类，供 SDK 判断当前状态

@@ -43,12 +43,14 @@ class TeardownServiceResponse(_message.Message):
     def __init__(self) -> None: ...
 
 class DeliverRunStartRequest(_message.Message):
-    __slots__ = ("core_settings", "start_record")
+    __slots__ = ("core_settings", "start_record", "supports_session_resume")
     CORE_SETTINGS_FIELD_NUMBER: _ClassVar[int]
     START_RECORD_FIELD_NUMBER: _ClassVar[int]
+    SUPPORTS_SESSION_RESUME_FIELD_NUMBER: _ClassVar[int]
     core_settings: _core_pb2.CoreSettings
     start_record: _run_pb2.StartRecord
-    def __init__(self, core_settings: _Optional[_Union[_core_pb2.CoreSettings, _Mapping]] = ..., start_record: _Optional[_Union[_run_pb2.StartRecord, _Mapping]] = ...) -> None: ...
+    supports_session_resume: bool
+    def __init__(self, core_settings: _Optional[_Union[_core_pb2.CoreSettings, _Mapping]] = ..., start_record: _Optional[_Union[_run_pb2.StartRecord, _Mapping]] = ..., supports_session_resume: bool = ...) -> None: ...
 
 class DeliverRunStartResponse(_message.Message):
     __slots__ = ("success", "message", "run", "path", "name", "global_step", "global_system_step", "new_experiment", "session_id", "error_kind", "resume_token", "epoch")

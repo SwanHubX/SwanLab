@@ -1439,8 +1439,9 @@ func startTrackedRun(t *testing.T, client *httpTestClient) *corev1.DeliverRunSta
 	t.Helper()
 	ctx := callCtx(t)
 	resp, err := client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
-		CoreSettings: validSettings(t),
-		StartRecord:  &runv1.StartRecord{Project: "smoke"},
+		CoreSettings:          validSettings(t),
+		StartRecord:           &runv1.StartRecord{Project: "smoke"},
+		SupportsSessionResume: true,
 	})
 	if err != nil {
 		t.Fatalf("DeliverRunStart: %v", err)
@@ -1654,8 +1655,26 @@ func TestUpsertEpochFencingAndBatchIdempotencySurviveResume(t *testing.T) {
 
 func TestConcurrentIdempotentUpsertLeaderCancelLetsWaiterExecute(t *testing.T) {
 	svc := &CoreService{sessions: make(map[string]*sessionBinding)}
-	binding := newSessionBinding(0, "token")
+	binding := newSessionBinding(0, "token", true)
 	svc.sessions["sid"] = binding
+	waitForWaiter := func(key string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			svc.connMu.Lock()
+			inflight := binding.inflight[key]
+			waiters := 0
+			if inflight != nil {
+				waiters = inflight.waiters
+			}
+			svc.connMu.Unlock()
+			if waiters >= want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d inflight waiter(s)", want)
+	}
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	leaderStarted := make(chan struct{})
@@ -1675,8 +1694,8 @@ func TestConcurrentIdempotentUpsertLeaderCancelLetsWaiterExecute(t *testing.T) {
 			return nil
 		})
 	}()
-	// 让 follower 先进入 inflight 等待路径，再取消 leader 的请求上下文。
-	time.Sleep(20 * time.Millisecond)
+	// 明确等到 follower 已注册为 inflight waiter，再取消 leader，避免依赖调度时序。
+	waitForWaiter("scalars\x00idem-cancel", 1)
 	cancelLeader()
 
 	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
@@ -1703,10 +1722,29 @@ func TestConcurrentIdempotentUpsertLeaderCancelLetsWaiterExecute(t *testing.T) {
 
 func TestConcurrentIdempotentUpsertLeaderPanicUnblocksWaiter(t *testing.T) {
 	svc := &CoreService{sessions: make(map[string]*sessionBinding)}
-	binding := newSessionBinding(0, "token")
+	binding := newSessionBinding(0, "token", true)
 	svc.sessions["sid"] = binding
+	waitForWaiter := func(key string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			svc.connMu.Lock()
+			inflight := binding.inflight[key]
+			waiters := 0
+			if inflight != nil {
+				waiters = inflight.waiters
+			}
+			svc.connMu.Unlock()
+			if waiters >= want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d inflight waiter(s)", want)
+	}
 
 	leaderStarted := make(chan struct{})
+	allowLeaderPanic := make(chan struct{})
 	leaderDone := make(chan any, 1)
 	go func() {
 		defer func() {
@@ -1716,6 +1754,7 @@ func TestConcurrentIdempotentUpsertLeaderPanicUnblocksWaiter(t *testing.T) {
 		}()
 		_ = svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-panic", func() error {
 			close(leaderStarted)
+			<-allowLeaderPanic
 			panic("leader boom")
 		})
 	}()
@@ -1727,6 +1766,8 @@ func TestConcurrentIdempotentUpsertLeaderPanicUnblocksWaiter(t *testing.T) {
 			return nil
 		})
 	}()
+	waitForWaiter("scalars\x00idem-panic", 1)
+	close(allowLeaderPanic)
 
 	select {
 	case recovered := <-leaderDone:
@@ -1860,6 +1901,39 @@ func TestLifecycleRPCsRejectStaleEpoch(t *testing.T) {
 		SessionEpoch: resumed.GetEpoch(),
 	}); err != nil {
 		t.Fatalf("current-epoch confirm: %v", err)
+	}
+}
+
+func TestLegacyClientDisconnectCleansImmediatelyWithoutLease(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.SetSessionLease(5 * time.Minute)
+
+	client := env.dial(t)
+	if _, err := client.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	// 不设置 SupportsSessionResume，模拟不认识 reattach 协议的旧 SDK。
+	request := &corev1.DeliverRunStartRequest{
+		CoreSettings: validSettings(t),
+		StartRecord:  &runv1.StartRecord{Project: "legacy"},
+	}
+	start, err := client.DeliverRunStart(callCtx(t), request)
+	if err != nil {
+		t.Fatalf("DeliverRunStart: %v", err)
+	}
+	if request.GetSupportsSessionResume() {
+		t.Fatal("test request must not claim session resume capability")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close: %v", err)
+	}
+	select {
+	case sid := <-env.runs.disconnectNotify:
+		if sid != start.GetSessionId() {
+			t.Fatalf("disconnected session = %q, want %q", sid, start.GetSessionId())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("legacy client disconnect must clean immediately instead of waiting for lease")
 	}
 }
 

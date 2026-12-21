@@ -133,15 +133,24 @@ func parseCoreOptions(args []string) (*coreOptions, error) {
 	idleTimeout := fs.Duration("idle-timeout", 0,
 		"idle shutdown timeout when active connections reach zero (e.g. 5m, 2s; 0 disables)")
 
-	defaultSessionLease, err := sessionLeaseDefault()
-	if err != nil {
-		_, _ = fmt.Fprintln(fs.Output(), err)
-		return nil, err
-	}
-	sessionLease := fs.Duration("session-lease", defaultSessionLease,
+	sessionLease := fs.Duration("session-lease", service.DefaultSessionLease,
 		"detached session retention window after control connection loss")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
+	}
+	if !*printVersion {
+		visited := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) {
+			visited[f.Name] = true
+		})
+		if !visited["session-lease"] {
+			lease, err := sessionLeaseDefault()
+			if err != nil {
+				_, _ = fmt.Fprintln(fs.Output(), err)
+				return nil, err
+			}
+			*sessionLease = lease
+		}
 	}
 	return &coreOptions{
 		printVersion: *printVersion,

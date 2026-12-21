@@ -98,6 +98,11 @@ def with_api(cmd: str, must_alive: bool = True):
                 )
             if must_alive and not self.alive:
                 raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
+            if must_alive:
+                fatal_getter = getattr(self, "_session_lost_error", None)
+                fatal = fatal_getter() if callable(fatal_getter) else None
+                if isinstance(fatal, BaseException):
+                    raise fatal
             with self._api_lock:
                 return f(self, *args, **kwargs)
 

@@ -76,7 +76,31 @@ func TestRunRejectsInvalidSessionLease(t *testing.T) {
 	}
 }
 
+func TestVersionAndExplicitLeaseIgnoreInvalidLeaseEnvironment(t *testing.T) {
+	t.Setenv(envSessionLease, "not-a-duration")
+
+	versionOpts, err := parseCoreOptions([]string{"--version"})
+	if err != nil || !versionOpts.printVersion {
+		t.Fatalf("--version must not parse business environment: opts=%v err=%v", versionOpts, err)
+	}
+
+	opts, err := parseCoreOptions([]string{
+		"--listen", "tcp://127.0.0.1:0",
+		"--session-lease", "5m",
+	})
+	if err != nil {
+		t.Fatalf("explicit --session-lease must override invalid env: %v", err)
+	}
+	if opts.sessionLease != 5*time.Minute {
+		t.Fatalf("session lease = %v, want 5m", opts.sessionLease)
+	}
+}
+
 func TestCoreOptionsValidatePureConstraints(t *testing.T) {
+	relativeUnixWant := "must be absolute or abstract"
+	if runtime.GOOS == "windows" {
+		relativeUnixWant = "not supported on Windows"
+	}
 	tests := []struct {
 		name    string
 		opts    coreOptions
@@ -110,7 +134,7 @@ func TestCoreOptionsValidatePureConstraints(t *testing.T) {
 		{
 			name:    "relative unix endpoint",
 			opts:    coreOptions{listenAddr: "unix://relative.sock", sessionLease: time.Minute},
-			wantErr: "must be absolute or abstract",
+			wantErr: relativeUnixWant,
 		},
 		{
 			name:    "non-loopback tcp endpoint",
@@ -363,7 +387,8 @@ func TestRunDetachedDisconnectCleansSessionAndExitsIdle(t *testing.T) {
 				SavePart:       1024,
 				SaveBatch:      16,
 			},
-			StartRecord: &runv1.StartRecord{Id: runID, Project: "smoke"},
+			StartRecord:           &runv1.StartRecord{Id: runID, Project: "smoke"},
+			SupportsSessionResume: true,
 		},
 	)
 	if startErr != nil || !startResp.GetSuccess() {

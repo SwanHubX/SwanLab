@@ -137,6 +137,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
 
         try:
             rpc = self._connect_and_spinup(binary)
+            start_request.supports_session_resume = True
             response = rpc.deliver_run_start(start_request)
 
             with self._lock:
@@ -376,15 +377,17 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 raise CoreGoError(Stage.LIFECYCLE, ReasonCode.CLOSED, "run session is not available")
             return self._rpc, self._session_id, self._session_epoch
 
-    def _recover_session(self, failed_epoch: int) -> bool:
+    def _recover_session(self, failed_epoch: int, *, allow_released: bool = False) -> bool:
         """重建控制连接并在同一 core 上重新附着 session。
 
         成功返回 True；旧请求已由其他线程完成恢复时也返回 True。
-        无恢复凭证返回 False。不可恢复的凭证/session 失效抛 terminal CoreGoError。
+        allow_released=True 时允许 FINISHED 状态恢复，并把 NOT_FOUND 视为 session 已释放返回 False，
+        由调用方回退到幂等 Confirm；其他不可恢复错误仍抛 terminal CoreGoError。
         """
         with self._recover_lock:
             with self._lock:
-                if self._state is not CoreState.RUNNING or self._session_id is None or self._rpc is None:
+                allowed_states = (CoreState.RUNNING, CoreState.FINISHED) if allow_released else (CoreState.RUNNING,)
+                if self._state not in allowed_states or self._session_id is None or self._rpc is None:
                     return False
                 if self._session_epoch != failed_epoch and self._session_epoch > 0:
                     return True
@@ -405,6 +408,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 if new_channel is not None:
                     new_channel.close()
                 error = self._as_core_error(exc, Stage.RPC)
+                if allow_released and error.reason is ReasonCode.SESSION_NOT_FOUND:
+                    return False
                 if not error.retryable:
                     lost = CoreGoError(
                         error.stage,
@@ -425,7 +430,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 raise error from exc
 
             with self._lock:
-                if self._state is not CoreState.RUNNING or self._session_id != session_id or self._rpc is not old_rpc:
+                allowed_states = (CoreState.RUNNING, CoreState.FINISHED) if allow_released else (CoreState.RUNNING,)
+                if self._state not in allowed_states or self._session_id != session_id or self._rpc is not old_rpc:
                     new_channel.close()
                     return True
                 self._rpc = new_rpc
@@ -553,7 +559,17 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         try:
             channel = getattr(rpc, "_channel", None)
             if channel is not None and getattr(channel, "_control_conn", None) is None:
-                rpc = self._reopen_control_channel()
+                resumed = self._recover_session(epoch, allow_released=True) if self._resume_token else False
+                if resumed:
+                    with self._lock:
+                        rpc = self._rpc
+                        session_id = self._session_id
+                        epoch = self._session_epoch
+                    assert rpc is not None and session_id is not None
+                else:
+                    # Resume 返回 NOT_FOUND 说明 session 已经释放；此时只需重开传输，
+                    # Confirm 将命中 Go 的 released 缓存并幂等返回。
+                    rpc = self._reopen_control_channel()
             response = (
                 rpc.confirm_run_finish(session_id, epoch=epoch) if epoch > 0 else rpc.confirm_run_finish(session_id)
             )

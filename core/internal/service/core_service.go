@@ -43,31 +43,34 @@ const (
 )
 
 type inflightBatch struct {
-	done chan struct{}
-	err  error
+	done    chan struct{}
+	err     error
+	waiters int
 }
 
 type sessionBinding struct {
-	connID     uint64
-	token      string
-	epoch      uint64
-	detached   bool
-	leaseGen   uint64
-	leaseTimer *time.Timer
-	holdActive bool
+	connID        uint64
+	token         string
+	epoch         uint64
+	resumeCapable bool
+	detached      bool
+	leaseGen      uint64
+	leaseTimer    *time.Timer
+	holdActive    bool
 
 	completed      map[string]struct{}
 	completedOrder []string
 	inflight       map[string]*inflightBatch
 }
 
-func newSessionBinding(connID uint64, token string) *sessionBinding {
+func newSessionBinding(connID uint64, token string, resumeCapable bool) *sessionBinding {
 	return &sessionBinding{
-		connID:    connID,
-		token:     token,
-		epoch:     1,
-		completed: make(map[string]struct{}),
-		inflight:  make(map[string]*inflightBatch),
+		connID:        connID,
+		token:         token,
+		epoch:         1,
+		resumeCapable: resumeCapable,
+		completed:     make(map[string]struct{}),
+		inflight:      make(map[string]*inflightBatch),
 	}
 }
 
@@ -209,7 +212,7 @@ func (s *CoreService) DeliverRunStart(
 		s.cleanupDisconnectedSessions([]string{result.SessionID})
 		return nil, rpcstatus.Errorf(rpcstatus.Internal, "generate resume token: %v", tokenErr)
 	}
-	epoch, bound := s.bindSession(ctx, result.SessionID, resumeToken)
+	epoch, bound := s.bindSession(ctx, result.SessionID, resumeToken, req.GetSupportsSessionResume())
 	if !bound {
 		s.cleanupDisconnectedSessions([]string{result.SessionID})
 		return nil, rpcstatus.Error(rpcstatus.Canceled, "client connection closed during DeliverRunStart")
@@ -565,7 +568,7 @@ func newResumeToken() (string, error) {
 	return hex.EncodeToString(raw[:]), nil
 }
 
-func (s *CoreService) bindSession(ctx context.Context, sessionID, resumeToken string) (uint64, bool) {
+func (s *CoreService) bindSession(ctx context.Context, sessionID, resumeToken string, resumeCapable bool) (uint64, bool) {
 	if sessionID == "" {
 		return 0, true
 	}
@@ -575,7 +578,7 @@ func (s *CoreService) bindSession(ctx context.Context, sessionID, resumeToken st
 	if s.cleanups.isClosed() || server.IsConnClosed(ctx) {
 		return 0, false
 	}
-	binding := newSessionBinding(connID, resumeToken)
+	binding := newSessionBinding(connID, resumeToken, resumeCapable)
 	s.sessions[sessionID] = binding
 	if connID != 0 {
 		sessions := s.byConn[connID]
@@ -670,6 +673,7 @@ func (s *CoreService) runIdempotentUpsert(
 			return nil
 		}
 		if inflight, ok := binding.inflight[key]; ok {
+			inflight.waiters++
 			done := inflight.done
 			s.connMu.Unlock()
 			select {
@@ -825,9 +829,16 @@ func (s *CoreService) HandleConnDisconnect(connID uint64) {
 		return
 	}
 	delete(s.byConn, connID)
+	var immediateCleanup []string
 	for sessionID := range bound {
 		binding := s.sessions[sessionID]
 		if binding == nil || binding.connID != connID {
+			continue
+		}
+		if !binding.resumeCapable {
+			delete(s.sessions, sessionID)
+			delete(s.bySession, sessionID)
+			immediateCleanup = append(immediateCleanup, sessionID)
 			continue
 		}
 		binding.connID = 0
@@ -849,6 +860,9 @@ func (s *CoreService) HandleConnDisconnect(connID uint64) {
 		})
 	}
 	s.connMu.Unlock()
+	if len(immediateCleanup) > 0 {
+		s.cleanupDisconnectedSessions(immediateCleanup)
+	}
 }
 
 func (s *CoreService) expireDetachedSession(sessionID string, gen uint64) {
