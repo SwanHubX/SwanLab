@@ -8,7 +8,7 @@
 import threading
 from enum import Enum
 from pathlib import Path
-from typing import Callable, List, Optional, cast
+from typing import Any, Callable, List, Optional, cast
 from uuid import uuid4
 
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
@@ -212,28 +212,32 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
     # ---------------------------------- 数据上报 ----------------------------------
 
     def upsert_columns(self, columns: List[ColumnRecord], *, batch_id: Optional[str] = None) -> None:
-        if self._mode in ("online", "local", "offline"):
-            self._upsert_columns_when_enabled(columns, batch_id=batch_id)
+        self._dispatch_batch_upsert(self._upsert_columns_when_enabled, columns, batch_id)
 
     def upsert_scalars(self, scalars: List[ScalarRecord], *, batch_id: Optional[str] = None) -> None:
-        if self._mode in ("online", "local", "offline"):
-            self._upsert_scalars_when_enabled(scalars, batch_id=batch_id)
+        self._dispatch_batch_upsert(self._upsert_scalars_when_enabled, scalars, batch_id)
 
     def upsert_media(self, media: List[MediaRecord], *, batch_id: Optional[str] = None) -> None:
-        if self._mode in ("online", "local", "offline"):
-            self._upsert_media_when_enabled(media, batch_id=batch_id)
+        self._dispatch_batch_upsert(self._upsert_media_when_enabled, media, batch_id)
 
     def upsert_histograms(self, histograms: List[HistogramRecord], *, batch_id: Optional[str] = None) -> None:
-        if self._mode in ("online", "local", "offline"):
-            self._upsert_histograms_when_enabled(histograms, batch_id=batch_id)
+        self._dispatch_batch_upsert(self._upsert_histograms_when_enabled, histograms, batch_id)
 
     def upsert_logs(self, logs: List[LogRecord], *, batch_id: Optional[str] = None) -> None:
-        if self._mode in ("online", "local", "offline"):
-            self._upsert_logs_when_enabled(logs, batch_id=batch_id)
+        self._dispatch_batch_upsert(self._upsert_logs_when_enabled, logs, batch_id)
 
     def upsert_saves(self, saves: List[SaveRecord], *, batch_id: Optional[str] = None) -> None:
+        self._dispatch_batch_upsert(self._upsert_saves_when_enabled, saves, batch_id)
+
+    def _dispatch_batch_upsert(
+        self,
+        handler: Callable[..., None],
+        records: List[Any],
+        batch_id: Optional[str],
+    ) -> None:
+        """统一处理 mode guard，把 Idempotency-Key 传给启用的内部上报实现。"""
         if self._mode in ("online", "local", "offline"):
-            self._upsert_saves_when_enabled(saves, batch_id=batch_id)
+            handler(records, batch_id=batch_id)
 
     def _upsert_columns_when_enabled(self, columns: List[ColumnRecord], *, batch_id: Optional[str] = None) -> None:
         self._forward_upsert(
