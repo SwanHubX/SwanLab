@@ -4,9 +4,10 @@
 @time: 2026/10/27 15:40
 @description: 基于标准库 HTTP/1.1 + Protobuf 的本地 IPC 传输边界。
 
-维护控制连接与数据连接两条独立的 UDS/Loopback HTTP/1.1 Keep-Alive 长连接：
+维护控制连接、数据连接与状态查询连接三条独立的 UDS/Loopback HTTP/1.1 Keep-Alive 长连接：
 - 控制连接在 open() 时建立，绑定 Go 侧会话生命周期，损坏后不自动重连；
 - 数据连接在首次 Upsert* 时懒建连并复用，不绑定会话，损坏或收到 Connection: close 后按需重建；
+- 状态连接仅承载 GetOperationStats；查询超时只丢弃状态连接，不得关闭绑定会话的控制连接；
 - 透传 X-SwanLab-Timeout-Ms 给服务端先行超时，客户端 socket 设置 +1.0s 兜底超时。
 """
 
@@ -46,6 +47,12 @@ _DATA_METHOD_PREFIX = f"{_CORE_SERVICE_PREFIX}Upsert"
 
 def _is_data_method(path: str) -> bool:
     return path.startswith(_DATA_METHOD_PREFIX)
+
+
+def _is_stats_method(path: str) -> bool:
+    # 只有 CoreService 的观测查询与 session 生命周期解耦；
+    # CoreSyncService/GetOperationStats 仍依赖绑定 sync session 的控制连接。
+    return path == f"{_CORE_SERVICE_PREFIX}GetOperationStats"
 
 
 def _parse_media_type(content_type: str) -> str:
@@ -242,8 +249,10 @@ class Channel:
         self._state_lock = threading.Lock()
         self._control_lock = threading.Lock()
         self._data_lock = threading.Lock()
+        self._stats_lock = threading.Lock()
         self._control_conn: Optional[http.client.HTTPConnection] = control_conn
         self._data_conn: Optional[http.client.HTTPConnection] = None
+        self._stats_conn: Optional[http.client.HTTPConnection] = None
         self._closed = False
 
     @classmethod
@@ -303,7 +312,9 @@ class Channel:
                 f"request size {len(payload)} exceeds RPC limit {MAX_MESSAGE_BYTES}",
             )
 
-        if _is_data_method(path):
+        if _is_stats_method(path):
+            resp_bytes = self._call_stats(path, payload, timeout, stage)
+        elif _is_data_method(path):
             resp_bytes = self._call_data(path, payload, timeout, stage)
         else:
             resp_bytes = self._call_control(path, payload, timeout, stage)
@@ -339,6 +350,18 @@ class Channel:
             return self._execute_on_conn(
                 conn,
                 self._discard_data_conn,
+                path,
+                payload,
+                timeout,
+                stage,
+            )
+
+    def _call_stats(self, path: str, payload: bytes, timeout: Optional[float], stage: Stage) -> bytes:
+        with self._stats_lock:
+            conn = self._ensure_stats_conn_locked(timeout, stage)
+            return self._execute_on_conn(
+                conn,
+                self._discard_stats_conn,
                 path,
                 payload,
                 timeout,
@@ -450,6 +473,58 @@ class Channel:
             raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}")
         return new_conn
 
+    def _ensure_stats_conn_locked(self, timeout: Optional[float], stage: Stage) -> http.client.HTTPConnection:
+        with self._state_lock:
+            if self._closed:
+                raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}")
+            conn = self._stats_conn
+        if conn is not None:
+            return conn
+
+        sock_timeout = _socket_timeout(timeout)
+        new_conn = _build_connection(self._endpoint, timeout=sock_timeout)
+        try:
+            new_conn.connect()
+        except (socket.timeout, TimeoutError) as exc:
+            _close_connection(new_conn, f"stats channel {self._target}")
+            if self._is_closed():
+                raise CoreGoError(
+                    stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc
+                ) from exc
+            raise CoreGoError(
+                stage,
+                ReasonCode.DEADLINE_EXCEEDED,
+                f"stats channel connect timed out: {self._target}",
+                status_name="DEADLINE_EXCEEDED",
+                status_code=4,
+                cause=exc,
+            ) from exc
+        except OSError as exc:
+            _close_connection(new_conn, f"stats channel {self._target}")
+            if self._is_closed():
+                raise CoreGoError(
+                    stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}", cause=exc
+                ) from exc
+            raise CoreGoError(
+                stage,
+                ReasonCode.RPC_UNAVAILABLE,
+                f"stats channel connect failed for {self._target}: {exc}",
+                status_name="UNAVAILABLE",
+                status_code=14,
+                cause=exc,
+            ) from exc
+
+        closed_during_connect = False
+        with self._state_lock:
+            if self._closed:
+                closed_during_connect = True
+            else:
+                self._stats_conn = new_conn
+        if closed_during_connect:
+            _close_connection(new_conn, f"stats channel {self._target}")
+            raise CoreGoError(stage, ReasonCode.CLOSED, f"HTTP channel is closed: {self._target}")
+        return new_conn
+
     @staticmethod
     def _send_and_read(
         conn: http.client.HTTPConnection,
@@ -487,21 +562,32 @@ class Channel:
         _shutdown_connection(conn, f"data channel {self._target}")
         _close_connection(conn, f"data channel {self._target}")
 
+    def _discard_stats_conn(self, conn: http.client.HTTPConnection) -> None:
+        with self._state_lock:
+            if self._stats_conn is conn:
+                self._stats_conn = None
+        _shutdown_connection(conn, f"stats channel {self._target}")
+        _close_connection(conn, f"stats channel {self._target}")
+
     def close(self) -> None:
-        """幂等关闭控制与数据两条连接；关闭失败不抛出。"""
+        """幂等关闭控制、数据与状态查询连接；关闭失败不抛出。"""
         with self._state_lock:
             if self._closed:
                 return
             self._closed = True
             control = self._control_conn
             data = self._data_conn
+            stats = self._stats_conn
             self._control_conn = None
             self._data_conn = None
+            self._stats_conn = None
 
         if control is not None:
             _shutdown_connection(control, f"control channel {self._target}")
         if data is not None:
             _shutdown_connection(data, f"data channel {self._target}")
+        if stats is not None:
+            _shutdown_connection(stats, f"stats channel {self._target}")
 
         if control is not None:
             with self._control_lock:
@@ -509,3 +595,6 @@ class Channel:
         if data is not None:
             with self._data_lock:
                 _close_connection(data, f"data channel {self._target}")
+        if stats is not None:
+            with self._stats_lock:
+                _close_connection(stats, f"stats channel {self._target}")

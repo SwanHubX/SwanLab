@@ -128,6 +128,7 @@ class CoreGoError(CoreProtocolError):
         detail: Optional[str] = None,
         cause: Optional[BaseException] = None,
         retryable: Optional[bool] = None,
+        session_lost: bool = False,
     ) -> None:
         super().__init__(
             message,
@@ -140,6 +141,7 @@ class CoreGoError(CoreProtocolError):
         self.status_name = status_name
         self.status_code = status_code
         self.detail = detail
+        self.session_lost = session_lost or reason is ReasonCode.SESSION_NOT_FOUND
         if cause is not None:
             self.__cause__ = cause
 

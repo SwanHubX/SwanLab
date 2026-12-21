@@ -561,6 +561,11 @@ class Run:
         """
         return not fork.is_forked(self._init_pid) and self._state == "running"
 
+    def _session_lost_error(self) -> Optional[BaseException]:
+        consumer = getattr(self._components, "consumer", None)
+        fatal = getattr(consumer, "fatal_error", None)
+        return fatal if isinstance(fatal, BaseException) else None
+
     # ----------------------------------
     # 上下文管理器，允许用户以 with 语句启动和结束运行
     # ----------------------------------
@@ -585,11 +590,17 @@ class Run:
 
         :param step: Optional step index. If None, the step is auto-incremented.
         """
+        fatal = self._session_lost_error()
+        if fatal is not None:
+            raise fatal
         self._log_impl(data, step)
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
         """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。"""
+        fatal = self._session_lost_error()
+        if fatal is not None:
+            raise fatal
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
             console.error(f"Log data must be a dict, but got {type(data).__name__}. SwanLab will ignore this log.")
@@ -1198,6 +1209,9 @@ class Run:
         console.debug("Clean & tidy! ciallo ( ∠・ω< ) ~ ★")
         # 释放日志，本次运行结束
         console.reset()
+        fatal = self._session_lost_error()
+        if fatal is not None:
+            raise fatal
 
 
 _current_run: Optional[Run] = None

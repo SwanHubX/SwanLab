@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -35,6 +36,12 @@ const (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func TestDefaultSessionLeaseIsThirtyMinutes(t *testing.T) {
+	if DefaultSessionLease != 30*time.Minute {
+		t.Fatalf("DefaultSessionLease = %v, want 30m", DefaultSessionLease)
+	}
 }
 
 // fakeManager 只实现 service 用到的编排接口，用于验证 RPC 契约与错误映射。
@@ -1152,6 +1159,7 @@ func newTrackedTestEnv(t *testing.T, grace time.Duration) *trackedTestEnv {
 	runs := newFakeManager()
 	runs.disconnectNotify = make(chan string, 16)
 	svc := NewCoreService(ctrl, runs)
+	svc.sessionLease = 40 * time.Millisecond
 	tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	ctrl.SetOnShutdown(svc.WaitDisconnectCleanups)
 	server.RegisterCoreService(srv, svc)
@@ -1408,6 +1416,453 @@ func TestWaitDisconnectCleanupsCancelsSlowDrainOnShutdown(t *testing.T) {
 	}
 }
 
+func waitForCondition(t *testing.T, description string, timeout time.Duration, predicate func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if predicate() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
+}
+
+func (e *trackedTestEnv) sessionDetached(sessionID string) bool {
+	e.svc.connMu.Lock()
+	defer e.svc.connMu.Unlock()
+	binding := e.svc.sessions[sessionID]
+	return binding != nil && binding.detached && binding.connID == 0
+}
+
+func startTrackedRun(t *testing.T, client *httpTestClient) *corev1.DeliverRunStartResponse {
+	t.Helper()
+	ctx := callCtx(t)
+	resp, err := client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
+		CoreSettings: validSettings(t),
+		StartRecord:  &runv1.StartRecord{Project: "smoke"},
+	})
+	if err != nil {
+		t.Fatalf("DeliverRunStart: %v", err)
+	}
+	if resp.GetResumeToken() == "" || resp.GetEpoch() == 0 {
+		t.Fatalf("DeliverRunStart must return resume token and positive epoch: %v", resp)
+	}
+	return resp
+}
+
+func TestControlDisconnectDetachesThenResumeRebindsSameSession(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 5 * time.Minute
+	held := make(chan struct{}, 4)
+	released := make(chan struct{}, 4)
+	env.svc.SetLeaseHooks(
+		func() { held <- struct{}{} },
+		func() { released <- struct{}{} },
+	)
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+	select {
+	case <-held:
+	case <-time.After(time.Second):
+		t.Fatal("detached session must hold idle monitor")
+	}
+	if got := env.runs.disconnectedSnapshot(); len(got) != 0 {
+		t.Fatalf("detached session must be retained during lease, got cleanup %v", got)
+	}
+
+	clientB := env.dial(t)
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil {
+		t.Fatalf("ResumeRunSession: %v", err)
+	}
+	if resumed.GetEpoch() <= start.GetEpoch() || resumed.GetLeaseTtlMs() != uint64(5*time.Minute/time.Millisecond) {
+		t.Fatalf("unexpected resume response: %v", resumed)
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("reattach must release idle hold")
+	}
+
+	if _, err = clientB.UpsertScalars(callCtx(t), &corev1.UpsertScalarsRequest{
+		SessionId:    sid,
+		SessionEpoch: resumed.GetEpoch(),
+		BatchId:      "after-resume",
+		Data:         []*datav1.ScalarRecord{{Key: "loss", Step: 2}},
+	}); err != nil {
+		t.Fatalf("UpsertScalars after resume: %v", err)
+	}
+	// 验证完 reattach 后再缩短租约，避免测试成功窗口受调度抖动影响。
+	env.svc.SetSessionLease(40 * time.Millisecond)
+	if err := clientB.Close(); err != nil {
+		t.Fatalf("clientB.Close: %v", err)
+	}
+	select {
+	case got := <-env.runs.disconnectNotify:
+		if got != sid {
+			t.Fatalf("disconnected session = %q, want %q", got, sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reattached session must be cleaned after the new connection closes and lease expires")
+	}
+	if got := env.runs.disconnectedSnapshot(); len(got) != 1 {
+		t.Fatalf("DisconnectSession called %d times, want 1", len(got))
+	}
+}
+
+func TestResumeRejectsBadToken(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 5 * time.Minute
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+
+	clientB := env.dial(t)
+	_, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: "wrong-token",
+	})
+	if rpcstatus.CodeOf(err) != rpcstatus.Unauthenticated {
+		t.Fatalf("bad token code = %v, want Unauthenticated (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil || !resumed.GetSuccess() {
+		t.Fatalf("valid token after bad-token attempt must still recover session: resp=%v err=%v", resumed, err)
+	}
+}
+
+func TestDetachedSessionExpiresAndReturnsNotFound(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 40 * time.Millisecond
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+
+	select {
+	case <-env.runs.disconnectNotify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session must expire after lease elapsed without resume")
+	}
+	clientB := env.dial(t)
+	_, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if rpcstatus.CodeOf(err) != rpcstatus.NotFound {
+		t.Fatalf("expired resume code = %v, want NotFound (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+}
+
+func TestUpsertEpochFencingAndBatchIdempotencySurviveResume(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 5 * time.Minute
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	upsert := func(client *httpTestClient, epoch uint64, batchID string) error {
+		_, err := client.UpsertScalars(callCtx(t), &corev1.UpsertScalarsRequest{
+			SessionId:    sid,
+			SessionEpoch: epoch,
+			BatchId:      batchID,
+			Data:         []*datav1.ScalarRecord{{Key: "loss", Step: 2}},
+		})
+		return err
+	}
+
+	if err := upsert(clientA, start.GetEpoch(), "batch-1"); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	if err := upsert(clientA, start.GetEpoch(), "batch-1"); err != nil {
+		t.Fatalf("duplicate upsert: %v", err)
+	}
+	env.runs.mu.Lock()
+	gotUpserts := len(env.runs.upserts)
+	env.runs.mu.Unlock()
+	if gotUpserts != 1 {
+		t.Fatalf("duplicate batch must be acknowledged without re-applying, upserts=%d", gotUpserts)
+	}
+
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+	clientB := env.dial(t)
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil {
+		t.Fatalf("ResumeRunSession: %v", err)
+	}
+
+	// 旧 epoch 即使携带合法 batch_id 也必须被拒绝为可重试 UNAVAILABLE，不能写入。
+	if err := upsert(clientB, start.GetEpoch(), "batch-2"); rpcstatus.CodeOf(err) != rpcstatus.Unavailable {
+		t.Fatalf("stale epoch code = %v, want Unavailable (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+	// 已在旧 epoch 成功提交的 batch_id，在 reattach 后重发必须仍命中去重。
+	if err := upsert(clientB, resumed.GetEpoch(), "batch-1"); err != nil {
+		t.Fatalf("replay committed batch after resume: %v", err)
+	}
+	if err := upsert(clientB, resumed.GetEpoch(), "batch-2"); err != nil {
+		t.Fatalf("new batch after resume: %v", err)
+	}
+
+	env.runs.mu.Lock()
+	gotUpserts = len(env.runs.upserts)
+	env.runs.mu.Unlock()
+	if gotUpserts != 2 {
+		t.Fatalf("upserts applied = %d, want 2 (batch-1 once + batch-2 once)", gotUpserts)
+	}
+}
+
+func TestConcurrentIdempotentUpsertLeaderCancelLetsWaiterExecute(t *testing.T) {
+	svc := &CoreService{sessions: make(map[string]*sessionBinding)}
+	binding := newSessionBinding(0, "token")
+	svc.sessions["sid"] = binding
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderStarted := make(chan struct{})
+	leaderDone := make(chan error, 1)
+	go func() {
+		leaderDone <- svc.runIdempotentUpsert(leaderCtx, "sid", binding.epoch, "scalars", "idem-cancel", func() error {
+			close(leaderStarted)
+			<-leaderCtx.Done()
+			return leaderCtx.Err()
+		})
+	}()
+	<-leaderStarted
+
+	followerDone := make(chan error, 1)
+	go func() {
+		followerDone <- svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-cancel", func() error {
+			return nil
+		})
+	}()
+	// 让 follower 先进入 inflight 等待路径，再取消 leader 的请求上下文。
+	time.Sleep(20 * time.Millisecond)
+	cancelLeader()
+
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader error = %v, want context.Canceled", err)
+	}
+	select {
+	case err := <-followerDone:
+		if err != nil {
+			t.Fatalf("follower must re-elect and succeed, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("follower remained blocked after leader canceled")
+	}
+
+	svc.connMu.Lock()
+	defer svc.connMu.Unlock()
+	if _, ok := binding.completed["scalars\x00idem-cancel"]; !ok {
+		t.Fatal("follower successful execution must be recorded as completed")
+	}
+	if len(binding.inflight) != 0 {
+		t.Fatalf("inflight map not cleaned: %v", binding.inflight)
+	}
+}
+
+func TestConcurrentIdempotentUpsertLeaderPanicUnblocksWaiter(t *testing.T) {
+	svc := &CoreService{sessions: make(map[string]*sessionBinding)}
+	binding := newSessionBinding(0, "token")
+	svc.sessions["sid"] = binding
+
+	leaderStarted := make(chan struct{})
+	leaderDone := make(chan any, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				leaderDone <- recovered
+			}
+		}()
+		_ = svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-panic", func() error {
+			close(leaderStarted)
+			panic("leader boom")
+		})
+	}()
+	<-leaderStarted
+
+	followerDone := make(chan error, 1)
+	go func() {
+		followerDone <- svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-panic", func() error {
+			return nil
+		})
+	}()
+
+	select {
+	case recovered := <-leaderDone:
+		if recovered != "leader boom" {
+			t.Fatalf("leader recovered = %v, want leader boom", recovered)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader goroutine did not panic")
+	}
+	select {
+	case err := <-followerDone:
+		if rpcstatus.CodeOf(err) != rpcstatus.Internal {
+			t.Fatalf("follower code = %v, want Internal (err=%v)", rpcstatus.CodeOf(err), err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("follower blocked forever after leader panic")
+	}
+}
+
+func TestLeaseHoldCallbackBlocksResumeUntilPaired(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.SetSessionLease(5 * time.Minute)
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+
+	holdEntered := make(chan struct{}, 4)
+	allowHold := make(chan struct{})
+	released := make(chan struct{}, 4)
+	env.svc.SetLeaseHooks(
+		func() {
+			holdEntered <- struct{}{}
+			<-allowHold
+		},
+		func() { released <- struct{}{} },
+	)
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	select {
+	case <-holdEntered:
+	case <-time.After(time.Second):
+		t.Fatal("OnHold was not called after control disconnect")
+	}
+
+	clientB := env.dial(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, err := clientB.ResumeRunSession(ctx, &corev1.ResumeRunSessionRequest{
+			SessionId:   sid,
+			ResumeToken: start.GetResumeToken(),
+		})
+		resumeDone <- err
+	}()
+
+	// OnHold 持有 connMu，Resume 必须等待配对后才能继续，不能抢跑 OnRelease。
+	select {
+	case err := <-resumeDone:
+		t.Fatalf("ResumeRunSession bypassed OnHold ordering: err=%v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(allowHold)
+	select {
+	case err := <-resumeDone:
+		if err != nil {
+			t.Fatalf("ResumeRunSession after OnHold returned: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ResumeRunSession did not proceed after OnHold completed")
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("OnRelease was not paired with OnHold")
+	}
+}
+
+func TestLifecycleRPCsRejectStaleEpoch(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.SetSessionLease(5 * time.Minute)
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+	clientB := env.dial(t)
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil {
+		t.Fatalf("ResumeRunSession: %v", err)
+	}
+
+	finish := &runv1.FinishRecord{State: runv1.RunState_RUN_STATE_FINISHED}
+	if _, err = clientB.DeliverRunFinish(callCtx(t), &corev1.DeliverRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: start.GetEpoch(),
+		FinishRecord: finish,
+	}); rpcstatus.CodeOf(err) != rpcstatus.Unavailable {
+		t.Fatalf("stale finish code = %v, want Unavailable (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+	if _, err = clientB.DeliverRunFinish(callCtx(t), &corev1.DeliverRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: resumed.GetEpoch(),
+		FinishRecord: finish,
+	}); err != nil {
+		t.Fatalf("current-epoch finish: %v", err)
+	}
+
+	if _, err = clientB.ConfirmRunFinish(callCtx(t), &corev1.ConfirmRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: start.GetEpoch(),
+	}); rpcstatus.CodeOf(err) != rpcstatus.Unavailable {
+		t.Fatalf("stale confirm code = %v, want Unavailable (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+	if _, err = clientB.ConfirmRunFinish(callCtx(t), &corev1.ConfirmRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: resumed.GetEpoch(),
+	}); err != nil {
+		t.Fatalf("current-epoch confirm: %v", err)
+	}
+}
+
 type notifyRunManager struct {
 	*manager.Manager
 	disconnected chan string
@@ -1434,6 +1889,7 @@ func TestHTTPConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 	})
 	ctrl := server.NewController(srv, 2*time.Second)
 	svc := NewCoreService(ctrl, runs)
+	svc.sessionLease = 50 * time.Millisecond
 	tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	ctrl.SetOnShutdown(func(ctx context.Context) error {
 		_ = svc.WaitDisconnectCleanups(ctx)

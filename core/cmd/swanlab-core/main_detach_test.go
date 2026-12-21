@@ -69,6 +69,75 @@ func TestRunRejectsNegativeIdleTimeout(t *testing.T) {
 	}
 }
 
+func TestRunRejectsInvalidSessionLease(t *testing.T) {
+	code := run([]string{"--listen", "tcp://127.0.0.1:0", "--session-lease", "0s"})
+	if code != exitUsageError {
+		t.Fatalf("exit code = %d, want %d", code, exitUsageError)
+	}
+}
+
+func TestCoreOptionsValidatePureConstraints(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    coreOptions
+		wantErr string
+	}{
+		{
+			name:    "negative idle timeout",
+			opts:    coreOptions{listenAddr: "tcp://127.0.0.1:0", sessionLease: time.Minute, idleTimeout: -time.Second},
+			wantErr: "invalid --idle-timeout",
+		},
+		{
+			name:    "non-positive session lease",
+			opts:    coreOptions{listenAddr: "tcp://127.0.0.1:0", sessionLease: 0},
+			wantErr: "invalid --session-lease",
+		},
+		{
+			name:    "negative parent pid",
+			opts:    coreOptions{listenAddr: "tcp://127.0.0.1:0", sessionLease: time.Minute, parentPID: -1},
+			wantErr: "invalid --parent-pid",
+		},
+		{
+			name:    "missing endpoint without detach",
+			opts:    coreOptions{sessionLease: time.Minute},
+			wantErr: "no listen endpoint",
+		},
+		{
+			name:    "invalid listen scheme",
+			opts:    coreOptions{listenAddr: "http://127.0.0.1:0", sessionLease: time.Minute},
+			wantErr: "unsupported listen scheme",
+		},
+		{
+			name:    "relative unix endpoint",
+			opts:    coreOptions{listenAddr: "unix://relative.sock", sessionLease: time.Minute},
+			wantErr: "must be absolute or abstract",
+		},
+		{
+			name:    "non-loopback tcp endpoint",
+			opts:    coreOptions{listenAddr: "tcp://0.0.0.0:0", sessionLease: time.Minute},
+			wantErr: "not loopback",
+		},
+		{
+			name: "detached mode can auto-select endpoint",
+			opts: coreOptions{detach: true, sessionLease: time.Minute},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.opts.validate()
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validate() error = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("validate() error = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRunRejectsMissingEndpointWithoutDetach(t *testing.T) {
 	code := run(nil)
 	if code != exitUsageError {
@@ -262,7 +331,12 @@ func TestRunDetachedDisconnectCleansSessionAndExitsIdle(t *testing.T) {
 
 	doneCh := make(chan int, 1)
 	go func() {
-		doneCh <- run([]string{"--port-filename", portFile, "--detach", "--idle-timeout", "100ms"})
+		doneCh <- run([]string{
+			"--port-filename", portFile,
+			"--detach",
+			"--idle-timeout", "100ms",
+			"--session-lease", "50ms",
+		})
 	}()
 
 	info := waitForPortInfo(t, portFile, doneCh)

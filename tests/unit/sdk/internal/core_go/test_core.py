@@ -24,6 +24,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     DeliverRunStartRequest,
     DeliverRunStartResponse,
     GetOperationStatsResponse,
+    ResumeRunSessionResponse,
 )
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, ScalarRecord
 from swanlab.sdk.internal.core_go import core as core_module
@@ -156,6 +157,72 @@ def test_core_go_does_not_log_on_upsert_failure(monkeypatch):
         core.upsert_scalars([ScalarRecord(key="loss", step=1)])
 
     assert called == []
+
+
+def test_upsert_recovers_control_connection_and_sends_with_new_epoch(monkeypatch):
+    """控制连接已损坏时，upsert 先新建 channel、reattach 同一 session，再用新 epoch 发送一次。"""
+
+    class FakeChannel:
+        def __init__(self, control_present: bool) -> None:
+            self._endpoint = "unix:///tmp/core.sock"
+            self._control_conn = object() if control_present else None
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class OldRpc(FakeRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self._channel = FakeChannel(control_present=False)
+            self.calls = []
+
+        def upsert_scalars(self, scalars, session_id):
+            raise AssertionError("control missing must trigger recovery before data RPC")
+
+    class NewRpc:
+        def __init__(self) -> None:
+            self.calls = []
+            self.resume_calls = []
+
+        def resume_run_session(self, session_id: str, resume_token: str) -> ResumeRunSessionResponse:
+            self.resume_calls.append((session_id, resume_token))
+            return ResumeRunSessionResponse(success=True, epoch=7, lease_ttl_ms=1_800_000)
+
+        def upsert_scalars(self, scalars, session_id, *, epoch: int = 0, batch_id: Optional[str] = None) -> None:
+            self.calls.append((scalars, session_id, epoch, batch_id))
+
+    old_rpc = OldRpc()
+    new_rpc = NewRpc()
+    new_channel = FakeChannel(control_present=True)
+    opened = []
+
+    def fake_open(endpoint, timeout):
+        opened.append((endpoint, timeout))
+        return new_channel
+
+    monkeypatch.setattr(core_module.Channel, "open", staticmethod(fake_open))
+    monkeypatch.setattr(core_module, "CoreServiceRpc", lambda channel: new_rpc if channel is new_channel else None)
+
+    core = _running_core(old_rpc)
+    core._resume_token = "resume-secret"  # noqa: SLF001
+    core._session_epoch = 3  # noqa: SLF001
+    record = ScalarRecord(key="loss", step=2)
+
+    core.upsert_scalars([record], batch_id="idem-1")
+
+    assert opened == [("unix:///tmp/core.sock", core_module.CHANNEL_READY_TIMEOUT)]
+    assert new_rpc.resume_calls == [("session-1", "resume-secret")]
+    assert len(new_rpc.calls) == 1
+    assert new_rpc.calls[0][0] == [record]
+    assert new_rpc.calls[0][1] == "session-1"
+    assert new_rpc.calls[0][2] == 7
+    assert new_rpc.calls[0][3] == "idem-1"
+    assert core._rpc is new_rpc  # noqa: SLF001
+    assert core._session_epoch == 7  # noqa: SLF001
+    assert core._session_id == "session-1"  # noqa: SLF001
+    assert old_rpc._channel.closed is True
+    assert core.last_error is None
 
 
 def test_default_protocol_swallows_upsert_error(monkeypatch):
@@ -706,6 +773,86 @@ def test_confirm_retry_after_retryable_failure_succeeds():
     assert core.confirm_run_finish().success is True
     assert rpc.confirm_calls == 2
     assert core._session_id is None  # noqa: SLF001
+
+
+def test_confirm_with_epoch_preserves_retryable_error_for_outer_retry():
+    """FINISHED 状态遇可重试错误时保留原错误与 epoch，由 SDK retry_finish_call 决定重试。"""
+
+    class EpochConfirmRpc(FakeFinishRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.epochs: List[int] = []
+
+        def confirm_run_finish(self, session_id: str, *, epoch: int = 0) -> ConfirmRunFinishResponse:
+            self.epochs.append(epoch)
+            return super().confirm_run_finish(session_id)
+
+    error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "503 transient")
+    rpc = EpochConfirmRpc()
+    rpc.confirm_error = error
+    core = _finished_core(rpc)
+    core._session_epoch = 4  # noqa: SLF001
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    first = core.confirm_run_finish()
+    assert first.success is False
+    assert core.last_error is error
+    assert core.last_error.retryable is True
+    assert core._state is CoreState.FINISHED  # noqa: SLF001
+
+    rpc.confirm_error = None
+    second = core.confirm_run_finish()
+    assert second.success is True
+    assert rpc.epochs == [4, 4]
+    assert core._session_id is None  # noqa: SLF001
+
+
+def test_confirm_reopens_control_channel_without_resume(monkeypatch):
+    """服务端已释放 session 但 confirm 响应丢失时，只重开 control channel 并幂等重试 Confirm。"""
+
+    class FakeChannel:
+        def __init__(self, control_present: bool) -> None:
+            self._endpoint = "unix:///tmp/core.sock"
+            self._control_conn = object() if control_present else None
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class OldRpc(FakeFinishRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self._channel = FakeChannel(control_present=False)
+
+    class NewRpc:
+        def __init__(self) -> None:
+            self.confirm_calls: List[tuple] = []
+
+        def resume_run_session(self, *_args, **_kwargs):
+            raise AssertionError("FINISHED confirm must not call ResumeRunSession")
+
+        def confirm_run_finish(self, session_id: str, *, epoch: int = 0) -> ConfirmRunFinishResponse:
+            self.confirm_calls.append((session_id, epoch))
+            return ConfirmRunFinishResponse(success=True, message="OK")
+
+    old_rpc = OldRpc()
+    new_rpc = NewRpc()
+    new_channel = FakeChannel(control_present=True)
+    monkeypatch.setattr(core_module.Channel, "open", staticmethod(lambda endpoint, timeout: new_channel))
+    monkeypatch.setattr(core_module, "CoreServiceRpc", lambda channel: new_rpc if channel is new_channel else None)
+
+    core = _finished_core(old_rpc)
+    core._session_epoch = 5  # noqa: SLF001
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    response = core.confirm_run_finish()
+
+    assert response.success is True
+    assert new_rpc.confirm_calls == [("session-1", 5)]
+    assert old_rpc._channel.closed is True
+    assert core._rpc is new_rpc  # noqa: SLF001
+    assert core._session_id is None  # noqa: SLF001
+    assert core.last_error is None
 
 
 def test_close_after_confirm_failure_tears_down():

@@ -45,7 +45,7 @@ const (
 	bodyReadGrace = 500 * time.Millisecond
 )
 
-// CoreHandler 定义 CoreService 的 12 个 Unary 业务方法契约。
+// CoreHandler 定义 CoreService 的 13 个 Unary 业务方法契约。
 type CoreHandler interface {
 	SpinupService(context.Context, *corev1.SpinupServiceRequest) (*corev1.SpinupServiceResponse, error)
 	TeardownService(context.Context, *corev1.TeardownServiceRequest) (*corev1.TeardownServiceResponse, error)
@@ -59,6 +59,7 @@ type CoreHandler interface {
 	DeliverRunFinish(context.Context, *corev1.DeliverRunFinishRequest) (*corev1.DeliverRunFinishResponse, error)
 	GetOperationStats(context.Context, *corev1.GetOperationStatsRequest) (*corev1.GetOperationStatsResponse, error)
 	ConfirmRunFinish(context.Context, *corev1.ConfirmRunFinishRequest) (*corev1.ConfirmRunFinishResponse, error)
+	ResumeRunSession(context.Context, *corev1.ResumeRunSessionRequest) (*corev1.ResumeRunSessionResponse, error)
 }
 
 // SyncHandler 定义 CoreSyncService 的 4 个 Unary 业务方法契约。
@@ -144,7 +145,7 @@ func (s *Server) RegisteredPaths() []string {
 	return out
 }
 
-// RegisterCoreService 静态注册 CoreService 的 12 个 Unary 方法。
+// RegisterCoreService 静态注册 CoreService 的 13 个 Unary 方法。
 func RegisterCoreService(s *Server, svc CoreHandler) {
 	RegisterUnary(s, CoreServicePrefix+"SpinupService", svc.SpinupService)
 	RegisterUnary(s, CoreServicePrefix+"TeardownService", svc.TeardownService)
@@ -158,6 +159,7 @@ func RegisterCoreService(s *Server, svc CoreHandler) {
 	RegisterUnary(s, CoreServicePrefix+"DeliverRunFinish", svc.DeliverRunFinish)
 	RegisterUnary(s, CoreServicePrefix+"GetOperationStats", svc.GetOperationStats)
 	RegisterUnary(s, CoreServicePrefix+"ConfirmRunFinish", svc.ConfirmRunFinish)
+	RegisterUnary(s, CoreServicePrefix+"ResumeRunSession", svc.ResumeRunSession)
 }
 
 // RegisterSyncService 静态注册 CoreSyncService 的 4 个 Unary 方法。

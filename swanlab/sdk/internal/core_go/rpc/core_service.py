@@ -9,7 +9,7 @@
 不重试、不重连，success=False 在这里转成协议错误。
 """
 
-from typing import List
+from typing import List, Optional
 
 from google.protobuf.empty_pb2 import Empty
 
@@ -22,6 +22,8 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     DeliverRunStartResponse,
     GetOperationStatsRequest,
     GetOperationStatsResponse,
+    ResumeRunSessionRequest,
+    ResumeRunSessionResponse,
     SpinupServiceRequest,
     SpinupServiceResponse,
     TeardownServiceRequest,
@@ -42,6 +44,7 @@ from swanlab.sdk.internal.core_go.config import (
     RPC_TIMEOUT,
     RUN_FINISH_TIMEOUT,
     RUN_START_TIMEOUT,
+    SESSION_RESUME_TIMEOUT,
     STATS_TIMEOUT,
     TEARDOWN_TIMEOUT,
     UPSERT_SAVES_TIMEOUT,
@@ -69,6 +72,7 @@ _UPSERT_SAVES_PATH = f"{_CORE_SERVICE_PREFIX}UpsertSaves"
 _DELIVER_RUN_FINISH_PATH = f"{_CORE_SERVICE_PREFIX}DeliverRunFinish"
 _GET_OPERATION_STATS_PATH = f"{_CORE_SERVICE_PREFIX}GetOperationStats"
 _CONFIRM_RUN_FINISH_PATH = f"{_CORE_SERVICE_PREFIX}ConfirmRunFinish"
+_RESUME_RUN_SESSION_PATH = f"{_CORE_SERVICE_PREFIX}ResumeRunSession"
 
 
 class CoreServiceRpc:
@@ -117,50 +121,122 @@ class CoreServiceRpc:
             )
         return response
 
-    def upsert_columns(self, columns: List[ColumnRecord], session_id: str) -> None:
+    def upsert_columns(
+        self,
+        columns: List[ColumnRecord],
+        session_id: str,
+        *,
+        epoch: int = 0,
+        batch_id: Optional[str] = None,
+    ) -> None:
         self._channel.call(
             _UPSERT_COLUMNS_PATH,
-            UpsertColumnsRequest(columns=columns, session_id=session_id),
+            UpsertColumnsRequest(
+                columns=columns,
+                session_id=session_id,
+                session_epoch=epoch,
+                batch_id=batch_id or "",
+            ),
             Empty,
             timeout=UPSERT_TIMEOUT,
         )
 
-    def upsert_scalars(self, scalars: List[ScalarRecord], session_id: str) -> None:
+    def upsert_scalars(
+        self,
+        scalars: List[ScalarRecord],
+        session_id: str,
+        *,
+        epoch: int = 0,
+        batch_id: Optional[str] = None,
+    ) -> None:
         self._channel.call(
             _UPSERT_SCALARS_PATH,
-            UpsertScalarsRequest(data=scalars, session_id=session_id),
+            UpsertScalarsRequest(
+                data=scalars,
+                session_id=session_id,
+                session_epoch=epoch,
+                batch_id=batch_id or "",
+            ),
             Empty,
             timeout=UPSERT_TIMEOUT,
         )
 
-    def upsert_media(self, media: List[MediaRecord], session_id: str) -> None:
+    def upsert_media(
+        self,
+        media: List[MediaRecord],
+        session_id: str,
+        *,
+        epoch: int = 0,
+        batch_id: Optional[str] = None,
+    ) -> None:
         self._channel.call(
             _UPSERT_MEDIA_PATH,
-            UpsertMediaRequest(data=media, session_id=session_id),
+            UpsertMediaRequest(
+                data=media,
+                session_id=session_id,
+                session_epoch=epoch,
+                batch_id=batch_id or "",
+            ),
             Empty,
             timeout=UPSERT_TIMEOUT,
         )
 
-    def upsert_histograms(self, histograms: List[HistogramRecord], session_id: str) -> None:
+    def upsert_histograms(
+        self,
+        histograms: List[HistogramRecord],
+        session_id: str,
+        *,
+        epoch: int = 0,
+        batch_id: Optional[str] = None,
+    ) -> None:
         self._channel.call(
             _UPSERT_HISTOGRAMS_PATH,
-            UpsertHistogramsRequest(data=histograms, session_id=session_id),
+            UpsertHistogramsRequest(
+                data=histograms,
+                session_id=session_id,
+                session_epoch=epoch,
+                batch_id=batch_id or "",
+            ),
             Empty,
             timeout=UPSERT_TIMEOUT,
         )
 
-    def upsert_logs(self, logs: List[LogRecord], session_id: str) -> None:
+    def upsert_logs(
+        self,
+        logs: List[LogRecord],
+        session_id: str,
+        *,
+        epoch: int = 0,
+        batch_id: Optional[str] = None,
+    ) -> None:
         self._channel.call(
             _UPSERT_LOGS_PATH,
-            UpsertLogsRequest(logs=logs, session_id=session_id),
+            UpsertLogsRequest(
+                logs=logs,
+                session_id=session_id,
+                session_epoch=epoch,
+                batch_id=batch_id or "",
+            ),
             Empty,
             timeout=UPSERT_TIMEOUT,
         )
 
-    def upsert_saves(self, saves: List[SaveRecord], session_id: str) -> None:
+    def upsert_saves(
+        self,
+        saves: List[SaveRecord],
+        session_id: str,
+        *,
+        epoch: int = 0,
+        batch_id: Optional[str] = None,
+    ) -> None:
         self._channel.call(
             _UPSERT_SAVES_PATH,
-            UpsertSavesRequest(saves=saves, session_id=session_id),
+            UpsertSavesRequest(
+                saves=saves,
+                session_id=session_id,
+                session_epoch=epoch,
+                batch_id=batch_id or "",
+            ),
             Empty,
             timeout=UPSERT_SAVES_TIMEOUT,
         )
@@ -169,9 +245,12 @@ class CoreServiceRpc:
         self,
         request: DeliverRunFinishRequest,
         session_id: str,
+        *,
+        epoch: int = 0,
     ) -> DeliverRunFinishResponse:
         """交付 run 结束事件；调用方随后用 stats 轮询到 FINISHED。"""
         request.session_id = session_id
+        request.session_epoch = epoch
         return call_checked(
             self._channel,
             _DELIVER_RUN_FINISH_PATH,
@@ -194,12 +273,24 @@ class CoreServiceRpc:
             default_message="GetOperationStats rejected",
         )
 
-    def confirm_run_finish(self, session_id: str) -> ConfirmRunFinishResponse:
+    def resume_run_session(self, session_id: str, resume_token: str) -> ResumeRunSessionResponse:
+        """用恢复凭证在新控制连接上重新附着 session。"""
+        return call_checked(
+            self._channel,
+            _RESUME_RUN_SESSION_PATH,
+            ResumeRunSessionRequest(session_id=session_id, resume_token=resume_token),
+            ResumeRunSessionResponse,
+            timeout=SESSION_RESUME_TIMEOUT,
+            reject_reason=ReasonCode.PROTOCOL_VIOLATION,
+            default_message="ResumeRunSession rejected",
+        )
+
+    def confirm_run_finish(self, session_id: str, *, epoch: int = 0) -> ConfirmRunFinishResponse:
         """释放 run session；不关闭服务端进程。"""
         return call_checked(
             self._channel,
             _CONFIRM_RUN_FINISH_PATH,
-            ConfirmRunFinishRequest(session_id=session_id),
+            ConfirmRunFinishRequest(session_id=session_id, session_epoch=epoch),
             ConfirmRunFinishResponse,
             timeout=CONFIRM_TIMEOUT,
             reject_reason=ReasonCode.RUN_FINISH_REJECTED,

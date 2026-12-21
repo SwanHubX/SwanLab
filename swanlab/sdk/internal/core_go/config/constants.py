@@ -103,6 +103,8 @@ UPSERT_SAVES_TIMEOUT = 60.0
 RUN_FINISH_TIMEOUT = 15.0
 # GetOperationStats：finish 阶段高频轮询，超时必须短。
 STATS_TIMEOUT = 2.0
+# ResumeRunSession：控制连接故障后的恢复握手，需覆盖一次新连接建立。
+SESSION_RESUME_TIMEOUT = 5.0
 # ConfirmRunFinish：对齐 core_python 的 finish(timeout=None)，无限等待上传排空与终态上报。
 CONFIRM_TIMEOUT: Optional[float] = None
 # 拉起 detached core 的默认空闲回收超时（秒）。

@@ -194,6 +194,10 @@ func (c *httpTestClient) ConfirmRunFinish(ctx context.Context, req *corev1.Confi
 	return callHTTPProto[corev1.ConfirmRunFinishRequest, corev1.ConfirmRunFinishResponse](ctx, c, server.CoreServicePrefix+"ConfirmRunFinish", req)
 }
 
+func (c *httpTestClient) ResumeRunSession(ctx context.Context, req *corev1.ResumeRunSessionRequest) (*corev1.ResumeRunSessionResponse, error) {
+	return callHTTPProto[corev1.ResumeRunSessionRequest, corev1.ResumeRunSessionResponse](ctx, c, server.CoreServicePrefix+"ResumeRunSession", req)
+}
+
 func (c *httpTestClient) DeliverSyncStart(ctx context.Context, req *corev1.DeliverSyncStartRequest) (*corev1.DeliverSyncStartResponse, error) {
 	return callHTTPProto[corev1.DeliverSyncStartRequest, corev1.DeliverSyncStartResponse](ctx, c, server.SyncServicePrefix+"DeliverSyncStart", req)
 }

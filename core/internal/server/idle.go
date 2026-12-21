@@ -29,9 +29,9 @@ func defaultAfterFunc(d time.Duration, fn func()) Timer {
 	return stdTimer{t: time.AfterFunc(d, fn)}
 }
 
-// IdleMonitor 根据活跃连接数维护空闲退出计时。
+// IdleMonitor 根据活跃连接数与逻辑会话保留数维护空闲退出计时。
 //
-// 当活跃连接数归零且服务已启动空闲监控时开始计时；新连接到达立即取消计时。
+// 当活跃连接数和 held 引用都归零且服务已启动空闲监控时开始计时；新连接到达或 OnHold 立即取消计时。
 // 超时后最多触发一次 onIdle 回调，且在持锁外执行以避免死锁。
 type IdleMonitor struct {
 	timeout   time.Duration
@@ -40,6 +40,7 @@ type IdleMonitor struct {
 
 	mu      sync.Mutex
 	active  int64
+	held    int64
 	armed   bool
 	stopped bool
 	gen     uint64
@@ -81,7 +82,7 @@ func (m *IdleMonitor) Start() {
 		return
 	}
 	m.armed = true
-	if m.active == 0 && m.timer == nil {
+	if m.active == 0 && m.held == 0 && m.timer == nil {
 		m.armLocked()
 	}
 }
@@ -118,7 +119,33 @@ func (m *IdleMonitor) OnConnEnd() {
 		m.active--
 	}
 	m.gen++
-	if m.armed && !m.stopped && m.active == 0 && m.timer == nil {
+	if m.armed && !m.stopped && m.active == 0 && m.held == 0 && m.timer == nil {
+		m.armLocked()
+	}
+}
+
+// OnHold 标记仍有逻辑会话需要保留（例如控制连接断开后的 session 租约窗口）。
+// 有 held 引用时，即使传输连接数归零也不会触发 idle shutdown。
+func (m *IdleMonitor) OnHold() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.held++
+	m.gen++
+	if m.timer != nil {
+		m.timer.Stop()
+		m.timer = nil
+	}
+}
+
+// OnRelease 释放一个逻辑会话保留引用；仅在无活跃连接且无其他保留会话时重新计时。
+func (m *IdleMonitor) OnRelease() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.held > 0 {
+		m.held--
+	}
+	m.gen++
+	if m.armed && !m.stopped && m.active == 0 && m.held == 0 && m.timer == nil {
 		m.armLocked()
 	}
 }
@@ -130,6 +157,13 @@ func (m *IdleMonitor) Active() int64 {
 	return m.active
 }
 
+// Held 返回当前持有的逻辑会话保留数。
+func (m *IdleMonitor) Held() int64 {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.held
+}
+
 func (m *IdleMonitor) armLocked() {
 	myGen := m.gen
 	m.timer = m.afterFunc(m.timeout, func() {
@@ -139,7 +173,7 @@ func (m *IdleMonitor) armLocked() {
 
 func (m *IdleMonitor) fire(myGen uint64) {
 	m.mu.Lock()
-	if m.stopped || !m.armed || m.active != 0 || m.gen != myGen {
+	if m.stopped || !m.armed || m.active != 0 || m.held != 0 || m.gen != myGen {
 		m.mu.Unlock()
 		return
 	}
@@ -255,8 +289,7 @@ func (t *ConnTracker) ConnState(conn net.Conn, st http.ConnState) {
 			}
 		}
 	case http.StateClosed:
-		// 本地 UDS/回环连接断开后立即触发异步排空清理（不支持跨传输连接重连迁移）；
-		// 断连清理完成并移除会话后，客户端若用旧 session_id 重试 RPC 将明确返回 NotFound。
+		// 本地 UDS/回环连接断开后通知上层；由会话层决定进入租约等待恢复还是最终清理。
 		t.connsMu.Lock()
 		state, ok := t.conns[conn]
 		if ok {
