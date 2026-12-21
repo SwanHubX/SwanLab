@@ -27,6 +27,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     DeliverRunStartRequest,
     DeliverRunStartResponse,
     GetOperationStatsResponse,
+    ResumeRunSessionResponse,
     SpinupServiceRequest,
     SpinupServiceResponse,
     UpsertScalarsRequest,
@@ -60,6 +61,7 @@ EXPECTED_ALL_RPC_PATHS = sorted(
         "/swanlab.grpc.core.v1.CoreService/DeliverRunFinish",
         "/swanlab.grpc.core.v1.CoreService/GetOperationStats",
         "/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish",
+        "/swanlab.grpc.core.v1.CoreService/ResumeRunSession",
         "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart",
         "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush",
         "/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats",
@@ -464,6 +466,46 @@ def test_channel_control_socket_timeout_does_not_reconnect(monkeypatch):
     assert len(srv.connections) == 1
 
 
+def test_channel_stats_timeout_only_discards_stats_connection(monkeypatch):
+    """状态查询超时只丢弃 stats 连接，绑定 session 的控制连接与数据面不受影响。"""
+    monkeypatch.setattr(channel_module, "_SOCKET_TIMEOUT_GRACE", 0.02)
+
+    def responder(path, headers, body):
+        if path.endswith("/GetOperationStats"):
+            time.sleep(0.2)
+            return (
+                200,
+                {"Content-Type": "application/proto"},
+                GetOperationStatsResponse(success=True).SerializeToString(),
+            )
+        return 200, {"Content-Type": "application/proto"}, SpinupServiceResponse().SerializeToString()
+
+    with _http_server(responder) as srv:
+        channel = Channel.open(Endpoint(kind="tcp", pid=os.getpid(), tcp_port=srv.port), timeout=2.0)
+        try:
+            channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
+            original_control = channel._control_conn
+            assert original_control is not None
+
+            with pytest.raises(CoreGoError) as caught:
+                channel.call(
+                    "/swanlab.grpc.core.v1.CoreService/GetOperationStats",
+                    b"",
+                    GetOperationStatsResponse,
+                    timeout=0.01,
+                )
+            assert caught.value.reason is ReasonCode.DEADLINE_EXCEEDED
+            assert channel._control_conn is original_control
+            assert channel._stats_conn is None
+
+            # 控制连接仍可继续使用，不会被状态查询超时连带关闭。
+            channel.call(_SPINUP_PATH, SpinupServiceRequest(), SpinupServiceResponse, timeout=1.0)
+            assert len(srv.connections) == 2
+            assert [req[0] for req in srv.requests] == [1, 2, 1]
+        finally:
+            channel.close()
+
+
 def test_channel_data_connection_reconnects_after_remote_disconnect():
     calls = 0
 
@@ -631,6 +673,9 @@ def test_all_upsert_wrappers_use_data_connection_and_others_use_control():
         "/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish": ConfirmRunFinishResponse(
             success=True
         ).SerializeToString(),
+        "/swanlab.grpc.core.v1.CoreService/ResumeRunSession": ResumeRunSessionResponse(
+            success=True, epoch=2
+        ).SerializeToString(),
         "/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart": DeliverSyncStartResponse(
             success=True, message="success"
         ).SerializeToString(),
@@ -659,6 +704,7 @@ def test_all_upsert_wrappers_use_data_connection_and_others_use_control():
             core_rpc.get_operation_stats("s-1")
             core_rpc.deliver_run_finish(DeliverRunFinishRequest(), "s-1")
             core_rpc.confirm_run_finish("s-1")
+            core_rpc.resume_run_session("s-1", "token")
             core_rpc.teardown()
             sync_rpc.deliver_sync_start(DeliverSyncStartRequest())
             sync_rpc.deliver_sync_flush()
@@ -674,11 +720,14 @@ def test_all_upsert_wrappers_use_data_connection_and_others_use_control():
         finally:
             channel.close()
 
-    assert len(srv.connections) == 2
+    # 顺序：open 建控制连接 1；首次 GetOperationStats 懒建状态连接 2；首次 Upsert 懒建数据连接 3。
+    assert len(srv.connections) == 3
     by_path = {path: conn_id for conn_id, path, _, _ in srv.requests}
     assert sorted(by_path) == EXPECTED_ALL_RPC_PATHS
     for path, conn_id in by_path.items():
         if path.startswith("/swanlab.grpc.core.v1.CoreService/Upsert"):
-            assert conn_id == 2, f"{path} should use data connection"
+            assert conn_id == 3, f"{path} should use data connection"
+        elif path == "/swanlab.grpc.core.v1.CoreService/GetOperationStats":
+            assert conn_id == 2, f"{path} should use stats connection"
         else:
             assert conn_id == 1, f"{path} should use control connection"

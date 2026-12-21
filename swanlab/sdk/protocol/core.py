@@ -7,7 +7,7 @@
 
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     CORE_ERROR_KIND_OTHER,
@@ -83,6 +83,9 @@ class CoreProtocol(ABC):
     # 通过 get_operation_stats() 实时上报云端接入与上传暂停状态的实现（如 Go Core）置为 True，供 Run 启动状态监听。
     reports_runtime_stats: bool = False
 
+    # 是否支持由 consumer 显式提供 Idempotency-Key 的批量上报入口。
+    supports_idempotency_keys: bool = False
+
     def __init__(self, mode: ModeType):
         self._mode = mode
 
@@ -150,6 +153,10 @@ class CoreProtocol(ABC):
         return self._start_when_enabled(start_request)
 
     # ---------------------------------- 指标定义 ----------------------------------
+
+    def upsert_batch(self, kind: str, records: List[Any], *, idempotency_key: str) -> None:
+        """可选能力：按记录类型提交带 Idempotency-Key 的逻辑批次。"""
+        raise NotImplementedError(f"{type(self).__name__} does not support idempotent batches")
 
     def upsert_columns(self, columns: List[ColumnRecord]) -> None:
         """上报一组 ColumnRecord，定义指标列"""

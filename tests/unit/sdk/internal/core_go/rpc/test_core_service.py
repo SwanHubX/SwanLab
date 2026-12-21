@@ -17,6 +17,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     DeliverRunStartRequest,
     DeliverRunStartResponse,
     GetOperationStatsResponse,
+    ResumeRunSessionResponse,
     SpinupServiceRequest,
     UpsertColumnsRequest,
     UpsertHistogramsRequest,
@@ -25,11 +26,13 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     UpsertSavesRequest,
     UpsertScalarsRequest,
 )
+from swanlab.proto.swanlab.metric.data.v1.data_pb2 import ScalarRecord
 from swanlab.sdk.internal.core_go.config import (
     CONFIRM_TIMEOUT,
     RPC_TIMEOUT,
     RUN_FINISH_TIMEOUT,
     RUN_START_TIMEOUT,
+    SESSION_RESUME_TIMEOUT,
     STATS_TIMEOUT,
     UPSERT_SAVES_TIMEOUT,
     UPSERT_TIMEOUT,
@@ -139,6 +142,21 @@ def test_upsert_attaches_session_id(service, method_name, expected_path, request
     assert list(getattr(request, field)) == []
 
 
+def test_upsert_epoch_and_explicit_batch_id(service):
+    client, channel = service
+    records = [ScalarRecord(key="loss", step=1, value={"number": 0.5})]
+
+    client.upsert_scalars(records, "s-1", epoch=2, batch_id="idem-1")
+    client.upsert_scalars(records, "s-1", epoch=3, batch_id="idem-2")
+
+    first = channel.calls[0][1]
+    second = channel.calls[1][1]
+    assert first.session_epoch == 2
+    assert second.session_epoch == 3
+    assert first.batch_id == "idem-1"
+    assert second.batch_id == "idem-2"
+
+
 def test_deliver_run_finish_sets_session_id(service):
     client, channel = service
     channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] = DeliverRunFinishResponse(success=True)
@@ -147,6 +165,21 @@ def test_deliver_run_finish_sets_session_id(service):
     client.deliver_run_finish(request, "s-1")
 
     assert request.session_id == "s-1"
+
+
+def test_finish_and_confirm_attach_session_epoch(service):
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/DeliverRunFinish"] = DeliverRunFinishResponse(success=True)
+    channel.responses["/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish"] = ConfirmRunFinishResponse(success=True)
+    request = DeliverRunFinishRequest()
+
+    client.deliver_run_finish(request, "s-1", epoch=4)
+    client.confirm_run_finish("s-1", epoch=4)
+
+    assert request.session_epoch == 4
+    confirm_request = channel.calls[1][1]
+    assert confirm_request.session_id == "s-1"
+    assert confirm_request.session_epoch == 4
 
 
 def test_deliver_run_finish_rejected(service):
@@ -174,6 +207,23 @@ def test_get_operation_stats_rejected(service):
         client.get_operation_stats("s-1")
 
     assert caught.value.reason is ReasonCode.PROTOCOL_VIOLATION
+
+
+def test_resume_run_session_uses_token_and_timeout(service):
+    client, channel = service
+    channel.responses["/swanlab.grpc.core.v1.CoreService/ResumeRunSession"] = ResumeRunSessionResponse(
+        success=True, epoch=3, lease_ttl_ms=1_800_000
+    )
+
+    response = client.resume_run_session("s-1", "secret-token")
+
+    path, request, response_type, timeout = channel.calls[0]
+    assert path == "/swanlab.grpc.core.v1.CoreService/ResumeRunSession"
+    assert request.session_id == "s-1"
+    assert request.resume_token == "secret-token"
+    assert response_type is ResumeRunSessionResponse
+    assert timeout == SESSION_RESUME_TIMEOUT
+    assert response.epoch == 3
 
 
 def test_confirm_run_finish_rejected(service):

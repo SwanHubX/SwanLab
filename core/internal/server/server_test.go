@@ -145,6 +145,11 @@ func (f *fakeCoreHandler) ConfirmRunFinish(_ context.Context, _ *corev1.ConfirmR
 	return &corev1.ConfirmRunFinishResponse{Success: true, Message: "OK"}, nil
 }
 
+func (f *fakeCoreHandler) ResumeRunSession(_ context.Context, _ *corev1.ResumeRunSessionRequest) (*corev1.ResumeRunSessionResponse, error) {
+	f.record("ResumeRunSession")
+	return &corev1.ResumeRunSessionResponse{Success: true, Message: "OK"}, nil
+}
+
 type fakeSyncHandler struct {
 	mu    sync.Mutex
 	calls []string
@@ -194,6 +199,7 @@ func TestRegisteredPathsMatchExpectedList(t *testing.T) {
 		"/swanlab.grpc.core.v1.CoreService/DeliverRunFinish",
 		"/swanlab.grpc.core.v1.CoreService/GetOperationStats",
 		"/swanlab.grpc.core.v1.CoreService/ConfirmRunFinish",
+		"/swanlab.grpc.core.v1.CoreService/ResumeRunSession",
 		"/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncStart",
 		"/swanlab.grpc.core.v1.CoreSyncService/DeliverSyncFlush",
 		"/swanlab.grpc.core.v1.CoreSyncService/GetOperationStats",
