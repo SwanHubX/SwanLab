@@ -210,7 +210,7 @@ def test_upsert_recovers_control_connection_and_sends_with_new_epoch(monkeypatch
     core._session_epoch = 3  # noqa: SLF001
     record = ScalarRecord(key="loss", step=2)
 
-    core.upsert_scalars([record], batch_id="idem-1")
+    core.upsert_batch("scalars", [record], idempotency_key="idem-1")
 
     assert opened == [("unix:///tmp/core.sock", core_module.CHANNEL_READY_TIMEOUT)]
     assert new_rpc.resume_calls == [("session-1", "resume-secret")]
@@ -362,6 +362,16 @@ def test_disabled_start_is_noop_without_binary():
     response = core.deliver_run_start(DeliverRunStartRequest())
 
     assert response.success is True
+
+
+def test_disabled_core_public_upserts_remain_noop_without_batch_guard():
+    core = CoreGo("disabled")
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+    core.upsert_logs([])
+
+    with pytest.raises(ValueError, match="unsupported upsert batch kind"):
+        core.upsert_batch("unknown", [], idempotency_key="idem")
 
 
 @pytest.mark.parametrize(

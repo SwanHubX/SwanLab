@@ -211,33 +211,23 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
 
     # ---------------------------------- 数据上报 ----------------------------------
 
-    def upsert_columns(self, columns: List[ColumnRecord], *, batch_id: Optional[str] = None) -> None:
-        self._dispatch_batch_upsert(self._upsert_columns_when_enabled, columns, batch_id)
+    def upsert_batch(self, kind: str, records: List[Any], *, idempotency_key: str) -> None:
+        """BackgroundConsumer 专用的带 Idempotency-Key 批上报入口。
 
-    def upsert_scalars(self, scalars: List[ScalarRecord], *, batch_id: Optional[str] = None) -> None:
-        self._dispatch_batch_upsert(self._upsert_scalars_when_enabled, scalars, batch_id)
-
-    def upsert_media(self, media: List[MediaRecord], *, batch_id: Optional[str] = None) -> None:
-        self._dispatch_batch_upsert(self._upsert_media_when_enabled, media, batch_id)
-
-    def upsert_histograms(self, histograms: List[HistogramRecord], *, batch_id: Optional[str] = None) -> None:
-        self._dispatch_batch_upsert(self._upsert_histograms_when_enabled, histograms, batch_id)
-
-    def upsert_logs(self, logs: List[LogRecord], *, batch_id: Optional[str] = None) -> None:
-        self._dispatch_batch_upsert(self._upsert_logs_when_enabled, logs, batch_id)
-
-    def upsert_saves(self, saves: List[SaveRecord], *, batch_id: Optional[str] = None) -> None:
-        self._dispatch_batch_upsert(self._upsert_saves_when_enabled, saves, batch_id)
-
-    def _dispatch_batch_upsert(
-        self,
-        handler: Callable[..., None],
-        records: List[Any],
-        batch_id: Optional[str],
-    ) -> None:
-        """统一处理 mode guard，把 Idempotency-Key 传给启用的内部上报实现。"""
-        if self._mode in ("online", "local", "offline"):
-            handler(records, batch_id=batch_id)
+        公共 upsert_* API 仍由 CoreProtocol 按 mode 分派；启用模式下 consumer 才会调用本方法。
+        """
+        handlers = {
+            "columns": self._upsert_columns_when_enabled,
+            "scalars": self._upsert_scalars_when_enabled,
+            "media": self._upsert_media_when_enabled,
+            "histograms": self._upsert_histograms_when_enabled,
+            "logs": self._upsert_logs_when_enabled,
+            "saves": self._upsert_saves_when_enabled,
+        }
+        handler = handlers.get(kind)
+        if handler is None:
+            raise ValueError(f"unsupported upsert batch kind: {kind!r}")
+        handler(records, batch_id=idempotency_key)
 
     def _upsert_columns_when_enabled(self, columns: List[ColumnRecord], *, batch_id: Optional[str] = None) -> None:
         self._forward_upsert(

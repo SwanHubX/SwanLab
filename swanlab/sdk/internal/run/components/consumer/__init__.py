@@ -334,12 +334,11 @@ class BackgroundConsumer(ConsumerProtocol):
             index = end
         return chunks
 
-    def _send_to_core(self, method_name: str, records: list, batch_id: Optional[str]) -> None:
-        method = getattr(self._core, method_name)
+    def _send_to_core(self, kind: str, records: list, batch_id: Optional[str]) -> None:
         if batch_id and getattr(self._core, "supports_idempotency_keys", False) is True:
-            method(records, batch_id=batch_id)
+            self._core.upsert_batch(kind, records, idempotency_key=batch_id)
             return
-        method(records)
+        getattr(self._core, f"upsert_{kind}")(records)
 
     def _queue_timeout(self) -> float:
         """把下一次 flush 时间折算成 queue.get 的等待上限，避免 sleep 轮询。"""
@@ -712,29 +711,29 @@ class BackgroundConsumer(ConsumerProtocol):
 
     def _send_logs(self, log_batch: LogBatch, batch_id: Optional[str] = None) -> None:
         console.debug(f"Flushing log records to core: count={len(log_batch)}", write_to_tty=False)
-        self._send_to_core("upsert_logs", log_batch, batch_id)
+        self._send_to_core("logs", log_batch, batch_id)
         console.debug(f"Core log call completed: count={len(log_batch)}", write_to_tty=False)
         with safe.block(message="log flush callback error"):
             self._callbacker.on_log_flush(log_batch)
 
     def _send_columns(self, column_batch: ColumnBatch, batch_id: Optional[str] = None) -> None:
         console.debug(f"Flushing column records to core: count={len(column_batch)}", write_to_tty=False)
-        self._send_to_core("upsert_columns", column_batch, batch_id)
+        self._send_to_core("columns", column_batch, batch_id)
 
     def _send_scalars(self, scalar_batch: ScalarBatch, batch_id: Optional[str] = None) -> None:
-        self._send_to_core("upsert_scalars", scalar_batch, batch_id)
+        self._send_to_core("scalars", scalar_batch, batch_id)
         with safe.block(message="scalar flush callback error"):
             self._callbacker.on_scalar_flush(scalar_batch)
 
     def _send_media(self, media_batch: MediaBatch, batch_id: Optional[str] = None) -> None:
-        self._send_to_core("upsert_media", media_batch, batch_id)
+        self._send_to_core("media", media_batch, batch_id)
         with safe.block(message="media flush callback error"):
             self._callbacker.on_media_flush(media_batch)
 
     def _send_histograms(self, histogram_batch: HistogramBatch, batch_id: Optional[str] = None) -> None:
-        self._send_to_core("upsert_histograms", histogram_batch, batch_id)
+        self._send_to_core("histograms", histogram_batch, batch_id)
         with safe.block(message="histogram flush callback error"):
             self._callbacker.on_histogram_flush(histogram_batch)
 
     def _send_saves(self, save_batch: SaveBatch, batch_id: Optional[str] = None) -> None:
-        self._send_to_core("upsert_saves", save_batch, batch_id)
+        self._send_to_core("saves", save_batch, batch_id)

@@ -90,27 +90,28 @@ def test_idempotency_key_is_unique_per_logical_batch_and_stable_on_retry(make_re
     first = save_record()
     consumer._save_batch.append(first)
     consumer._flush()
-    first_key = core.upsert_saves.call_args.kwargs["batch_id"]
+    assert core.upsert_batch.call_args.args == ("saves", [first])
+    first_key = core.upsert_batch.call_args.kwargs["idempotency_key"]
     assert isinstance(first_key, str) and len(first_key) == 32
 
     # 相同 payload 的第二个逻辑调用是合法的新保存，不能被服务端按同 key 去重掉。
     second = save_record()
     consumer._save_batch.append(second)
     consumer._flush()
-    second_key = core.upsert_saves.call_args.kwargs["batch_id"]
+    second_key = core.upsert_batch.call_args.kwargs["idempotency_key"]
     assert second_key != first_key
 
     third = save_record()
     consumer._save_batch.append(third)
-    core.upsert_saves.side_effect = [CoreProtocolError("busy", retryable=True), None]
+    core.upsert_batch.side_effect = [CoreProtocolError("busy", retryable=True), None]
     consumer._flush()
-    failed_key = core.upsert_saves.call_args.kwargs["batch_id"]
+    failed_key = core.upsert_batch.call_args.kwargs["idempotency_key"]
     assert consumer._save_batch == [third]
     assert consumer._batch_keys  # 失败批次仍保留 key 映射
 
     clock.advance(0.5)
     consumer._flush()
-    assert core.upsert_saves.call_args.kwargs["batch_id"] == failed_key
+    assert core.upsert_batch.call_args.kwargs["idempotency_key"] == failed_key
     assert consumer._save_batch == []
     assert not consumer._batch_keys
 
