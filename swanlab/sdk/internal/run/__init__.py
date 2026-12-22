@@ -604,10 +604,10 @@ class Run:
         if fatal is not None:
             raise fatal
         self._log_impl(data, step)
-        if flush is None:
-            flush = self._ctx.config.settings.flush
-        if flush:
-            with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
+        with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
+            if flush is None:
+                flush = self._ctx.config.settings.flush
+            if flush:
                 self._components.consumer.flush()
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
