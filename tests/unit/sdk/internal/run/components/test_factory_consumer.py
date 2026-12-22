@@ -26,7 +26,7 @@ def _make_consumer(
             settings=SimpleNamespace(
                 mode="local",
                 core=SimpleNamespace(record_batch=record_batch, skip_store=False, media_max_size=50 * 1024**2),
-                consumer=SimpleNamespace(
+                run=SimpleNamespace(
                     max_buffered_records=max_buffered_records,
                     max_buffered_bytes=max_buffered_bytes,
                 ),

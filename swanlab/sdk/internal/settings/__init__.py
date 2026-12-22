@@ -39,7 +39,6 @@ from swanlab.sdk.internal.pkg import adapter, console, helper, nrc, safe
 from swanlab.sdk.typings.run import ModeType, OnlineErrorPolicy
 
 from .compat import getenv, log_dir_factory, strip_env_quotes
-from .consumer import ConsumerSettings
 from .core import CoreSettings
 from .experiment import ExperimentSettings, ProjectSettings, RunSettings
 from .global_settings import get_global_settings, set_global_settings
@@ -125,7 +124,6 @@ class Settings(BaseSettings):
     Terminal: ClassVar[Type[TerminalSettings]] = TerminalSettings
     Integration: ClassVar[Type[IntegrationSettings]] = IntegrationSettings
     Core: ClassVar[Type[CoreSettings]] = CoreSettings
-    Consumer: ClassVar[Type[ConsumerSettings]] = ConsumerSettings
     Probe: ClassVar[Type[ProbeSettings]] = ProbeSettings
 
     interactive: bool = True
@@ -328,10 +326,6 @@ class Settings(BaseSettings):
     core: CoreSettings = Field(default_factory=CoreSettings)
     """
     Configuration for core interaction limits (upload sizes, batch sizes, media limits, etc.).
-    """
-    consumer: ConsumerSettings = Field(default_factory=ConsumerSettings)
-    """
-    Configuration for the Python background consumer buffer limits.
     """
     probe: ProbeSettings = Field(default_factory=ProbeSettings)
     """
