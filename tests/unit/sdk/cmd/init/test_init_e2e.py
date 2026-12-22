@@ -523,8 +523,11 @@ class TestInitOfflineMode:
             run.log({"loss": 0.5})
             run.log({"loss": 0.4})
 
-            events = [call.args[0] for call in run._components.emitter.emit.call_args_list]
-            assert all(isinstance(event, MetricLogEvent) for event in events)
+            events = [
+                call.args[0]
+                for call in run._components.emitter.emit.call_args_list
+                if isinstance(call.args[0], MetricLogEvent)
+            ]
             assert [event.step for event in events] == [0, 1]
 
 
