@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 
+from swanlab.proto.swanlab.metric.data.v1.data_pb2 import MediaRecord, ScalarRecord
 from swanlab.sdk.internal.bus.events import MetricLogEvent
 from swanlab.sdk.internal.core_go.config import CoreGoError, ReasonCode, Stage
 from swanlab.sdk.internal.pkg import console as pkg_console
@@ -15,8 +16,8 @@ from swanlab.sdk.internal.run import Run
 from swanlab.sdk.protocol import CoreProtocolError
 
 
-def _metric_event() -> MetricLogEvent:
-    return MetricLogEvent(data={"loss": 1.0}, step=1, timestamp=Timestamp(seconds=1))
+def _metric_event(step: int = 1) -> MetricLogEvent:
+    return MetricLogEvent(data={"loss": 1.0}, step=step, timestamp=Timestamp(seconds=step))
 
 
 def test_flush_blocks_until_prior_records_submitted(make_retry_consumer):
@@ -76,6 +77,55 @@ def test_flush_returns_on_retryable_failure_and_retries_in_background(make_retry
         assert retried.wait(timeout=2)
         assert calls == 2
         assert consumer._scalar_batch == []
+    finally:
+        consumer.stop()
+        consumer.join()
+
+
+def test_flush_does_not_bypass_retry_backoff(make_retry_consumer):
+    consumer, core, clock = make_retry_consumer(retry_base_delay=0.5, retry_max_delay=0.5)
+    retried = threading.Event()
+    calls = 0
+
+    def upsert(_records):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise CoreProtocolError("busy", retryable=True)
+        retried.set()
+
+    core.upsert_scalars.side_effect = upsert
+    consumer.start()
+    try:
+        consumer._queue.put(_metric_event())
+        consumer.flush()
+        assert calls == 1
+
+        consumer._queue.put(_metric_event(step=2))
+        consumer.flush()
+        assert calls == 1
+
+        clock.advance(0.5)
+        assert retried.wait(timeout=2)
+        assert calls == 3
+        assert consumer._scalar_batch == []
+    finally:
+        consumer.stop()
+        consumer.join()
+
+
+def test_flush_stops_after_retryable_error_without_calling_other_channels(make_retry_consumer):
+    consumer, core, _ = make_retry_consumer()
+    core.upsert_scalars.side_effect = CoreProtocolError("busy", retryable=True)
+    consumer._scalar_batch.append(ScalarRecord(key="loss", step=1))
+    consumer._media_batch.append(MediaRecord(key="image", step=1))
+    consumer.start()
+    try:
+        consumer.flush()
+        assert core.upsert_scalars.call_count == 1
+        core.upsert_media.assert_not_called()
+        assert len(consumer._scalar_batch) == 1
+        assert len(consumer._media_batch) == 1
     finally:
         consumer.stop()
         consumer.join()

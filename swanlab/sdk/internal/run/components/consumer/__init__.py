@@ -472,6 +472,9 @@ class BackgroundConsumer(ConsumerProtocol):
         """消费 flush 屏障：正常时排空当前批次；遇到可重试失败立即唤醒调用方，由后台继续重试。"""
         try:
             while not self._batch_empty:
+                if self._retry_at is not None and not self._retry_due():
+                    # 当前处于退避窗口，不重复打 Core；后台会在到期后重试。
+                    break
                 before = self._batch_len
                 self._flush()
                 if self._batch_empty:
@@ -686,6 +689,9 @@ class BackgroundConsumer(ConsumerProtocol):
             """按分片上限提交，失败只回塞未成功的部分；超限分片对半拆开重发。"""
             nonlocal retryable_error, sent_any
             if not records:
+                return
+            if retryable_error is not None:
+                restored.append((name, records))
                 return
             pending = deque(self._chunk_batches(records, limit))
             while pending:
