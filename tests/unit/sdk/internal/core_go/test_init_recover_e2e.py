@@ -347,6 +347,75 @@ def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
     assert state.stop_states == ["FINISHED"]
 
 
+def _join_shared_writer(url, root, run_id, expected, runtime_root):
+    from swanlab.sdk.internal.core_go import runtime
+
+    runtime._runtime_root = lambda: runtime_root
+    swanlab.require("core")
+    with swanlab.init(
+        mode="online", project="peer-recovery", id=run_id, parallel="shared", settings=_base_settings(url, root)
+    ) as run:
+        assert run.mode == expected
+        run.log({"train": 0.4}, step=9)
+
+
+@pytest.mark.parametrize("outage", ["login", "project"])
+def test_shared_writer_recovers_only_with_matching_peer(
+    outage, tmp_path, short_tmp_path, monkeypatch, require_core_binary, start_mock_cloud
+):
+    import multiprocessing
+
+    from swanlab.sdk.internal.core_go import CoreGo, runtime
+
+    monkeypatch.setattr(runtime, "_runtime_root", lambda: short_tmp_path)
+
+    if py_client.exists():
+        py_client.reset()
+    with start_mock_cloud() as cloud:
+        with swanlab.init(
+            mode="online",
+            project="peer-recovery",
+            parallel="shared",
+            id="active-run",
+            settings=_base_settings(cloud.url, tmp_path / "parent", extra={"core": {"idle_timeout": 0.25}}),
+        ) as parent:
+            assert parent.mode == "online"
+            core = parent._ctx.core
+            assert isinstance(core, CoreGo) and core._launcher is not None
+            proc = core._launcher._proc
+            assert proc is not None
+            if outage == "login":
+                with cloud.state.lock:
+                    cloud.state.login_status = 503
+            else:
+                handler = cloud.server.RequestHandlerClass
+                get = handler.do_GET
+
+                def missing_project(self):
+                    if self.path.endswith("/project/alice/peer-recovery"):
+                        self._write_json(503, {"message": "project unavailable"})
+                        return
+                    get(self)
+
+                monkeypatch.setattr(handler, "do_GET", missing_project)
+            for rid, mode in [("active-run", "online"), ("different-run", "offline")]:
+                child = multiprocessing.get_context("spawn").Process(
+                    target=_join_shared_writer, args=(cloud.url, tmp_path / rid, rid, mode, short_tmp_path)
+                )
+                child.start()
+                try:
+                    child.join(45)
+                    assert child.exitcode == 0
+                finally:
+                    if child.is_alive():
+                        child.kill()
+                        child.join()
+                assert any((tmp_path / rid).rglob("*.swanlab"))
+            assert cloud.state.exp_creates == 1
+            assert cloud.state.scalar_steps_by_exp["active-run"] == [9]
+        proc.wait(timeout=10)
+
+
 def test_explicit_login_outage_then_init_recovers_online(
     tmp_path: Path, require_core_binary, start_mock_cloud, assert_no_owned_core_process
 ):

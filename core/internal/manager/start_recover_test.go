@@ -430,3 +430,68 @@ func TestDeliverRunStartResumeUsesRequestIdentity(t *testing.T) {
 		t.Fatalf("create payload = %#v, want request identity", body)
 	}
 }
+
+func TestSharedWriterRecovery(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeRun(clienttest.RunSpec{})
+	mgr := newInstantTestManager()
+	cfg := startSettings(t, cloud)
+	rec := &runv1.StartRecord{Id: cfg.RunID, Project: "demo", Name: "live", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW}
+	ctx := context.Background()
+	parent, err := mgr.DeliverRunStart(ctx, cfg, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStartedSession(t, mgr, parent.SessionID) })
+	scalar := func(key string, step int64) []*datav1.ScalarRecord {
+		return []*datav1.ScalarRecord{{Key: key, Step: step, Type: columnv1.ColumnType_COLUMN_TYPE_SCALAR, Value: &datav1.ScalarValue{Number: 1}, Timestamp: timestamppb.Now()}}
+	}
+	if err = mgr.UpsertScalars(ctx, parent.SessionID, scalar("validation", 7)); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RecoverOnline = true
+	cfg.RunDir = filepath.Join(t.TempDir(), "child")
+	for _, change := range []func(*config.Settings, *runv1.StartRecord){
+		func(c *config.Settings, r *runv1.StartRecord) { c.APIKey = "other" },
+		func(c *config.Settings, r *runv1.StartRecord) { c.APIHost = "http://localhost:1" },
+		func(c *config.Settings, r *runv1.StartRecord) { c.RunID = "other"; r.Id = "other" },
+		func(c *config.Settings, r *runv1.StartRecord) { r.Project = "other" },
+		func(c *config.Settings, r *runv1.StartRecord) { r.Workspace = "other" },
+		func(c *config.Settings, r *runv1.StartRecord) { r.Resume = runv1.ResumeMode_RESUME_MODE_MUST },
+	} {
+		invalid, request := cfg, proto.Clone(rec).(*runv1.StartRecord)
+		change(&invalid, request)
+		if _, err = mgr.DeliverRunStart(ctx, invalid, request); !errors.Is(err, ErrInvalidStartRecord) {
+			t.Fatalf("unsafe recovery: %v", err)
+		}
+	}
+	gate := make(chan struct{})
+	cloud.Handle(http.MethodGet, "/api/project/alice/demo/runs/"+cfg.RunID, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-gate:
+			clienttest.WriteJSON(w, http.StatusOK, map[string]any{"cuid": "exp-1"})
+		case <-r.Context().Done():
+		}
+	})
+	child, err := mgr.DeliverRunStart(ctx, cfg, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStartedSession(t, mgr, child.SessionID) })
+	if child.NewExperiment || child.GlobalStep != 7 || child.SessionID == parent.SessionID {
+		t.Fatalf("unexpected child: %+v", child)
+	}
+	if err = mgr.UpsertScalars(ctx, child.SessionID, scalar("train", 8)); err != nil {
+		t.Fatal(err)
+	}
+	s, err := mgr.session(child.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(gate)
+	waitAttachDone(t, s)
+	waitManagerCond(t, "child backlog uploaded", func() bool { return s.tracker.Snapshot().GetUploadedRecords() > 0 })
+	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 1 {
+		t.Fatalf("experiment POST count: %d", got)
+	}
+}

@@ -139,3 +139,28 @@ func mergeSummaryItem(
 	}
 	return nil
 }
+
+// Watermarks snapshots only the step bounds needed by another writer.
+// The caller holds the session lock. No bitmaps or column pointers escape.
+func (m *RunMetrics) Watermarks(epoch int64) *Summary {
+	summary := &Summary{Log: []SummaryItem{{Step: epoch}}}
+	for key, metric := range m.metrics {
+		step := metric.minStep
+		if !metric.steps.IsEmpty() {
+			step = max(step, int64(metric.steps.Maximum()))
+		}
+		if step < 0 {
+			continue
+		}
+		item := SummaryItem{Key: key, Step: step}
+		switch metric.kind {
+		case KindScalar:
+			summary.Scalar = append(summary.Scalar, item)
+		case KindMedia:
+			summary.Media = append(summary.Media, item)
+		case KindHistogram:
+			summary.Histogram = append(summary.Histogram, item)
+		}
+	}
+	return summary
+}

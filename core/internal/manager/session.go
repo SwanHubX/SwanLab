@@ -161,6 +161,7 @@ type Session struct {
 	// 装配期依赖；Start 失败回滚后可能只完成部分初始化，使用前必须判空。
 	ctx     context.Context
 	cancel  context.CancelFunc
+	binding *sharedBinding // Immutable after installation; only a successful foreground binding can seed another writer.
 	cfg     config.Settings
 	run     *runctx.RunContext
 	store   *store.AsyncWriter
