@@ -143,6 +143,12 @@ class Settings(BaseSettings):
     * `offline`: Run SwanLab in offline mode.
     """
 
+    flush: bool = True
+    """
+    Whether ``swanlab.log()`` blocks until queued records are flushed to Core by default.
+    Can be overridden per call via the ``flush`` argument of ``swanlab.log()``.
+    """
+
     @field_validator("mode", mode="before")
     def validate_mode(cls, v: Any) -> ModeType:
         if v in list(get_args(ModeType)):

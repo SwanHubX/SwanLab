@@ -397,11 +397,14 @@ def get_run() -> Run:
 
 # ── logging ────────────────────────────────────────────────────────────────────
 
-def log(data: Mapping[str, Any], step: Optional[int] = None) -> None:
+def log(data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[bool] = None) -> None:
     """Log metrics and data to the current run.
 
     :param data: Dictionary of metric names and values to log.
     :param step: Optional step number. If not provided, auto-increments.
+    :param flush: Whether to block until all events queued before this call are consumed and
+        accepted by Core. If None (default), uses ``settings.flush``. Retryable Core errors are
+        retried with backoff, so this may block until Core recovers.
     :raises RuntimeError: If called without an active run.
 
     Examples:

@@ -1,0 +1,99 @@
+"""BackgroundConsumer flush 屏障与 Run.log(flush=...) 测试。"""
+
+import threading
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+from google.protobuf.timestamp_pb2 import Timestamp
+
+from swanlab.sdk.internal.bus.events import MetricLogEvent
+from swanlab.sdk.internal.pkg import fork
+from swanlab.sdk.internal.run import Run
+from swanlab.sdk.protocol import CoreProtocolError
+
+
+def _metric_event() -> MetricLogEvent:
+    return MetricLogEvent(data={"loss": 1.0}, step=1, timestamp=Timestamp(seconds=1))
+
+
+def test_flush_blocks_until_prior_records_submitted(make_retry_consumer):
+    consumer, core, _ = make_retry_consumer()
+    submitted = threading.Event()
+    release = threading.Event()
+
+    def upsert(_records):
+        submitted.set()
+        release.wait(timeout=2)
+
+    core.upsert_scalars.side_effect = upsert
+    consumer.start()
+    try:
+        consumer._queue.put(_metric_event())
+        assert submitted.wait(timeout=2)
+
+        finished = threading.Event()
+
+        def call_flush():
+            consumer.flush()
+            finished.set()
+
+        thread = threading.Thread(target=call_flush)
+        thread.start()
+        assert not finished.wait(timeout=0.1)
+        release.set()
+        assert finished.wait(timeout=2)
+        thread.join(timeout=2)
+        assert core.upsert_scalars.call_count == 1
+    finally:
+        release.set()
+        consumer.stop()
+        consumer.join()
+
+
+def test_flush_retries_retryable_failures_until_success(make_retry_consumer):
+    consumer, core, _ = make_retry_consumer(retry_base_delay=0.01, retry_max_delay=0.01)
+    core.upsert_scalars.side_effect = [CoreProtocolError("busy", retryable=True), None]
+    consumer.start()
+    try:
+        consumer._queue.put(_metric_event())
+        consumer.flush()
+        assert core.upsert_scalars.call_count == 2
+        assert consumer._scalar_batch == []
+    finally:
+        consumer.stop()
+        consumer.join()
+
+
+def test_flush_raises_when_consumer_not_running(make_retry_consumer):
+    consumer, _, _ = make_retry_consumer()
+    with pytest.raises(RuntimeError, match="not running"):
+        consumer.flush()
+
+
+def test_run_log_flush_uses_settings_and_override():
+    consumer = MagicMock()
+    settings = SimpleNamespace(flush=True)
+    run = SimpleNamespace(
+        _api_lock=threading.RLock(),
+        _init_pid=fork.current_pid(),
+        alive=True,
+        _components=SimpleNamespace(consumer=consumer),
+        _ctx=SimpleNamespace(config=SimpleNamespace(settings=settings)),
+        _session_lost_error=lambda: None,
+        _log_impl=MagicMock(),
+    )
+
+    Run.log(run, {"loss": 1.0})  # type: ignore[arg-type]
+    consumer.flush.assert_called_once()
+    run._log_impl.assert_called_once_with({"loss": 1.0}, None)
+
+    Run.log(run, {"loss": 2.0}, flush=False)  # type: ignore[arg-type]
+    consumer.flush.assert_called_once()
+
+    settings.flush = False
+    Run.log(run, {"loss": 3.0})  # type: ignore[arg-type]
+    consumer.flush.assert_called_once()
+
+    Run.log(run, {"loss": 4.0}, flush=True)  # type: ignore[arg-type]
+    assert consumer.flush.call_count == 2

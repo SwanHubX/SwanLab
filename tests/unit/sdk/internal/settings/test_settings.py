@@ -39,6 +39,14 @@ def test_path_validation(tmp_path):
     assert not settings.log_dir.exists()
 
 
+def test_flush_setting(monkeypatch):
+    monkeypatch.delenv("SWANLAB_FLUSH", raising=False)
+    assert Settings().flush is True
+    assert Settings(flush=False).flush is False
+    monkeypatch.setenv("SWANLAB_FLUSH", "false")
+    assert Settings().flush is False
+
+
 def test_priority_yaml_over_env(tmp_path, monkeypatch):
     """测试优先级：本地 YAML > 环境变量"""
 

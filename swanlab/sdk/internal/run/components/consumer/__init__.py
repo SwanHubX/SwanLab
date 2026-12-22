@@ -120,12 +120,22 @@ class ConsumerProtocol(ABC):
 
     def join(self) -> None: ...
 
+    def flush(self) -> None: ...
+
 
 class _StopEvent:
     pass
 
 
 _STOP = _StopEvent()
+
+
+class _FlushRequest:
+    """消费者 flush 屏障：完成前阻塞调用线程，携带终态错误。"""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.error: Optional[BaseException] = None
 
 
 class BackgroundConsumer(ConsumerProtocol):
@@ -211,6 +221,42 @@ class BackgroundConsumer(ConsumerProtocol):
                 return
             except queue.Full:
                 continue
+
+    def flush(self) -> None:
+        """阻塞直到调用前入队的所有事件被消费并成功提交给 Core。
+
+        若 Core 返回可重试错误会持续按退避重试；遇到终态错误时抛出该异常。
+        """
+        fatal = self._fatal_error
+        if fatal is not None:
+            raise fatal
+        if not self._thread.is_alive():
+            raise RuntimeError("SwanLab background consumer is not running")
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("Cannot flush SwanLab logs from the background consumer thread")
+        request = _FlushRequest()
+        while True:
+            if not self._thread.is_alive():
+                fatal = self._fatal_error
+                if fatal is not None:
+                    raise fatal
+                raise RuntimeError("SwanLab background consumer stopped before flush completed")
+            try:
+                self._queue.put(request, timeout=_STOP_PUT_POLL_INTERVAL)  # type: ignore[arg-type]
+                break
+            except queue.Full:
+                continue
+        while not request.done.wait(_STOP_PUT_POLL_INTERVAL):
+            if self._thread.is_alive():
+                continue
+            if request.done.is_set():
+                break
+            fatal = self._fatal_error
+            if fatal is not None:
+                raise fatal
+            raise RuntimeError("SwanLab background consumer stopped before flush completed")
+        if request.error is not None:
+            raise request.error
 
     @property
     def accepting_events(self) -> bool:
@@ -397,6 +443,7 @@ class BackgroundConsumer(ConsumerProtocol):
         stopping = False
         while True:
             with safe.block(message="SwanLab background logger thread error"):
+                flush_request: Optional[_FlushRequest] = None
                 try:
                     event = self._queue.get(timeout=self._queue_timeout())
                 except queue.Empty:
@@ -406,6 +453,8 @@ class BackgroundConsumer(ConsumerProtocol):
                     continue
                 if event is _STOP:
                     stopping = True
+                elif isinstance(event, _FlushRequest):
+                    flush_request = event
                 else:
                     self._handle_event(event)
                     # 突发写入时一次聚拢待消费事件，降低高频小包 RPC 往返
@@ -417,10 +466,15 @@ class BackgroundConsumer(ConsumerProtocol):
                         if next_event is _STOP:
                             stopping = True
                             break
+                        if isinstance(next_event, _FlushRequest):
+                            flush_request = next_event
+                            break
                         self._handle_event(next_event)
                 if stopping:
                     self._drain_before_stop()
                     break
+                if flush_request is not None:
+                    self._serve_flush_request(flush_request)
                 if self._fatal_error is not None:
                     break
                 if self._batch_full and self._retry_due():
@@ -430,6 +484,29 @@ class BackgroundConsumer(ConsumerProtocol):
                 console.warning(f"Core did not accept {self._batch_len} buffered record(s) before shutdown")
         # 线程退出时清理状态
         self._resolver.clear()
+
+    def _serve_flush_request(self, request: _FlushRequest) -> None:
+        """消费 flush 屏障：排空当前批次（可重试失败会持续退避重试）后唤醒调用方。"""
+        try:
+            while not self._batch_empty:
+                if self._fatal_error is not None:
+                    request.error = self._fatal_error
+                    break
+                before = self._batch_len
+                self._flush()
+                if self._batch_empty or self._fatal_error is not None:
+                    break
+                if self._retry_at is None:
+                    # 确定性失败会丢弃失败分片并推进剩余分片；无进展时避免死循环。
+                    if self._batch_len < before:
+                        continue
+                    request.error = RuntimeError("SwanLab failed to flush buffered records to Core")
+                    break
+                wait_for = max(0.0, self._retry_at - self._clock())
+                if wait_for > 0:
+                    self._sleep(wait_for)
+        finally:
+            request.done.set()
 
     def _handle_event(self, event) -> None:
         if isinstance(event, MetricLogEvent):

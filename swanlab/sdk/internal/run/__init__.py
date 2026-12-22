@@ -588,17 +588,25 @@ class Run:
     # 公开 API：只负责验证输入并发事件
     # ----------------------------------
     @with_api("run.log()")
-    def log(self, data: Mapping[str, Any], step: Optional[int] = None):
+    def log(self, data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[bool] = None):
         """Log a dictionary of metrics for the current step.
 
         :param data: A mapping of metric names to values. Nested dicts are flattened.
 
         :param step: Optional step index. If None, the step is auto-incremented.
+
+        :param flush: Whether to block until all events queued before this call are consumed and
+            accepted by Core. If None (default), uses ``settings.flush``. Retryable Core errors are
+            retried with backoff, so this may block until Core recovers.
         """
         fatal = self._session_lost_error()
         if fatal is not None:
             raise fatal
         self._log_impl(data, step)
+        if flush is None:
+            flush = self._ctx.config.settings.flush
+        if flush:
+            self._components.consumer.flush()
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
