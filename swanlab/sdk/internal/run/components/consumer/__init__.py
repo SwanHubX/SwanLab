@@ -223,9 +223,10 @@ class BackgroundConsumer(ConsumerProtocol):
                 continue
 
     def flush(self) -> None:
-        """阻塞直到调用前入队的所有事件被消费并成功提交给 Core。
+        """阻塞直到调用前入队的所有事件被消费并尝试提交给 Core。
 
-        若 Core 返回可重试错误会持续按退避重试；遇到终态错误时抛出该异常。
+        若 Core 返回可重试错误会持续按退避重试；确定性拒绝沿用 drop-with-warning 语义；
+        遇到终态错误时抛出该异常。
         """
         fatal = self._fatal_error
         if fatal is not None:
