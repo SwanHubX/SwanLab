@@ -8,7 +8,10 @@
 """
 
 import asyncio
+import signal
+import subprocess
 import sys
+import textwrap
 import time
 from unittest.mock import MagicMock
 
@@ -66,6 +69,54 @@ class TestAsyncLogE2E:
         assert f.done()
         assert f.result() == {"acc": 0.95}
         run._log_impl.assert_called_once_with({"acc": 0.95}, step=2)
+
+    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM semantics")
+    def test_sigterm_does_not_deadlock_with_pending_asyncio_task(self, tmp_path):
+        """存在未完成的 asyncio async_log 任务时，SIGTERM 仍应完成收尾并以 SIGTERM 退出"""
+        ready_file = tmp_path / "ready"
+        script = textwrap.dedent(
+            f"""
+            import asyncio
+            from pathlib import Path
+
+            import swanlab
+
+            async def pending():
+                await asyncio.sleep(60)
+                return {{"x": 1}}
+
+            async def main():
+                swanlab.init(mode="disabled")
+                swanlab.async_log(pending, mode="asyncio")
+                Path({str(ready_file)!r}).write_text("ready", encoding="utf-8")
+                await asyncio.sleep(60)
+
+            asyncio.run(main())
+            """
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 10
+            while not ready_file.exists():
+                if proc.poll() is not None:
+                    output = proc.stdout.read() if proc.stdout is not None else ""
+                    pytest.fail(f"child exited before ready: {output}")
+                if time.monotonic() >= deadline:
+                    pytest.fail("child did not become ready in time")
+                time.sleep(0.02)
+            proc.send_signal(signal.SIGTERM)
+            returncode = proc.wait(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        assert returncode == -signal.SIGTERM
 
     @pytest.mark.skipif(sys.platform == "win32", reason="fork is not available on Windows")
     def test_spawn_mode_auto_logs(self):

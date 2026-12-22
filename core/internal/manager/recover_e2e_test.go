@@ -225,23 +225,23 @@ func TestRecoverOnlineMidAttachOutageAndPostAttachOutage(t *testing.T) {
 	}
 }
 
-func TestRecoverOnlineConfirmCanceledThenRetried(t *testing.T) {
+func TestRecoverOnlineFinishAbandonsBeforeLateRecovery(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var backendUp atomic.Bool
 	cloud.ServeRun(clienttest.RunSpec{
-		ExpID:      "exp-cancel",
-		Slug:       "slug-cancel",
+		ExpID:      "exp-late",
+		Slug:       "slug-late",
 		ServerUp:   &backendUp,
 		DownStatus: http.StatusBadGateway,
 	})
 	uploaded := serveMetricsUploadOK(cloud)
 
 	mgr := newInstantTestManager()
-	cfg := fastRecoverSettings(t, cloud, "run-cancel", filepath.Join(t.TempDir(), "run"))
+	cfg := fastRecoverSettings(t, cloud, "run-late", filepath.Join(t.TempDir(), "run"))
 	res, err := mgr.DeliverRunStart(context.Background(), cfg, &runv1.StartRecord{
 		Id:      cfg.RunID,
 		Project: "demo",
-		Name:    "cancel-retry",
+		Name:    "late-recovery",
 		Resume:  runv1.ResumeMode_RESUME_MODE_NEVER,
 	})
 	if err != nil {
@@ -256,32 +256,34 @@ func TestRecoverOnlineConfirmCanceledThenRetried(t *testing.T) {
 		t.Fatalf("DeliverRunFinish: %v", finErr)
 	}
 
-	// 第一次 Confirm 超时取消后，会话仍保留以待重试。
-	shortCtx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	// 训练结束时后端仍未恢复：Confirm 必须立即放弃，不能等待后续恢复。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if _, confErr := mgr.Confirm(shortCtx, res.SessionID); !errors.Is(confErr, context.DeadlineExceeded) {
-		t.Fatalf("canceled Confirm err = %v, want context.DeadlineExceeded", confErr)
+	conf, err := mgr.Confirm(ctx, res.SessionID)
+	if err != nil {
+		t.Fatalf("Confirm: %v", err)
 	}
-	if mgr.SessionCount() != 1 {
-		t.Fatalf("SessionCount after canceled confirm = %d, want 1", mgr.SessionCount())
+	if !conf.ReleaseFailed || conf.Retryable || !conf.Released || !strings.Contains(conf.Message, "saved locally") {
+		t.Fatalf("Confirm = %+v, want non-retryable saved-locally failure", conf)
+	}
+	if mgr.SessionCount() != 0 || mgr.healthReg.Len() != 0 {
+		t.Fatalf("after abandon: sessions=%d healthSites=%d, want 0/0", mgr.SessionCount(), mgr.healthReg.Len())
 	}
 
+	// 收尾之后后端恢复也不会再补建实验或上传；数据保留在本地供 swanlab sync。
 	backendUp.Store(true)
-	conf, err := mgr.Confirm(context.Background(), res.SessionID)
-	if err != nil {
-		t.Fatalf("retried Confirm: %v", err)
-	}
-	if conf.ReleaseFailed || mgr.SessionCount() != 0 {
-		t.Fatalf("retried Confirm = %+v, SessionCount = %d", conf, mgr.SessionCount())
+	time.Sleep(30 * time.Millisecond)
+	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 0 {
+		t.Fatalf("experiment creates after finish = %d, want 0", got)
 	}
 	select {
 	case <-uploaded:
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected buffered scalar to upload on retried Confirm")
+		t.Fatal("unexpected upload after finish abandonment")
+	default:
 	}
 }
 
-func TestRecoverOnlineZeroRecordFinishWaitsUntilAttach(t *testing.T) {
+func TestRecoverOnlineZeroRecordFinishAbandonsBeforeAttach(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var backendUp atomic.Bool
 	cloud.ServeRun(clienttest.RunSpec{
@@ -308,38 +310,31 @@ func TestRecoverOnlineZeroRecordFinishWaitsUntilAttach(t *testing.T) {
 		t.Fatalf("DeliverRunFinish: %v", finErr)
 	}
 
-	done := make(chan error, 1)
-	go func() {
-		conf, confErr := mgr.Confirm(context.Background(), res.SessionID)
-		if confErr != nil {
-			done <- confErr
-			return
-		}
-		if conf.ReleaseFailed {
-			done <- errors.New(conf.Message)
-			return
-		}
-		done <- nil
-	}()
-
-	// 即使没有指标记录，也不能因为上传队列为空而提前放行 Confirm。
-	select {
-	case earlyErr := <-done:
-		t.Fatalf("Confirm returned before cloud attach: %v", earlyErr)
-	case <-time.After(60 * time.Millisecond):
+	// 即使没有指标记录，训练结束时仍未恢复也应立即放弃，而不是等待 attach。
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conf, err := mgr.Confirm(ctx, res.SessionID)
+	if err != nil {
+		t.Fatalf("Confirm: %v", err)
+	}
+	if !conf.ReleaseFailed || conf.Retryable || !conf.Released || !strings.Contains(conf.Message, "saved locally") {
+		t.Fatalf("Confirm = %+v, want non-retryable saved-locally failure", conf)
+	}
+	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 0 {
+		t.Fatalf("experiment creates = %d, want 0", got)
+	}
+	if mgr.SessionCount() != 0 || mgr.healthReg.Len() != 0 {
+		t.Fatalf("leaked resources: sessions=%d healthSites=%d", mgr.SessionCount(), mgr.healthReg.Len())
 	}
 
-	backendUp.Store(true)
-	select {
-	case waitErr := <-done:
-		if waitErr != nil {
-			t.Fatalf("Confirm after attach failed: %v", waitErr)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("Confirm timed out after backend recovery")
+	records := readStore(t, runFilePath(t, cfg))
+	var sawStart, sawFinish bool
+	for _, rec := range records {
+		sawStart = sawStart || rec.GetStart() != nil
+		sawFinish = sawFinish || rec.GetFinish() != nil
 	}
-	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 1 {
-		t.Fatalf("experiment creates = %d, want 1", got)
+	if !sawStart || !sawFinish {
+		t.Fatalf("local store records start=%v finish=%v, want both true", sawStart, sawFinish)
 	}
 }
 
@@ -555,6 +550,11 @@ func runShutdownBeforeExperimentCreated(t *testing.T) {
 		t.Fatalf("mgr2 DeliverRunStart: %v", err)
 	}
 	t.Cleanup(func() { closeStartedSession(t, mgr2, res2.SessionID) })
+	s2, err := mgr2.session(res2.SessionID)
+	if err != nil {
+		t.Fatalf("mgr2 session: %v", err)
+	}
+	waitAttachDone(t, s2)
 	if upsertErr := mgr2.UpsertScalars(context.Background(), res2.SessionID, []*datav1.ScalarRecord{scalarAtStep("loss", 2, 0.5)}); upsertErr != nil {
 		t.Fatalf("mgr2 UpsertScalars: %v", upsertErr)
 	}
@@ -617,6 +617,11 @@ func runShutdownAfterExperimentCreated(t *testing.T) {
 		t.Fatalf("mgr2 DeliverRunStart: %v", err)
 	}
 	t.Cleanup(func() { closeStartedSession(t, mgr2, res2.SessionID) })
+	s2, err := mgr2.session(res2.SessionID)
+	if err != nil {
+		t.Fatalf("mgr2 session: %v", err)
+	}
+	waitAttachDone(t, s2)
 	if finErr := mgr2.DeliverRunFinish(context.Background(), res2.SessionID, finishRecord(runv1.RunState_RUN_STATE_FINISHED, "")); finErr != nil {
 		t.Fatalf("mgr2 DeliverRunFinish: %v", finErr)
 	}
@@ -827,6 +832,13 @@ func TestRecoverOnlineMultiSessionSharedSiteIsolation(t *testing.T) {
 	}
 
 	backendUp.Store(true)
+	for _, sid := range []string{resA.SessionID, resB.SessionID} {
+		s, sErr := mgr.session(sid)
+		if sErr != nil {
+			t.Fatalf("session %s: %v", sid, sErr)
+		}
+		waitAttachDone(t, s)
+	}
 	for _, sid := range []string{resA.SessionID, resB.SessionID} {
 		if finErr := mgr.DeliverRunFinish(context.Background(), sid, finishRecord(runv1.RunState_RUN_STATE_FINISHED, "")); finErr != nil {
 			t.Fatalf("DeliverRunFinish %s: %v", sid, finErr)

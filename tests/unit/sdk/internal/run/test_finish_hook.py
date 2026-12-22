@@ -59,10 +59,12 @@ def _make_real_finish_run() -> Run:
     run._handle_atexit = MagicMock()
     run._sys_origin_excepthook = MagicMock()
     run._original_sigint_handler = signal.SIG_DFL
+    run._original_sigterm_handler = signal.SIG_DFL
     run._is_main_thread = True
     run._atexit_registered = True
     run._excepthook_installed = True
     run._sigint_installed = True
+    run._sigterm_installed = True
     run._fork_registered = True
     return run
 
@@ -173,13 +175,19 @@ class TestExcepthook:
 
 
 class TestSigintHandler:
+    def setup_method(self):
+        self._original_sigint_handler = signal.getsignal(signal.SIGINT)
+
+    def teardown_method(self):
+        signal.signal(signal.SIGINT, self._original_sigint_handler)
+
     def test_calls_finish_aborted_when_running(self):
         """SIGINT handler 在实验运行中应调用 finish(state='aborted')，frame=None 时 error 无调用栈"""
         run = _make_mock_run()
         run._original_sigint_handler = signal.SIG_DFL
         with pytest.raises(KeyboardInterrupt):
             Run._handle_sigint(run, signal.SIGINT, None)
-        run.finish.assert_called_once_with(state="aborted", error="KeyboardInterrupt by user")
+        run.finish.assert_called_once_with(state="aborted", error="KeyboardInterrupt by user", async_log_timeout=0)
 
     def test_error_contains_stack_when_frame_provided(self):
         """frame 不为 None 时，error 应包含调用栈信息"""
@@ -210,7 +218,7 @@ class TestSigintHandler:
         original = MagicMock()
         run._original_sigint_handler = original
         Run._handle_sigint(run, signal.SIGINT, None)
-        run.finish.assert_called_once_with(state="aborted", error="KeyboardInterrupt by user")
+        run.finish.assert_called_once_with(state="aborted", error="KeyboardInterrupt by user", async_log_timeout=0)
         original.assert_called_once_with(signal.SIGINT, None)
 
     def test_sig_ign_does_nothing(self):
@@ -219,19 +227,93 @@ class TestSigintHandler:
         run._original_sigint_handler = signal.SIG_IGN
         # Should not raise
         Run._handle_sigint(run, signal.SIGINT, None)
-        run.finish.assert_called_once_with(state="aborted", error="KeyboardInterrupt by user")
+        run.finish.assert_called_once_with(state="aborted", error="KeyboardInterrupt by user", async_log_timeout=0)
+
+    def test_finish_error_still_restores_and_raises_keyboard_interrupt(self):
+        """finish 抛异常时仍恢复原 handler 并抛出 KeyboardInterrupt"""
+        run = _make_mock_run()
+        run._original_sigint_handler = signal.SIG_DFL
+        run.finish.side_effect = RuntimeError("finish failed")
+        with patch("swanlab.sdk.internal.pkg.safe.console.trace") as mock_trace:
+            with pytest.raises(KeyboardInterrupt):
+                Run._handle_sigint(run, signal.SIGINT, None)
+        mock_trace.assert_called_once()
+        assert signal.getsignal(signal.SIGINT) == signal.SIG_DFL
+
+
+class TestSigtermHandler:
+    def setup_method(self):
+        self._original_sigterm_handler = signal.getsignal(signal.SIGTERM)
+
+    def teardown_method(self):
+        signal.signal(signal.SIGTERM, self._original_sigterm_handler)
+
+    def test_finishes_aborted_then_resends_signal_with_default_handler(self):
+        """SIG_DFL：先 finish(state='aborted')，再恢复默认 handler 并重新发送 SIGTERM，进程以 SIGTERM 退出"""
+        run = _make_mock_run()
+        run._original_sigterm_handler = signal.SIG_DFL
+        with patch("swanlab.sdk.internal.run.os.kill") as mock_kill:
+            Run._handle_sigterm(run, signal.SIGTERM, None)
+        run.finish.assert_called_once_with(state="aborted", error="Terminated by SIGTERM", async_log_timeout=0)
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        mock_kill.assert_called_once_with(ANY, signal.SIGTERM)
+
+    def test_no_finish_when_not_running(self):
+        """实验已结束时不调用 finish，但仍重新发送信号"""
+        run = _make_mock_run(state="success")
+        run._original_sigterm_handler = signal.SIG_DFL
+        with patch("swanlab.sdk.internal.run.os.kill") as mock_kill:
+            Run._handle_sigterm(run, signal.SIGTERM, None)
+        run.finish.assert_not_called()
+        mock_kill.assert_called_once()
+
+    def test_calls_original_callable_handler(self):
+        """原始 handler 为 callable 时调用它，不重新发送信号"""
+        run = _make_mock_run()
+        original = MagicMock()
+        run._original_sigterm_handler = original
+        with patch("swanlab.sdk.internal.run.os.kill") as mock_kill:
+            Run._handle_sigterm(run, signal.SIGTERM, None)
+        run.finish.assert_called_once_with(state="aborted", error="Terminated by SIGTERM", async_log_timeout=0)
+        original.assert_called_once_with(signal.SIGTERM, None)
+        mock_kill.assert_not_called()
+
+    def test_sig_ign_does_nothing_more(self):
+        """原始 handler 为 SIG_IGN 时只结束实验，不重新发送信号"""
+        run = _make_mock_run()
+        run._original_sigterm_handler = signal.SIG_IGN
+        with patch("swanlab.sdk.internal.run.os.kill") as mock_kill:
+            Run._handle_sigterm(run, signal.SIGTERM, None)
+        run.finish.assert_called_once_with(state="aborted", error="Terminated by SIGTERM", async_log_timeout=0)
+        mock_kill.assert_not_called()
+
+    def test_finish_error_still_restores_and_resends_signal(self):
+        """finish 抛异常时仍恢复原 handler 并重新发送 SIGTERM"""
+        run = _make_mock_run()
+        run._original_sigterm_handler = signal.SIG_DFL
+        run.finish.side_effect = RuntimeError("finish failed")
+        with (
+            patch("swanlab.sdk.internal.pkg.safe.console.trace") as mock_trace,
+            patch("swanlab.sdk.internal.run.os.kill") as mock_kill,
+        ):
+            Run._handle_sigterm(run, signal.SIGTERM, None)
+        mock_trace.assert_called_once()
+        assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+        mock_kill.assert_called_once_with(ANY, signal.SIGTERM)
 
 
 class TestSigintRegistration:
-    """Run.__init__ 的 SIGINT 注册应只在主线程进行（Ray actor 等非主线程环境不注册、不崩溃）"""
+    """Run.__init__ 的 SIGINT / SIGTERM 注册应只在主线程进行（Ray actor 等非主线程环境不注册、不崩溃）"""
 
     def setup_method(self):
         self._saved_excepthook = sys.excepthook
         self._original_sigint_handler = signal.getsignal(signal.SIGINT)
+        self._original_sigterm_handler = signal.getsignal(signal.SIGTERM)
 
     def teardown_method(self):
         sys.excepthook = self._saved_excepthook
         signal.signal(signal.SIGINT, self._original_sigint_handler)
+        signal.signal(signal.SIGTERM, self._original_sigterm_handler)
         clear_run()
 
     def _init_run(self) -> Run:
@@ -247,10 +329,11 @@ class TestSigintRegistration:
             return Run(ctx)
 
     def test_register_in_main_thread(self):
-        """主线程 init：正常注册 SIGINT handler"""
+        """主线程 init：正常注册 SIGINT 与 SIGTERM handler"""
         run = self._init_run()
         assert run._is_main_thread is True
         assert signal.getsignal(signal.SIGINT) == run._handle_sigint
+        assert signal.getsignal(signal.SIGTERM) == run._handle_sigterm
 
     def test_skip_in_non_main_thread(self):
         """非主线程 init（如 Ray actor）：跳过注册且不抛 ValueError"""
@@ -263,6 +346,7 @@ class TestSigintRegistration:
                 holder["error"] = e
 
         before = signal.getsignal(signal.SIGINT)
+        before_sigterm = signal.getsignal(signal.SIGTERM)
         t = threading.Thread(target=target)
         t.start()
         t.join()
@@ -270,6 +354,7 @@ class TestSigintRegistration:
         run = holder["run"]
         assert run._is_main_thread is False
         assert signal.getsignal(signal.SIGINT) == before
+        assert signal.getsignal(signal.SIGTERM) == before_sigterm
 
 
 class TestFinishSigintRestore:
@@ -281,9 +366,10 @@ class TestFinishSigintRestore:
 
     def test_restore_only_in_main_thread(self):
         """清理钩子时仅当前为主线程才恢复 handler（子线程调用 signal.signal 会抛 ValueError）"""
-        for in_main_thread, expected_calls in ((True, 1), (False, 0)):
+        for in_main_thread, expected_calls in ((True, 2), (False, 0)):
             run = _make_real_finish_run()
             run._sigint_installed = True
+            run._sigterm_installed = True
             with (
                 patch("swanlab.sdk.internal.run.greeting.goodbye"),
                 patch("swanlab.sdk.internal.run.run_with_progress") as mock_rwp,
@@ -297,7 +383,7 @@ class TestFinishSigintRestore:
             assert mock_signal.call_count == expected_calls
 
     def test_finish_in_worker_thread_keeps_sigint_hook(self):
-        """主线程 init()、子线程 finish()：不抛 ValueError，SIGINT 标记留给主线程收尾"""
+        """主线程 init()、子线程 finish()：不抛 ValueError，信号标记留给主线程收尾"""
         run = _make_real_finish_run()
         errors: list[BaseException] = []
 
@@ -320,3 +406,4 @@ class TestFinishSigintRestore:
         assert not errors, f"子线程 finish() 抛出异常: {errors}"
         assert run.alive is False
         assert run._sigint_installed is True
+        assert run._sigterm_installed is True

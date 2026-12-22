@@ -155,6 +155,9 @@ type Session struct {
 	attachOnce   sync.Once
 	attachCancel context.CancelFunc
 	attachWG     sync.WaitGroup
+	// attachAbandoning 表示训练结束正在放弃仍处于 PENDING 的后台接入。
+	// runAttach 退出时据此先把云端状态落为 FAILED，再关闭 attachDone。
+	attachAbandoning bool
 
 	finishErr error
 
@@ -252,22 +255,20 @@ func (s *Session) cloudStatus() (operationv1.CloudState, string, error) {
 	return s.cloudState, s.cloudPath, s.cloudErr
 }
 
-func (s *Session) closeAttachDone() {
-	s.cloudMu.Lock()
-	done := s.attachDone
-	s.cloudMu.Unlock()
-	if done != nil {
-		s.attachOnce.Do(func() { close(done) })
+// closeAttachDoneLocked 在持有 cloudMu 时关闭 attachDone，保证唤醒的等待方看到一致的云端状态。
+func (s *Session) closeAttachDoneLocked() {
+	if s.attachDone != nil {
+		s.attachOnce.Do(func() { close(s.attachDone) })
 	}
 }
 
 func (s *Session) markCloudAttached(path string) {
 	s.cloudMu.Lock()
+	defer s.cloudMu.Unlock()
 	s.cloudState = operationv1.CloudState_CLOUD_STATE_ATTACHED
 	s.cloudPath = path
 	s.cloudErr = nil
-	s.cloudMu.Unlock()
-	s.closeAttachDone()
+	s.closeAttachDoneLocked()
 }
 
 func (s *Session) isPermanentAttachFailure() bool {
@@ -310,10 +311,10 @@ func (s *Session) noteAttachError(err error) {
 
 func (s *Session) markCloudFailed(err error) {
 	s.cloudMu.Lock()
+	defer s.cloudMu.Unlock()
 	s.cloudState = operationv1.CloudState_CLOUD_STATE_FAILED
 	s.cloudErr = err
-	s.cloudMu.Unlock()
-	s.closeAttachDone()
+	s.closeAttachDoneLocked()
 }
 
 func newSession(opts sessionOptions) *Session {

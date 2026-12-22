@@ -31,9 +31,14 @@ const (
 	attachServerPoll = time.Second
 )
 
-// errAttachStopped 表示会话已经结束或正在退出，不能再保存云端资源。
-// 这是正常的停止条件，不应记录为云端连接永久失败。
-var errAttachStopped = errors.New("cloud attach stopped by session lifecycle")
+var (
+	// errAttachStopped 表示会话已经结束或正在退出，不能再保存云端资源。
+	// 这是正常的停止条件，不应记录为云端连接永久失败。
+	errAttachStopped = errors.New("cloud attach stopped by session lifecycle")
+	// errAttachAbandoned 表示训练结束时云端仍未恢复，主动放弃后台接入；
+	// 本地数据已保存，可稍后通过 swanlab sync 补传。
+	errAttachAbandoned = errors.New("connection to SwanLab online service did not recover before the run finished")
+)
 
 // attachTiming 控制连接重试的等待时间和超时；零值字段使用默认值。
 type attachTiming struct {
@@ -130,12 +135,49 @@ func (s *Session) waitAttach(ctx context.Context) error {
 	}
 }
 
+// abandonPendingAttach 在训练结束时停止仍处于云端恢复中（CLOUD_STATE_PENDING）的后台接入。
+//
+// 判断只依赖云端状态，不区分导致未恢复的具体错误（健康探针不可达、认证/业务接口重试、
+// 网络错误等）。先取消并等待连接任务退出，避免与 tryAttach 的完成路径竞态：若任务在退出前
+// 已成功接入，保留已挂载的云端资源并交由正常排空流程上传；否则将云端状态标记为失败，
+// 让收尾流程立即释放会话并保留本地副本供后续同步。返回 true 表示确实放弃了未完成的恢复。
+func (s *Session) abandonPendingAttach() bool {
+	s.cloudMu.Lock()
+	if s.cloudState != operationv1.CloudState_CLOUD_STATE_PENDING {
+		s.cloudMu.Unlock()
+		return false
+	}
+	s.attachAbandoning = true
+	s.cloudMu.Unlock()
+
+	s.stopAttach()
+
+	s.cloudMu.Lock()
+	if s.cloudState == operationv1.CloudState_CLOUD_STATE_PENDING {
+		s.cloudState = operationv1.CloudState_CLOUD_STATE_FAILED
+		s.cloudErr = errAttachAbandoned
+	}
+	abandoned := s.cloudState == operationv1.CloudState_CLOUD_STATE_FAILED && errors.Is(s.cloudErr, errAttachAbandoned)
+	s.attachAbandoning = false
+	s.closeAttachDoneLocked()
+	s.cloudMu.Unlock()
+	return abandoned
+}
+
 // runAttach 按退避重试创建云端实验，直到成功、遇到不可恢复错误或任务被取消。
 // 站点健康检查恢复只用于提前唤醒；多个会话同时恢复时随机错开请求。
 func (s *Session) runAttach(ctx context.Context, params attachParams) {
-	// 退出时关闭 attachDone，让等待连接结果的结束流程可以继续；
-	// 不修改 cloudState：既不能标记为成功，也不能误报为永久失败。
-	defer s.closeAttachDone()
+	// 退出时先结算状态，再关闭 attachDone，让等待连接结果的收尾流程看到最终状态。
+	// 普通取消（shutdown/rollback）保持 PENDING；训练结束触发的放弃则落为 FAILED。
+	defer func() {
+		s.cloudMu.Lock()
+		if s.attachAbandoning && s.cloudState == operationv1.CloudState_CLOUD_STATE_PENDING {
+			s.cloudState = operationv1.CloudState_CLOUD_STATE_FAILED
+			s.cloudErr = errAttachAbandoned
+		}
+		s.closeAttachDoneLocked()
+		s.cloudMu.Unlock()
+	}()
 	timing := params.timing.withDefaults()
 	var siteUpdates <-chan struct{}
 	if s.site != nil {

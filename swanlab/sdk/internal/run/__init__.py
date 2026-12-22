@@ -10,6 +10,7 @@
 
 import atexit
 import glob
+import os
 import signal
 import sys
 import threading
@@ -79,6 +80,19 @@ __all__ = ["Run", "has_run", "get_run", "set_run", "clear_run"]
 def _in_main_thread() -> bool:
     """当前线程是否为主线程。signal.signal() 只允许在主线程调用。"""
     return threading.current_thread() is threading.main_thread()
+
+
+def _finish_on_signal(run: "Run", message: str, error: str) -> None:
+    """信号 handler 的公共收尾逻辑。
+
+    Python 信号 handler 在主线程同步执行期间事件循环无法推进，因此不能无限等待
+    依赖事件循环的 asyncio async_log 任务，否则 SIGINT / SIGTERM 收尾会死锁。
+    """
+    if not run.alive:
+        return
+    with safe.block(message="SwanLab failed to finish run on signal"):
+        console.info(message)
+        run.finish(state="aborted", error=error, async_log_timeout=0)
 
 
 def with_api(cmd: str, must_alive: bool = True):
@@ -187,6 +201,7 @@ class Run:
         self._atexit_registered = False
         self._excepthook_installed = False
         self._sigint_installed = False
+        self._sigterm_installed = False
         self._fork_registered = False
         self._components_started = False
         self._probe_started = False
@@ -202,13 +217,19 @@ class Run:
             self._atexit_registered = True
             sys.excepthook = self._handle_except
             self._excepthook_installed = True
-            # 注册 SIGINT handler，确保 Ctrl+C 能可靠地将实验标记为 aborted，sys.excepthook 在主线程阻塞于 C 扩展时可能无法触发
+            # 注册 SIGINT / SIGTERM handler，确保 Ctrl+C、kill、docker stop 等能可靠地将实验标记为 aborted。
+            # SIGTERM 默认直接终止进程且不触发 atexit；sys.excepthook 在主线程阻塞于 C 扩展时也可能无法触发。
             # signal() 仅允许在主线程调用；Ray actor 等非主线程环境下跳过注册，
             # atexit / excepthook 钩子仍然生效
             self._original_sigint_handler = signal.getsignal(signal.SIGINT)
+            sigterm_handler = signal.getsignal(signal.SIGTERM)
+            # getsignal() 对非 Python 安装的 handler 返回 None，此时按 SIG_DFL 处理
+            self._original_sigterm_handler = signal.SIG_DFL if sigterm_handler is None else sigterm_handler
             if self._is_main_thread:
                 signal.signal(signal.SIGINT, self._handle_sigint)
                 self._sigint_installed = True
+                signal.signal(signal.SIGTERM, self._handle_sigterm)
+                self._sigterm_installed = True
 
             # 3. 启动组件 + 初始化日志
             # 回调的path在path为空的时候自动生成一个/:project_name/:run_id，否则使用path
@@ -255,22 +276,36 @@ class Run:
         KeyboardInterrupt 可能无法正常传播到 excepthook。
         此 handler 作为额外防线，在信号层直接处理。
         """
-        if self.alive:
-            console.info("KeyboardInterrupt by user")
-            import traceback
+        stack = "".join(traceback.format_stack(frame)).strip() if frame is not None else ""
+        error = f"KeyboardInterrupt by user\n{stack}" if stack else "KeyboardInterrupt by user"
+        try:
+            _finish_on_signal(self, "KeyboardInterrupt by user", error)
+        finally:
+            # 恢复原始 handler 并重新发送信号，让进程正常终止
+            signal.signal(signal.SIGINT, self._original_sigint_handler)
+            if self._original_sigint_handler is not signal.SIG_IGN:
+                if callable(self._original_sigint_handler):
+                    self._original_sigint_handler(signum, frame)
+                else:
+                    # The default handler (SIG_DFL) raises KeyboardInterrupt.
+                    raise KeyboardInterrupt
 
-            stack = "".join(traceback.format_stack(frame)).strip() if frame is not None else ""
-            error = f"KeyboardInterrupt by user\n{stack}" if stack else "KeyboardInterrupt by user"
-            self.finish(state="aborted", error=error)
-        # 恢复原始 handler 并重新发送信号，让进程正常终止
-        signal.signal(signal.SIGINT, self._original_sigint_handler)
-        if self._original_sigint_handler is signal.SIG_IGN:
-            return  # Signal was ignored, do nothing.
-        if callable(self._original_sigint_handler):
-            self._original_sigint_handler(signum, frame)
-        else:
-            # The default handler (SIG_DFL) raises KeyboardInterrupt.
-            raise KeyboardInterrupt
+    def _handle_sigterm(self, signum: int, frame: Any) -> None:
+        """SIGTERM handler：在进程被终止前将实验标记为 aborted。
+
+        SIGTERM 的默认处理会直接终止进程，既不抛出异常也不执行 atexit。
+        结束实验后恢复原始 handler 并重新发送信号，进程仍以 SIGTERM 的退出码结束。
+        """
+        try:
+            _finish_on_signal(self, "Terminated by SIGTERM", "Terminated by SIGTERM")
+        finally:
+            signal.signal(signal.SIGTERM, self._original_sigterm_handler)
+            if self._original_sigterm_handler is not signal.SIG_IGN:
+                if callable(self._original_sigterm_handler):
+                    self._original_sigterm_handler(signum, frame)
+                else:
+                    # SIG_DFL：handler 已恢复为默认处理，重新发送信号让进程照常终止
+                    os.kill(os.getpid(), signal.SIGTERM)
 
     def _handle_atexit(self) -> None:
         """程序正常退出时自动结束当前运行"""
@@ -333,8 +368,8 @@ class Run:
         """撤销 init 期注册的全局钩子；可重复调用。
 
         init() 在主线程、finish() 在子线程时，signal.signal() 会抛 ValueError，
-        因此 SIGINT 只在当前确为主线程时才恢复；否则保留 _sigint_installed 标记，
-        交给 _handle_sigint 在真正的 Ctrl+C 路径上在主线程收尾。
+        因此信号 handler 只在当前确为主线程时才恢复；否则保留 _sigint_installed /
+        _sigterm_installed 标记，交给对应 handler 在真正收到信号的主线程上收尾。
         """
         if self._fork_registered:
             with safe.block(level="debug", message="fork hook unregister failed"):
@@ -349,6 +384,9 @@ class Run:
         if self._sigint_installed and _in_main_thread():
             self._sigint_installed = False
             signal.signal(signal.SIGINT, self._original_sigint_handler)
+        if self._sigterm_installed and _in_main_thread():
+            self._sigterm_installed = False
+            signal.signal(signal.SIGTERM, self._original_sigterm_handler)
 
     def _report_local_recovery(self, message: str) -> None:
         """confirm 失败且本地副本完整时，提示从 run-*.swanlab 恢复。"""

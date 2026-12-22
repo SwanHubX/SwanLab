@@ -50,6 +50,7 @@ def _make_online_run(core: MagicMock, *, path=None, mode: str = "online") -> Run
     run._atexit_registered = False
     run._excepthook_installed = False
     run._sigint_installed = False
+    run._sigterm_installed = False
     run._api_lock = threading.RLock()
     return run
 
