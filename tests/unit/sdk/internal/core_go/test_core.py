@@ -10,6 +10,7 @@
 - CorePython 通过基类走的路径不受影响。
 """
 
+from types import SimpleNamespace
 from typing import List, Optional, cast
 
 import pytest
@@ -117,7 +118,13 @@ def test_session_not_found_is_absorbed(monkeypatch):
 def test_upsert_absorbs_unrecoverable_session_resume(monkeypatch):
     warnings = []
     monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
-    rpc = FakeRpc(CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost"))
+
+    class RpcWithControl(FakeRpc):
+        def __init__(self, error: Optional[BaseException] = None) -> None:
+            super().__init__(error)
+            self._channel = SimpleNamespace(_control_conn=object())
+
+    rpc = RpcWithControl(CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost"))
     core = _running_core(rpc)
     core._resume_token = "resume-token"  # noqa: SLF001
     expired = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "session expired")
@@ -132,6 +139,90 @@ def test_upsert_absorbs_unrecoverable_session_resume(monkeypatch):
     assert core._session_lost is True  # noqa: SLF001
     assert core.last_error is expired
     assert len(warnings) == 1
+    assert len(rpc.calls) == 1
+
+
+def test_upsert_retries_once_after_successful_session_recovery(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+
+    class FlakyRpc(FakeRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = True
+            self._channel = SimpleNamespace(_control_conn=object())
+
+        def upsert_scalars(
+            self,
+            scalars: List[ScalarRecord],
+            session_id: str,
+            *,
+            epoch: int = 0,
+            batch_id: Optional[str] = None,
+        ) -> None:
+            _ = (epoch, batch_id)
+            self.calls.append((scalars, session_id))
+            if self.fail:
+                self.fail = False
+                raise CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost")
+
+    rpc = FlakyRpc()
+    core = _running_core(rpc)
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    def recover(_epoch: int) -> bool:
+        return True
+
+    monkeypatch.setattr(core, "_recover_session", recover)
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+
+    assert len(rpc.calls) == 2
+    assert core._session_lost is False  # noqa: SLF001
+    assert core.last_error is None
+    assert warnings == []
+
+
+def test_upsert_does_not_mark_session_lost_when_recovery_succeeds(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+
+    class SessionNotFoundThenOkRpc(FakeRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = True
+            self._channel = SimpleNamespace(_control_conn=object())
+
+        def upsert_scalars(
+            self,
+            scalars: List[ScalarRecord],
+            session_id: str,
+            *,
+            epoch: int = 0,
+            batch_id: Optional[str] = None,
+        ) -> None:
+            _ = (epoch, batch_id)
+            self.calls.append((scalars, session_id))
+            if self.fail:
+                self.fail = False
+                raise CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "stale session")
+
+    rpc = SessionNotFoundThenOkRpc()
+    core = _running_core(rpc)
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    def recover(_epoch: int) -> bool:
+        core._session_epoch += 1  # noqa: SLF001
+        return True
+
+    monkeypatch.setattr(core, "_recover_session", recover)
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+
+    assert len(rpc.calls) == 2
+    assert core._session_lost is False  # noqa: SLF001
+    assert core.last_error is None
+    assert warnings == []
 
 
 def test_histogram_upsert_failure_propagates_like_other_channels():

@@ -366,26 +366,48 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                     retryable=False,
                 )
             elif recoverable and failure.reason in (ReasonCode.RPC_UNAVAILABLE, ReasonCode.SESSION_NOT_FOUND):
-                # 只恢复连接/session，不在这里隐式重发业务请求；consumer 会按退避策略
-                # 携带同一个 Idempotency-Key 显式重试。
+                # 只恢复连接/session，不在这里隐式重发业务请求；成功后用新 epoch 重试当前批一次。
                 try:
-                    self._recover_session(epoch)
+                    recovered = self._recover_session(epoch)
                 except CoreGoError as recover_error:
                     if not recover_error.retryable:
                         self._mark_session_lost(recover_error)
                         return
                     with self._lock:
-                        self._last_error = recover_error
+                        if not self._session_lost:
+                            self._last_error = recover_error
                     raise recover_error from exc
+                if recovered:
+                    rpc, session_id, epoch = self._session_snapshot()
+                    try:
+                        call(rpc, session_id, epoch, idempotency_key)
+                    except Exception as retry_exc:
+                        retry_failure = self._as_core_error(retry_exc, Stage.RPC)
+                        if retry_failure.reason is ReasonCode.SESSION_NOT_FOUND:
+                            self._mark_session_lost(retry_failure)
+                            return
+                        with self._lock:
+                            if not self._session_lost:
+                                self._last_error = retry_failure
+                        raise retry_failure from retry_exc
+                    with self._lock:
+                        if not self._session_lost:
+                            self._last_error = None
+                    return
+                if failure.reason is ReasonCode.SESSION_NOT_FOUND:
+                    self._mark_session_lost(failure)
+                    return
             if failure.reason is ReasonCode.SESSION_NOT_FOUND:
                 self._mark_session_lost(failure)
                 return
             with self._lock:
-                self._last_error = failure
+                if not self._session_lost:
+                    self._last_error = failure
             raise failure from exc
 
         with self._lock:
-            self._last_error = None
+            if not self._session_lost:
+                self._last_error = None
 
     def _mark_session_lost(self, error: CoreGoError) -> None:
         """Core 会话已释放或过期：记录错误并在本层终止后续 upsert，不再向 Run/consumer 抛错。"""
