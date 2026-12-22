@@ -461,10 +461,9 @@ def test_online_budget_preserves_failure_policy(policy, tmp_path, require_core_b
         py_client.reset()
     with start_mock_cloud(login_status=503) as cloud:
         settings = _base_settings(cloud.url, tmp_path / "logs", extra={"core": {"online_start_timeout": 2}})
-        kwargs = dict(project="budget", mode="online", on_online_error=policy, settings=settings)
         if policy == "raise":
             with pytest.raises(AuthenticationError):
-                swanlab.init(**kwargs)
+                swanlab.init(project="budget", mode="online", on_online_error="raise", settings=settings)
         else:
-            with swanlab.init(**kwargs) as run:
+            with swanlab.init(project="budget", mode="online", on_online_error="disabled", settings=settings) as run:
                 assert run.mode == "disabled"

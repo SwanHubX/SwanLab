@@ -1014,7 +1014,7 @@ def _ensure_online_client_or_fallback(
                     animation=False,
                     print_welcome=False,
                     quiet_transient=run_settings.on_online_error != "raise",
-                    **({"timeout": min(10, budget)} if budget is not None else {}),
+                    timeout=min(10, budget) if budget is not None else 10,
                 )
             finally:
                 if token is not None:
