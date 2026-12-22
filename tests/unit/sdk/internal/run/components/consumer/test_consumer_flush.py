@@ -129,3 +129,20 @@ def test_run_log_flush_uses_settings_and_override():
 
     Run.log(run, {"loss": 4.0}, flush=True)  # type: ignore[arg-type]
     assert consumer.flush.call_count == 2
+
+
+def test_run_log_never_raises_on_flush_failure():
+    consumer = MagicMock()
+    consumer.flush.side_effect = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
+    run = SimpleNamespace(
+        _api_lock=threading.RLock(),
+        _init_pid=fork.current_pid(),
+        alive=True,
+        _components=SimpleNamespace(consumer=consumer),
+        _ctx=SimpleNamespace(config=SimpleNamespace(settings=SimpleNamespace(flush=True))),
+        _session_lost_error=lambda: None,
+        _log_impl=MagicMock(),
+    )
+
+    assert Run.log(run, {"loss": 1.0}) is None  # type: ignore[arg-type]
+    consumer.flush.assert_called_once()

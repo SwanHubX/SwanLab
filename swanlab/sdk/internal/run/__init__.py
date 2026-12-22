@@ -598,7 +598,7 @@ class Run:
         :param flush: Whether to block until all events queued before this call are consumed and
             submitted to Core. If None (default), uses ``settings.flush``. Retryable Core errors are
             retried with backoff; deterministic rejections follow the existing drop-with-warning
-            behavior, while terminal errors such as session loss are raised.
+            behavior. Flush failures never raise from ``log()``.
         """
         fatal = self._session_lost_error()
         if fatal is not None:
@@ -607,7 +607,8 @@ class Run:
         if flush is None:
             flush = self._ctx.config.settings.flush
         if flush:
-            self._components.consumer.flush()
+            with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
+                self._components.consumer.flush()
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
