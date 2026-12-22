@@ -444,7 +444,10 @@ func TestSharedWriterRecovery(t *testing.T) {
 	}
 	t.Cleanup(func() { closeStartedSession(t, mgr, parent.SessionID) })
 	scalar := func(key string, step int64) []*datav1.ScalarRecord {
-		return []*datav1.ScalarRecord{{Key: key, Step: step, Type: columnv1.ColumnType_COLUMN_TYPE_SCALAR, Value: &datav1.ScalarValue{Number: 1}, Timestamp: timestamppb.Now()}}
+		return []*datav1.ScalarRecord{{
+			Key: key, Step: step, Type: columnv1.ColumnType_COLUMN_TYPE_SCALAR,
+			Value: &datav1.ScalarValue{Number: 1}, Timestamp: timestamppb.Now(),
+		}}
 	}
 	if err = mgr.UpsertScalars(ctx, parent.SessionID, scalar("validation", 7)); err != nil {
 		t.Fatal(err)
@@ -452,12 +455,15 @@ func TestSharedWriterRecovery(t *testing.T) {
 	cfg.RecoverOnline = true
 	cfg.RunDir = filepath.Join(t.TempDir(), "child")
 	for _, change := range []func(*config.Settings, *runv1.StartRecord){
-		func(c *config.Settings, r *runv1.StartRecord) { c.APIKey = "other" },
-		func(c *config.Settings, r *runv1.StartRecord) { c.APIHost = "http://localhost:1" },
-		func(c *config.Settings, r *runv1.StartRecord) { c.RunID = "other"; r.Id = "other" },
-		func(c *config.Settings, r *runv1.StartRecord) { r.Project = "other" },
-		func(c *config.Settings, r *runv1.StartRecord) { r.Workspace = "other" },
-		func(c *config.Settings, r *runv1.StartRecord) { r.Resume = runv1.ResumeMode_RESUME_MODE_MUST },
+		func(c *config.Settings, _ *runv1.StartRecord) { c.APIKey = "other" },
+		func(c *config.Settings, _ *runv1.StartRecord) { c.APIHost = "http://localhost:1" },
+		func(c *config.Settings, r *runv1.StartRecord) {
+			c.RunID = "other"
+			r.Id = "other"
+		},
+		func(_ *config.Settings, r *runv1.StartRecord) { r.Project = "other" },
+		func(_ *config.Settings, r *runv1.StartRecord) { r.Workspace = "other" },
+		func(_ *config.Settings, r *runv1.StartRecord) { r.Resume = runv1.ResumeMode_RESUME_MODE_MUST },
 	} {
 		invalid, request := cfg, proto.Clone(rec).(*runv1.StartRecord)
 		change(&invalid, request)
@@ -493,5 +499,37 @@ func TestSharedWriterRecovery(t *testing.T) {
 	waitManagerCond(t, "child backlog uploaded", func() bool { return s.tracker.Snapshot().GetUploadedRecords() > 0 })
 	if got := cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 1 {
 		t.Fatalf("experiment POST count: %d", got)
+	}
+}
+
+func TestSharedWriterRecoveryRejectsReplacedExperiment(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeRun(clienttest.RunSpec{})
+	mgr := newInstantTestManager()
+	cfg := startSettings(t, cloud)
+	rec := &runv1.StartRecord{Id: cfg.RunID, Project: "demo", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW}
+	parent, err := mgr.DeliverRunStart(context.Background(), cfg, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStartedSession(t, mgr, parent.SessionID) })
+	cloud.Handle(http.MethodGet, "/api/project/alice/demo/runs/"+cfg.RunID, func(w http.ResponseWriter, _ *http.Request) {
+		clienttest.WriteJSON(w, http.StatusOK, map[string]any{"cuid": "replacement"})
+	})
+	cfg.RecoverOnline = true
+	cfg.RunDir = filepath.Join(t.TempDir(), "child")
+	child, err := mgr.DeliverRunStart(context.Background(), cfg, rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeStartedSession(t, mgr, child.SessionID) })
+	s, err := mgr.session(child.SessionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitAttachDone(t, s)
+	state, path, attachErr := s.cloudStatus()
+	if state != operationv1.CloudState_CLOUD_STATE_FAILED || path != "" || attachErr == nil || s.cloud.Load() != nil {
+		t.Fatalf("unexpected shared attach: %v %q %v", state, path, attachErr)
 	}
 }

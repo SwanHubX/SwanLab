@@ -211,9 +211,9 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 
 	if peer := params.peer; peer != nil {
 		// Only read the bound experiment. Never create a replacement during recovery.
-		experiment, err := apiClient.GetExperiment(attemptCtx, peer.workspace, peer.project, s.cfg.RunID)
-		if err != nil {
-			return fmt.Errorf("attach: verify shared experiment: %w", err)
+		experiment, lookupErr := apiClient.GetExperiment(attemptCtx, peer.workspace, peer.project, s.cfg.RunID)
+		if lookupErr != nil {
+			return fmt.Errorf("attach: verify shared experiment: %w", lookupErr)
 		}
 		if experiment.CUID != peer.experimentID {
 			return fmt.Errorf("%w: shared experiment identity changed", client.ErrInvalidResponse)

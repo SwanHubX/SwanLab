@@ -43,7 +43,8 @@ func (m *Manager) sharedSnapshot(cfg config.Settings, rec *runv1.StartRecord) (*
 			s.mu.Unlock()
 			continue
 		}
-		if binding != nil && (binding.experimentID != s.binding.experimentID || binding.projectID != s.binding.projectID || binding.workspace != s.binding.workspace) {
+		if binding != nil && (binding.experimentID != s.binding.experimentID ||
+			binding.projectID != s.binding.projectID || binding.workspace != s.binding.workspace) {
 			s.mu.Unlock()
 			return nil, nil
 		}
