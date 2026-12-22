@@ -53,14 +53,28 @@ def test_flush_blocks_until_prior_records_submitted(make_retry_consumer):
         consumer.join()
 
 
-def test_flush_retries_retryable_failures_until_success(make_retry_consumer):
-    consumer, core, _ = make_retry_consumer(retry_base_delay=0.01, retry_max_delay=0.01)
-    core.upsert_scalars.side_effect = [CoreProtocolError("busy", retryable=True), None]
+def test_flush_returns_on_retryable_failure_and_retries_in_background(make_retry_consumer):
+    consumer, core, clock = make_retry_consumer(retry_base_delay=0.05, retry_max_delay=0.05)
+    retried = threading.Event()
+    calls = 0
+
+    def upsert(_records):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise CoreProtocolError("busy", retryable=True)
+        retried.set()
+
+    core.upsert_scalars.side_effect = upsert
     consumer.start()
     try:
         consumer._queue.put(_metric_event())
         consumer.flush()
-        assert core.upsert_scalars.call_count == 2
+        assert calls == 1
+        assert len(consumer._scalar_batch) == 1
+        clock.advance(0.05)
+        assert retried.wait(timeout=2)
+        assert calls == 2
         assert consumer._scalar_batch == []
     finally:
         consumer.stop()

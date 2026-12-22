@@ -223,7 +223,8 @@ class BackgroundConsumer(ConsumerProtocol):
     def flush(self) -> None:
         """阻塞直到调用前入队的所有事件被消费并尝试提交给 Core。
 
-        若 Core 返回可重试错误会持续按退避重试；确定性拒绝沿用 drop-with-warning 语义。
+        正常时排空后返回；若 Core 返回可重试错误则保留记录并立即返回，由后台继续退避重试；
+        确定性拒绝沿用 drop-with-warning 语义。
         """
         if not self._thread.is_alive():
             raise RuntimeError("SwanLab background consumer is not running")
@@ -468,22 +469,21 @@ class BackgroundConsumer(ConsumerProtocol):
         self._resolver.clear()
 
     def _serve_flush_request(self, request: _FlushRequest) -> None:
-        """消费 flush 屏障：排空当前批次（可重试失败会持续退避重试）后唤醒调用方。"""
+        """消费 flush 屏障：正常时排空当前批次；遇到可重试失败立即唤醒调用方，由后台继续重试。"""
         try:
             while not self._batch_empty:
                 before = self._batch_len
                 self._flush()
                 if self._batch_empty:
                     break
-                if self._retry_at is None:
-                    # 确定性失败会丢弃失败分片并推进剩余分片；无进展时避免死循环。
-                    if self._batch_len < before:
-                        continue
-                    request.error = RuntimeError("SwanLab failed to flush buffered records to Core")
+                if self._retry_at is not None:
+                    # 可重试失败已回塞并调度后台重试，不再阻塞主线程等待恢复。
                     break
-                wait_for = max(0.0, self._retry_at - self._clock())
-                if wait_for > 0:
-                    self._sleep(wait_for)
+                # 确定性失败会丢弃失败分片并推进剩余分片；无进展时避免死循环。
+                if self._batch_len < before:
+                    continue
+                request.error = RuntimeError("SwanLab failed to flush buffered records to Core")
+                break
         except BaseException as exc:
             request.error = exc
         finally:

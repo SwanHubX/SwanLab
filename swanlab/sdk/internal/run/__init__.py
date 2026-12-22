@@ -586,9 +586,10 @@ class Run:
         :param step: Optional step index. If None, the step is auto-incremented.
 
         :param flush: Whether to block until all events queued before this call are consumed and
-            submitted to Core. If None (default), uses ``settings.flush``. Retryable Core errors are
-            retried with backoff; deterministic rejections follow the existing drop-with-warning
-            behavior. Flush failures never raise from ``log()``.
+            submitted to Core. If None (default), uses ``settings.flush``. On retryable Core errors
+            the call returns immediately and buffered records are retried in the background;
+            deterministic rejections follow the existing drop-with-warning behavior. Flush failures
+            never raise from ``log()``.
         """
         self._log_impl(data, step)
         with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
