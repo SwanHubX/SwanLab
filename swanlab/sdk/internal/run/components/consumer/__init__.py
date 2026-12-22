@@ -257,7 +257,9 @@ class BackgroundConsumer(ConsumerProtocol):
                 raise fatal
             raise RuntimeError("SwanLab background consumer stopped before flush completed")
         if request.error is not None:
-            raise request.error
+            if isinstance(request.error, Exception):
+                raise request.error
+            raise RuntimeError(f"SwanLab background flush failed: {request.error!r}") from request.error
 
     @property
     def accepting_events(self) -> bool:

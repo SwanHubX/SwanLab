@@ -146,3 +146,34 @@ def test_run_log_never_raises_on_flush_failure():
 
     assert Run.log(run, {"loss": 1.0}) is None  # type: ignore[arg-type]
     consumer.flush.assert_called_once()
+
+
+def test_run_log_ignores_lost_session():
+    consumer = MagicMock()
+    log_impl = MagicMock()
+    run = SimpleNamespace(
+        _api_lock=threading.RLock(),
+        _init_pid=fork.current_pid(),
+        alive=True,
+        _components=SimpleNamespace(consumer=consumer),
+        _ctx=SimpleNamespace(config=SimpleNamespace(settings=SimpleNamespace(flush=True))),
+        _session_lost_error=lambda: CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone"),
+        _log_impl=log_impl,
+    )
+
+    assert Run.log(run, {"loss": 1.0}) is None  # type: ignore[arg-type]
+    log_impl.assert_not_called()
+    consumer.flush.assert_not_called()
+
+
+def test_flush_wraps_consumer_base_exception(make_retry_consumer):
+    consumer, core, _ = make_retry_consumer()
+    core.upsert_scalars.side_effect = SystemExit("boom")
+    consumer.start()
+    try:
+        consumer._queue.put(_metric_event())
+        with pytest.raises(RuntimeError, match="background flush failed"):
+            consumer.flush()
+    finally:
+        consumer.stop()
+        consumer.join()

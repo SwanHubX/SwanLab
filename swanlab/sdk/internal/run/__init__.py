@@ -81,11 +81,12 @@ def _in_main_thread() -> bool:
     return threading.current_thread() is threading.main_thread()
 
 
-def with_api(cmd: str, must_alive: bool = True):
+def with_api(cmd: str, must_alive: bool = True, raise_on_session_lost: bool = True):
     """Run API 装饰器，统一处理：fork 检测、存活校验、线程安全
 
     :param cmd: API 命令名，用于错误信息
     :param must_alive: True 时要求 Run 存活，False 时仅做线程安全（如 finish 允许在非存活状态调用）
+    :param raise_on_session_lost: True 时在 Core 会话丢失后直接抛出终态错误，False 时交由方法自行处理
     """
 
     def decorator(f):
@@ -98,7 +99,7 @@ def with_api(cmd: str, must_alive: bool = True):
                 )
             if must_alive and not self.alive:
                 raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
-            if must_alive:
+            if must_alive and raise_on_session_lost:
                 fatal_getter = getattr(self, "_session_lost_error", None)
                 fatal = fatal_getter() if callable(fatal_getter) else None
                 if isinstance(fatal, BaseException):
@@ -587,7 +588,7 @@ class Run:
     # ----------------------------------
     # 公开 API：只负责验证输入并发事件
     # ----------------------------------
-    @with_api("run.log()")
+    @with_api("run.log()", raise_on_session_lost=False)
     def log(self, data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[bool] = None):
         """Log a dictionary of metrics for the current step.
 
@@ -600,9 +601,8 @@ class Run:
             retried with backoff; deterministic rejections follow the existing drop-with-warning
             behavior. Flush failures never raise from ``log()``.
         """
-        fatal = self._session_lost_error()
-        if fatal is not None:
-            raise fatal
+        if self._session_lost_error() is not None:
+            return
         self._log_impl(data, step)
         with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
             if flush is None:
@@ -613,9 +613,8 @@ class Run:
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
         """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。"""
-        fatal = self._session_lost_error()
-        if fatal is not None:
-            raise fatal
+        if self._session_lost_error() is not None:
+            return
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
             console.error(f"Log data must be a dict, but got {type(data).__name__}. SwanLab will ignore this log.")
