@@ -148,30 +148,19 @@ def test_unknown_exception_is_terminal_and_dropped(monkeypatch, make_retry_consu
     assert len(warnings) == 1
 
 
-def test_session_lost_retains_batch_and_marks_fatal(monkeypatch, make_retry_consumer):
+def test_session_not_found_is_terminal_rejection(monkeypatch, make_retry_consumer):
     warnings = []
-    errors = []
     monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
-    monkeypatch.setattr(pkg_console, "error", lambda *args, **kwargs: errors.append(args))
     consumer, core, _ = make_retry_consumer()
-    record = _scalar()
-    consumer._scalar_batch.append(record)
-    lost = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
-    core.upsert_scalars.side_effect = lost
+    consumer._scalar_batch.append(_scalar())
+    core.upsert_scalars.side_effect = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
 
     consumer._flush()
 
-    assert consumer._scalar_batch == [record]
-    assert consumer.fatal_error is lost
+    assert consumer._scalar_batch == []
     assert consumer._retry_at is None
-    assert warnings == []
-    assert len(errors) == 1
-    assert "retaining 1 scalars record" in errors[0][0]
-
-    # 进入终态后不再重复发送或静默清空批次。
-    consumer._flush()
-    assert core.upsert_scalars.call_count == 1
-    assert consumer._scalar_batch == [record]
+    assert len(warnings) == 1
+    assert "Dropping scalars records after terminal failure" in warnings[0][0]
 
 
 def test_buffer_cap_drops_new_records_and_rate_limits_warning(monkeypatch, make_retry_consumer):

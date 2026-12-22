@@ -48,7 +48,7 @@ DEFAULT_RPC_BATCH: int = 2_000
 # 退出阶段默认阻塞等待直到积压记录全部被 Core 接收（None 表示不设上限，对齐 core_python finish(timeout=None)）
 DEFAULT_STOP_FLUSH_TIMEOUT: Optional[float] = None
 # 重试期间允许在内存中滞留的最大记录数与 protobuf 字节数
-DEFAULT_MAX_BUFFERED_RECORDS: int = 500_000
+DEFAULT_MAX_BUFFERED_RECORDS: int = 1_000_000
 DEFAULT_MAX_BUFFERED_BYTES: int = 512 << 20
 # 可重试失败的退避：base 起翻倍，封顶 max；失败期间不阻塞事件循环。
 DEFAULT_RETRY_BASE_DELAY: float = 0.1
@@ -120,12 +120,22 @@ class ConsumerProtocol(ABC):
 
     def join(self) -> None: ...
 
+    def flush(self) -> None: ...
+
 
 class _StopEvent:
     pass
 
 
 _STOP = _StopEvent()
+
+
+class _FlushRequest:
+    """消费者 flush 屏障：完成前阻塞调用线程，携带终态错误。"""
+
+    def __init__(self):
+        self.done = threading.Event()
+        self.error: Optional[BaseException] = None
 
 
 class BackgroundConsumer(ConsumerProtocol):
@@ -182,8 +192,6 @@ class BackgroundConsumer(ConsumerProtocol):
         self._max_buffered_records = max_buffered_records
         self._max_buffered_bytes = max_buffered_bytes
         self._buffered_bytes = 0
-        # 会话永久丢失属于不可恢复的终态错误：保留未确认批次并阻止后续静默丢弃。
-        self._fatal_error: Optional[BaseException] = None
         # Idempotency-Key 绑定到逻辑批次中的记录对象；重试/reattach 保留同一 key，成功确认后清理。
         self._batch_keys: Dict[int, Tuple[Any, str]] = {}
         self._drop_throttle = throttle.WarningThrottle(_DROP_WARNING_INTERVAL, clock=self._clock)
@@ -212,15 +220,40 @@ class BackgroundConsumer(ConsumerProtocol):
             except queue.Full:
                 continue
 
+    def flush(self) -> None:
+        """阻塞直到调用前入队的所有事件被消费并尝试提交给 Core。
+
+        正常时排空后返回；若 Core 返回可重试错误则保留记录并立即返回，由后台继续退避重试；
+        确定性拒绝沿用 drop-with-warning 语义。
+        """
+        if not self._thread.is_alive():
+            raise RuntimeError("SwanLab background consumer is not running")
+        if threading.current_thread() is self._thread:
+            raise RuntimeError("Cannot flush SwanLab logs from the background consumer thread")
+        request = _FlushRequest()
+        while True:
+            if not self._thread.is_alive():
+                raise RuntimeError("SwanLab background consumer stopped before flush completed")
+            try:
+                self._queue.put(request, timeout=_STOP_PUT_POLL_INTERVAL)  # type: ignore[arg-type]
+                break
+            except queue.Full:
+                continue
+        while not request.done.wait(_STOP_PUT_POLL_INTERVAL):
+            if self._thread.is_alive():
+                continue
+            if request.done.is_set():
+                break
+            raise RuntimeError("SwanLab background consumer stopped before flush completed")
+        if request.error is not None:
+            if isinstance(request.error, Exception):
+                raise request.error
+            raise RuntimeError(f"SwanLab background flush failed: {request.error!r}") from request.error
+
     @property
     def accepting_events(self) -> bool:
         """启动前和运行中返回 True；线程退出后 emitter 快速丢弃新事件。"""
         return not self._started or self._thread.is_alive()
-
-    @property
-    def fatal_error(self) -> Optional[BaseException]:
-        """会话永久丢失时记录的首个终态错误；非 None 表示调用方必须显式处理。"""
-        return self._fatal_error
 
     @property
     def _batch_len(self) -> int:
@@ -361,8 +394,6 @@ class BackgroundConsumer(ConsumerProtocol):
         # 退出前忽略退避；stop_timeout=None 时持续阻塞重试直到排空或遇确定性拒绝
         self._retry_at = None
         self._retry_attempt = 0
-        if self._fatal_error is not None:
-            return
         stall_deadline = None if self._stop_timeout is None else self._clock() + self._stop_timeout
         while not self._batch_empty:
             before = self._batch_len
@@ -397,6 +428,7 @@ class BackgroundConsumer(ConsumerProtocol):
         stopping = False
         while True:
             with safe.block(message="SwanLab background logger thread error"):
+                flush_request: Optional[_FlushRequest] = None
                 try:
                     event = self._queue.get(timeout=self._queue_timeout())
                 except queue.Empty:
@@ -406,6 +438,8 @@ class BackgroundConsumer(ConsumerProtocol):
                     continue
                 if event is _STOP:
                     stopping = True
+                elif isinstance(event, _FlushRequest):
+                    flush_request = event
                 else:
                     self._handle_event(event)
                     # 突发写入时一次聚拢待消费事件，降低高频小包 RPC 往返
@@ -417,12 +451,15 @@ class BackgroundConsumer(ConsumerProtocol):
                         if next_event is _STOP:
                             stopping = True
                             break
+                        if isinstance(next_event, _FlushRequest):
+                            flush_request = next_event
+                            break
                         self._handle_event(next_event)
                 if stopping:
                     self._drain_before_stop()
                     break
-                if self._fatal_error is not None:
-                    break
+                if flush_request is not None:
+                    self._serve_flush_request(flush_request)
                 if self._batch_full and self._retry_due():
                     self._flush()
         if not self._batch_empty:
@@ -430,6 +467,30 @@ class BackgroundConsumer(ConsumerProtocol):
                 console.warning(f"Core did not accept {self._batch_len} buffered record(s) before shutdown")
         # 线程退出时清理状态
         self._resolver.clear()
+
+    def _serve_flush_request(self, request: _FlushRequest) -> None:
+        """消费 flush 屏障：正常时排空当前批次；遇到可重试失败立即唤醒调用方，由后台继续重试。"""
+        try:
+            while not self._batch_empty:
+                if self._retry_at is not None and not self._retry_due():
+                    # 当前处于退避窗口，不重复打 Core；后台会在到期后重试。
+                    break
+                before = self._batch_len
+                self._flush()
+                if self._batch_empty:
+                    break
+                if self._retry_at is not None:
+                    # 可重试失败已回塞并调度后台重试，不再阻塞主线程等待恢复。
+                    break
+                # 确定性失败会丢弃失败分片并推进剩余分片；无进展时避免死循环。
+                if self._batch_len < before:
+                    continue
+                request.error = RuntimeError("SwanLab failed to flush buffered records to Core")
+                break
+        except BaseException as exc:
+            request.error = exc
+        finally:
+            request.done.set()
 
     def _handle_event(self, event) -> None:
         if isinstance(event, MetricLogEvent):
@@ -615,8 +676,6 @@ class BackgroundConsumer(ConsumerProtocol):
     def _flush(self) -> None:
         if self._batch_empty:
             return
-        if self._fatal_error is not None:
-            return
         self._retry_at = None
         log_batch, column_batch, scalar_batch, media_batch, histogram_batch, save_batch = self._take_batches()
 
@@ -631,7 +690,7 @@ class BackgroundConsumer(ConsumerProtocol):
             nonlocal retryable_error, sent_any
             if not records:
                 return
-            if self._fatal_error is not None:
+            if retryable_error is not None:
                 restored.append((name, records))
                 return
             pending = deque(self._chunk_batches(records, limit))
@@ -663,16 +722,6 @@ class BackgroundConsumer(ConsumerProtocol):
                         if retryable_error is None:
                             retryable_error = exc
                         restored.append((name, chunk + remaining))
-                    elif getattr(exc, "session_lost", False):
-                        # 不复用旧 session 的确定性失败：保留记录并上报终态，不再打印 Dropping 后丢弃。
-                        retained = chunk + remaining
-                        self._fatal_error = exc
-                        restored.append((name, retained))
-                        with console.skip_capture():
-                            console.error(
-                                f"Core session lost; retaining {len(retained)} {name} record(s) "
-                                f"without acknowledgement: {exc}"
-                            )
                     else:
                         # 确定性拒绝：只丢弃被拒绝的分片，剩余记录继续回塞
                         self._forget_batch_keys(chunk)
@@ -701,7 +750,7 @@ class BackgroundConsumer(ConsumerProtocol):
         for name, records in restored:
             self._restore_group(name, records)
 
-        if retryable_error is not None and self._fatal_error is None:
+        if retryable_error is not None:
             if sent_any:
                 # 已有分片成功说明 Core 仍在吞吐，重置退避计数避免部分推进却退避拉满
                 self._retry_attempt = 0
