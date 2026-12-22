@@ -129,28 +129,6 @@ class TestWithApi:
         with pytest.raises(RuntimeError, match="does not support fork"):
             run.finish()
 
-    def test_session_lost_blocks_all_alive_public_apis(self):
-        """一旦 consumer 进入 SESSION_LOST，所有会向后台发事件的公开 API 都必须显式失败。"""
-        lost = RuntimeError("[RPC/SESSION_NOT_FOUND] unknown or released session_id")
-
-        class MockRun:
-            def __init__(self):
-                self._init_pid = fork.current_pid()
-                self.alive = True
-                self._api_lock = threading.RLock()
-
-            def _session_lost_error(self):
-                return lost
-
-            @with_api(cmd="run.save()")
-            def save(self):
-                return ["checkpoint.pt"]
-
-        run = MockRun()
-        with pytest.raises(RuntimeError, match="SESSION_NOT_FOUND") as caught:
-            run.save()
-        assert caught.value is lost
-
     def test_preserves_metadata(self):
         """装饰器应保留被装饰方法的 __name__ 和 __doc__"""
 

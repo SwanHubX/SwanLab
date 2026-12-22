@@ -94,6 +94,46 @@ def test_terminal_error_propagates():
     assert caught.value.retryable is False
 
 
+def test_session_not_found_is_absorbed(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+    error = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
+    rpc = FakeRpc(error)
+    core = _running_core(rpc)
+    record = ScalarRecord(key="loss", step=1)
+
+    core.upsert_scalars([record])
+
+    assert core.last_error is error
+    assert core._session_lost is True  # noqa: SLF001
+    assert len(rpc.calls) == 1
+    assert len(warnings) == 1
+
+    core.upsert_scalars([record])
+    assert len(rpc.calls) == 1
+    assert len(warnings) == 1
+
+
+def test_upsert_absorbs_unrecoverable_session_resume(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+    rpc = FakeRpc(CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost"))
+    core = _running_core(rpc)
+    core._resume_token = "resume-token"  # noqa: SLF001
+    expired = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "session expired")
+
+    def recover(_epoch: int) -> bool:
+        raise expired
+
+    monkeypatch.setattr(core, "_recover_session", recover)
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+
+    assert core._session_lost is True  # noqa: SLF001
+    assert core.last_error is expired
+    assert len(warnings) == 1
+
+
 def test_histogram_upsert_failure_propagates_like_other_channels():
     """直方图与其余五类一致：失败必须抛给 consumer，而不是被协议层吞掉。"""
     error = CoreGoError(Stage.RPC, ReasonCode.RESOURCE_EXHAUSTED, "batch too large")

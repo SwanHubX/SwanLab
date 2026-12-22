@@ -34,6 +34,7 @@ from swanlab.sdk.internal.core_go.config import (
 )
 from swanlab.sdk.internal.core_go.launcher import CoreLauncher
 from swanlab.sdk.internal.core_go.rpc import Channel, CoreServiceRpc
+from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.protocol import CoreProtocol, NullCoreProtocol
 from swanlab.sdk.typings.run import ModeType
 
@@ -109,6 +110,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         self._session_id: Optional[str] = None
         self._resume_token: Optional[str] = None
         self._session_epoch = 0
+        self._session_lost = False
         self._recover_lock = threading.Lock()
 
     def _teardown_rpc_locked(self) -> Optional[CoreServiceRpc]:
@@ -311,6 +313,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         epoch = 0
         recoverable = False
         with self._lock:
+            if self._session_lost:
+                return
             if self._state is CoreState.CLOSED:
                 error: Optional[CoreGoError] = CoreGoError(
                     Stage.LIFECYCLE, ReasonCode.CLOSED, f"core is closed; refusing to upsert {name}"
@@ -336,7 +340,14 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
 
         # 本地已知控制连接已损坏时先恢复，再用新 epoch 发数据，避免必然被 detached 拒绝。
         if recoverable and getattr(getattr(rpc, "_channel", None), "_control_conn", None) is None:
-            if self._recover_session(epoch):
+            try:
+                recovered = self._recover_session(epoch)
+            except CoreGoError as recover_error:
+                if not recover_error.retryable:
+                    self._mark_session_lost(recover_error)
+                    return
+                raise
+            if recovered:
                 rpc, session_id, epoch = self._session_snapshot()
 
         try:
@@ -357,13 +368,34 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
             elif recoverable and failure.reason in (ReasonCode.RPC_UNAVAILABLE, ReasonCode.SESSION_NOT_FOUND):
                 # 只恢复连接/session，不在这里隐式重发业务请求；consumer 会按退避策略
                 # 携带同一个 Idempotency-Key 显式重试。
-                self._recover_session(epoch)
+                try:
+                    self._recover_session(epoch)
+                except CoreGoError as recover_error:
+                    if not recover_error.retryable:
+                        self._mark_session_lost(recover_error)
+                        return
+                    with self._lock:
+                        self._last_error = recover_error
+                    raise recover_error from exc
+            if failure.reason is ReasonCode.SESSION_NOT_FOUND:
+                self._mark_session_lost(failure)
+                return
             with self._lock:
                 self._last_error = failure
             raise failure from exc
 
         with self._lock:
             self._last_error = None
+
+    def _mark_session_lost(self, error: CoreGoError) -> None:
+        """Core 会话已释放或过期：记录错误并在本层终止后续 upsert，不再向 Run/consumer 抛错。"""
+        with self._lock:
+            first = not self._session_lost
+            self._session_lost = True
+            self._last_error = error
+        if first:
+            with console.skip_capture():
+                console.warning(f"Core session lost; ignoring further records: {error}")
 
     def _session_snapshot(self) -> tuple[CoreServiceRpc, str, int]:
         with self._lock:
@@ -404,21 +436,6 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 error = self._as_core_error(exc, Stage.RPC)
                 if allow_released and error.reason is ReasonCode.SESSION_NOT_FOUND:
                     return False
-                if not error.retryable:
-                    lost = CoreGoError(
-                        error.stage,
-                        error.reason,
-                        error.message,
-                        status_name=error.status_name,
-                        status_code=error.status_code,
-                        detail=error.detail,
-                        cause=error,
-                        retryable=False,
-                        session_lost=True,
-                    )
-                    with self._lock:
-                        self._last_error = lost
-                    raise lost from exc
                 with self._lock:
                     self._last_error = error
                 raise error from exc

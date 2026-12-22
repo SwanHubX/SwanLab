@@ -73,21 +73,6 @@ def test_flush_raises_when_consumer_not_running(make_retry_consumer):
         consumer.flush()
 
 
-def test_flush_raises_when_session_lost(make_retry_consumer):
-    consumer, core, _ = make_retry_consumer()
-    lost = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
-    core.upsert_scalars.side_effect = lost
-    consumer.start()
-    try:
-        consumer._queue.put(_metric_event())
-        with pytest.raises(CoreGoError) as exc_info:
-            consumer.flush()
-        assert exc_info.value is lost
-    finally:
-        consumer.stop()
-        consumer.join()
-
-
 def test_flush_returns_after_deterministic_rejection(monkeypatch, make_retry_consumer):
     monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: None)
     consumer, core, _ = make_retry_consumer()
@@ -112,7 +97,6 @@ def test_run_log_flush_uses_settings_and_override():
         alive=True,
         _components=SimpleNamespace(consumer=consumer),
         _ctx=SimpleNamespace(config=SimpleNamespace(settings=settings)),
-        _session_lost_error=lambda: None,
         _log_impl=MagicMock(),
     )
 
@@ -140,30 +124,11 @@ def test_run_log_never_raises_on_flush_failure():
         alive=True,
         _components=SimpleNamespace(consumer=consumer),
         _ctx=SimpleNamespace(config=SimpleNamespace(settings=SimpleNamespace(flush=True))),
-        _session_lost_error=lambda: None,
         _log_impl=MagicMock(),
     )
 
     assert Run.log(run, {"loss": 1.0}) is None  # type: ignore[arg-type]
     consumer.flush.assert_called_once()
-
-
-def test_run_log_ignores_lost_session():
-    consumer = MagicMock()
-    log_impl = MagicMock()
-    run = SimpleNamespace(
-        _api_lock=threading.RLock(),
-        _init_pid=fork.current_pid(),
-        alive=True,
-        _components=SimpleNamespace(consumer=consumer),
-        _ctx=SimpleNamespace(config=SimpleNamespace(settings=SimpleNamespace(flush=True))),
-        _session_lost_error=lambda: CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone"),
-        _log_impl=log_impl,
-    )
-
-    assert Run.log(run, {"loss": 1.0}) is None  # type: ignore[arg-type]
-    log_impl.assert_not_called()
-    consumer.flush.assert_not_called()
 
 
 def test_flush_wraps_consumer_base_exception(make_retry_consumer):
