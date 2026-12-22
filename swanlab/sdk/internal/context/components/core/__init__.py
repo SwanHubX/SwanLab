@@ -113,5 +113,6 @@ def create_core(ctx: "RunContext", backend: Optional[CoreBackend] = None) -> Cor
         binary=resolved.binary,
         detach=detach,
         idle_timeout=ctx.config.settings.core.idle_timeout,
+        online_start_timeout=ctx.config.settings.core.online_start_timeout if mode == "online" else None,
         log_dir=log_dir,
     )

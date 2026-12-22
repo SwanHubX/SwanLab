@@ -412,3 +412,59 @@ def test_explicit_login_outage_then_init_recovers_online(
         set_global_settings(Settings())
 
     assert_no_owned_core_process()
+
+
+@pytest.mark.parametrize("route", ["/login/api_key", "/experiment"])
+def test_online_start_timeout_falls_back_before_slow_response(
+    route, monkeypatch, tmp_path, require_core_binary, start_mock_cloud
+):
+    """A slow upstream must not consume the full default retry/RPC window."""
+    from swanlab.sdk.internal.pkg.client.session import request_retries_ctx
+
+    if py_client.exists():
+        py_client.reset()
+    with start_mock_cloud() as cloud:
+        handler = cloud.server.RequestHandlerClass
+        post = handler.do_POST
+        release = threading.Event()
+        attempts = []
+
+        def delayed(self):
+            if self.path.endswith(route):
+                attempts.append(self.path)
+                release.wait(6)
+                return
+            post(self)
+
+        monkeypatch.setattr(handler, "do_POST", delayed)
+        settings = _base_settings(
+            cloud.url, tmp_path / "logs", extra={"core": {"detach": False, "online_start_timeout": 1}}
+        )
+        before = time.monotonic()
+        try:
+            with swanlab.init(
+                mode="online", project="budget", parallel="shared", id="writer", settings=settings
+            ) as run:
+                assert time.monotonic() - before < 5
+                assert run.mode == "offline"
+                assert len(attempts) == 1
+                assert request_retries_ctx.get() is None
+                run.log({"loss": 1}, step=1)
+        finally:
+            release.set()
+        assert any(path.stat().st_size for path in tmp_path.rglob("*.swanlab"))
+
+
+@pytest.mark.parametrize("policy", ["disabled", "raise"])
+def test_online_budget_preserves_failure_policy(policy, tmp_path, require_core_binary, start_mock_cloud):
+    if py_client.exists():
+        py_client.reset()
+    with start_mock_cloud(login_status=503) as cloud:
+        settings = _base_settings(cloud.url, tmp_path / "logs", extra={"core": {"online_start_timeout": 2}})
+        kwargs = dict(project="budget", mode="online", on_online_error=policy, settings=settings)
+        if policy == "raise":
+            with pytest.raises(AuthenticationError):
+                swanlab.init(**kwargs)
+        else:
+            with swanlab.init(**kwargs) as run:
+                assert run.mode == "disabled"

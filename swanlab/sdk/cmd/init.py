@@ -42,6 +42,7 @@ from swanlab.sdk.internal.core_python import client
 from swanlab.sdk.internal.core_python.store import DataStoreReader
 from swanlab.sdk.internal.pkg import adapter, console, fork, fs, helper, safe
 from swanlab.sdk.internal.pkg.client import is_login_auth_error, is_recoverable_login_error, is_transient_login_error
+from swanlab.sdk.internal.pkg.client.session import request_retries_ctx
 from swanlab.sdk.typings.cmd import ConfigLike
 from swanlab.sdk.typings.context import CallbacksType
 from swanlab.utils.experiment import generate_color, generate_id, generate_name
@@ -1002,14 +1003,22 @@ def _ensure_online_client_or_fallback(
         if not client.exists():
             assert run_settings.api_key, "API key is required."
             assert run_settings.api_host, "API host is required."
-            login_raw(
-                api_key=run_settings.api_key,
-                host=run_settings.api_host,
-                save=False,
-                animation=False,
-                print_welcome=False,
-                quiet_transient=run_settings.on_online_error != "raise",
-            )
+            budget = run_settings.core.online_start_timeout if backend and backend.impl == "go" else None
+            # Bound only this login. Normal client refresh and explicit login keep their retry policy.
+            token = request_retries_ctx.set(0) if budget is not None else None
+            try:
+                login_raw(
+                    api_key=run_settings.api_key,
+                    host=run_settings.api_host,
+                    save=False,
+                    animation=False,
+                    print_welcome=False,
+                    quiet_transient=run_settings.on_online_error != "raise",
+                    **({"timeout": min(10, budget)} if budget is not None else {}),
+                )
+            finally:
+                if token is not None:
+                    request_retries_ctx.reset(token)
         assert client.exists(), "No client found, please login first."
     except Exception as e:
         is_auth = is_login_auth_error(e)
