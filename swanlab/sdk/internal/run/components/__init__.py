@@ -140,6 +140,7 @@ def _factory_consumer(
     if ctx.config.settings.mode == "disabled":
         return NullConsumer(ctx, e.queue)
     record_batch = ctx.config.settings.core.record_batch
+    consumer_settings = ctx.config.settings.consumer
     batch_size = min(DEFAULT_RECORD_BATCH, record_batch)
     rpc_batch_size = min(DEFAULT_RPC_BATCH, record_batch)
     consumer = BackgroundConsumer(
@@ -148,6 +149,8 @@ def _factory_consumer(
         batch_size=batch_size,
         rpc_batch_size=rpc_batch_size,
         stop_timeout=DEFAULT_STOP_FLUSH_TIMEOUT,
+        max_buffered_records=consumer_settings.max_buffered_records,
+        max_buffered_bytes=consumer_settings.max_buffered_bytes,
     )
     if isinstance(e, RunEmitter):
         e.set_consumer_guard(lambda: consumer.accepting_events)

@@ -13,7 +13,12 @@ from swanlab.sdk.internal.run.components import _factory_consumer
 from swanlab.sdk.internal.run.components.consumer import BackgroundConsumer
 
 
-def _make_consumer(record_batch: int) -> BackgroundConsumer:
+def _make_consumer(
+    record_batch: int,
+    *,
+    max_buffered_records: int = 1_000_000,
+    max_buffered_bytes: int = 512 << 20,
+) -> BackgroundConsumer:
     ctx = SimpleNamespace(
         core=MagicMock(),
         callbacker=MagicMock(),
@@ -21,6 +26,10 @@ def _make_consumer(record_batch: int) -> BackgroundConsumer:
             settings=SimpleNamespace(
                 mode="local",
                 core=SimpleNamespace(record_batch=record_batch, skip_store=False, media_max_size=50 * 1024**2),
+                consumer=SimpleNamespace(
+                    max_buffered_records=max_buffered_records,
+                    max_buffered_bytes=max_buffered_bytes,
+                ),
             )
         ),
     )
@@ -40,3 +49,10 @@ def test_batch_size_capped_by_record_batch(record_batch, batch_size, rpc_batch_s
     assert consumer._batch_size == batch_size
     assert consumer._rpc_batch_size == rpc_batch_size
     assert consumer._stop_timeout is None
+
+
+def test_consumer_buffer_settings_passed_through():
+    consumer = _make_consumer(100, max_buffered_records=123, max_buffered_bytes=456)
+
+    assert consumer._max_buffered_records == 123
+    assert consumer._max_buffered_bytes == 456
