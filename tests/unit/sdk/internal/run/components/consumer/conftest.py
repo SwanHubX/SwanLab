@@ -67,7 +67,7 @@ def make_retry_consumer(tmp_path: Path):
         rpc_batch_size: Optional[int] = None,
         stop_timeout: Optional[float] = 0.0,
         sleep: Optional[Callable[[float], None]] = None,
-        max_buffered_records: int = 500_000,
+        max_buffered_records: int = 1_000_000,
         max_buffered_bytes: int = 512 << 20,
     ) -> Tuple[BackgroundConsumer, MagicMock, FakeClock]:
         core = MagicMock()
