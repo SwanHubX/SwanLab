@@ -683,6 +683,18 @@ def _init(
         assert run_settings.project.name, "Project name is required."
         # 在启动任何一次 Core 前固定恢复资格，避免试错过程中产生的文件影响判断
         allow_recover_online = _can_recover_online(backend, run_settings, run_dir)
+        # A fresh shared writer can ask the detached Core for a live peer. Only
+        # the Core can establish whether this specific experiment is bound.
+        try_peer = (
+            not allow_recover_online
+            and backend.impl == "go"
+            and mode == "online"
+            and run_settings.on_online_error == "offline"
+            and run_settings.run.parallel == "shared"
+            and run_settings.core.detach is not False
+            and bool(run_settings.api_key)
+            and not _has_local_run_file(run_dir)
+        )
         recover_online = False
         # 3.1. 前置操作
         # online 模式前置：确保 client 已就绪，连接或认证失败时按策略恢复或降级
@@ -692,7 +704,7 @@ def _init(
                 run_settings,
                 run_id,
                 run_dir,
-                allow_recover_online=allow_recover_online,
+                allow_recover_online=allow_recover_online or try_peer,
                 backend=backend,
             )
             if fallback_mode is not None:
@@ -713,11 +725,19 @@ def _init(
         start_request = _build_start_request(run_settings, run_id, run_dir, recover_online=recover_online)
         try:
             resp = ctx.core.deliver_run_start(start_request)
+            if try_peer and not recover_online and not resp.success and resp.error_kind == CORE_ERROR_KIND_TRANSIENT:
+                recover_online = True
+                resp = _restart_with_recover_online(ctx, run_settings, run_id, run_dir, backend, try_peer=True)
+                should_mkdirs = True
             if not resp.success:
                 is_auth = resp.error_kind == CORE_ERROR_KIND_AUTH
                 if (
                     mode != "online"
-                    or (resp.error_kind != CORE_ERROR_KIND_TRANSIENT and not is_auth)
+                    or (
+                        resp.error_kind != CORE_ERROR_KIND_TRANSIENT
+                        and not is_auth
+                        and not (try_peer and recover_online and _missing_shared_peer(resp))
+                    )
                     or run_settings.on_online_error == "raise"
                 ):
                     _raise_start_failure(resp)
@@ -735,6 +755,8 @@ def _init(
                         ctx, run_settings, run_id, run_dir, mode, auth_error=is_auth, backend=backend
                     )
                     should_mkdirs = mode == "offline"
+            if try_peer and recover_online and mode == "online":
+                console.warning("Shared writer will save records locally while reconnecting to the existing run.")
             path = resp.path or path
             if mode == "online" and not recover_online:
                 assert path, "Initialization path failed when mode=online"
@@ -844,6 +866,9 @@ def _prepare_recover_online(run_settings: Settings, run_id: str, run_dir: Path) 
     if not _has_local_run_file(run_dir):
         _ensure_offline_identity(run_settings, run_id)
     _reset_client_after_fallback()
+    if run_settings.run.parallel == "shared" and not _has_local_run_file(run_dir):
+        console.warning("Online startup failed. Checking for a shared writer in the local Core.")
+        return
     suffix = " (core.skip_store has been disabled)" if skip_store_disabled else ""
     console.warning(
         "🚨 SwanLab online service is currently unavailable; records will be saved locally,"
@@ -859,12 +884,20 @@ def _deliver_start_or_raise(ctx: RunContext, request: DeliverRunStartRequest) ->
     return resp
 
 
+def _missing_shared_peer(resp: DeliverRunStartResponse) -> bool:
+    # Older detached daemons also reject this request with INVALID_ARGUMENT.
+    # Only fall back on the known missing-history response, never mask a local store error.
+    return "recover_online with resume=allow requires an existing local run file" in resp.message
+
+
 def _restart_with_recover_online(
     ctx: RunContext,
     run_settings: Settings,
     run_id: str,
     run_dir: Path,
     backend: CoreBackend,
+    *,
+    try_peer: bool = False,
 ) -> DeliverRunStartResponse:
     """在线启动遇临时故障且可恢复时，携带恢复开关重启 Core。"""
     _prepare_recover_online(run_settings, run_id, run_dir)
@@ -872,7 +905,10 @@ def _restart_with_recover_online(
         ctx.core.abort()
     ctx.core = create_core(ctx, backend=backend)
     ctx.probe = create_probe(core=ctx.core, disabled=False)
-    return _deliver_start_or_raise(ctx, _build_start_request(run_settings, run_id, run_dir, recover_online=True))
+    resp = ctx.core.deliver_run_start(_build_start_request(run_settings, run_id, run_dir, recover_online=True))
+    if not resp.success and not try_peer:
+        _raise_start_failure(resp)
+    return resp
 
 
 def _switch_run_to_fallback(

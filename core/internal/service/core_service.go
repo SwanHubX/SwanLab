@@ -532,6 +532,8 @@ func managerStatus(err error) error {
 		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 	case errors.Is(err, manager.ErrOverloaded):
 		return rpcstatus.Error(rpcstatus.ResourceExhausted, err.Error())
+	case errors.Is(err, manager.ErrSharedWriterUnavailable):
+		return rpcstatus.Error(rpcstatus.Unavailable, err.Error())
 	case errors.Is(err, manager.ErrInvalidSettings), errors.Is(err, manager.ErrInvalidStartRecord),
 		errors.Is(err, manager.ErrInvalidFinishRecord), errors.Is(err, manager.ErrInvalidRecord),
 		errors.Is(err, manager.ErrRequestTooLarge):

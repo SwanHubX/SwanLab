@@ -194,7 +194,7 @@ func (c *Client) CreateOrResumeExperiment(
 	}
 	if experiment.CreatedAt == "" {
 		// 旧后端 POST 响应未携带 createdAt，回退到查询接口。
-		existing, getErr := c.getExperiment(ctx, params.Username, params.Project, experiment.CUID)
+		existing, getErr := c.GetExperiment(ctx, params.Username, params.Project, experiment.CUID)
 		if getErr != nil {
 			return nil, false, getErr
 		}
@@ -208,8 +208,8 @@ func (c *Client) CreateOrResumeExperiment(
 	return &experiment, false, nil
 }
 
-// getExperiment 按 run_id 查询实验。
-func (c *Client) getExperiment(ctx context.Context, username, project, runID string) (*Experiment, error) {
+// GetExperiment 按 run_id 查询实验。
+func (c *Client) GetExperiment(ctx context.Context, username, project, runID string) (*Experiment, error) {
 	path := projectPath(username, project) + "/runs/" + pathSegment(runID)
 	res, err := c.http.Do(ctx, client.Request{Method: http.MethodGet, Path: path})
 	if err != nil {

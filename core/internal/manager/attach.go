@@ -61,6 +61,7 @@ func (t attachTiming) withDefaults() attachTiming {
 
 // attachParams 保存后台创建云端实验和上传资源所需的参数。
 type attachParams struct {
+	peer       *sharedBinding
 	factory    *client.Factory
 	start      *runv1.StartRecord
 	resumeMode api.ResumeMode
@@ -208,6 +209,21 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 	}
 	apiClient := api.New(httpClient)
 
+	if peer := params.peer; peer != nil {
+		// Only read the bound experiment. Never create a replacement during recovery.
+		experiment, lookupErr := apiClient.GetExperiment(attemptCtx, peer.workspace, peer.project, s.cfg.RunID)
+		if lookupErr != nil {
+			return fmt.Errorf("attach: verify shared experiment: %w", lookupErr)
+		}
+		if experiment.CUID != peer.experimentID {
+			return fmt.Errorf("%w: shared experiment identity changed", client.ErrInvalidResponse)
+		}
+		return s.attachBound(ctx, cloudAttachParams{
+			http: httpClient, api: apiClient, workspace: peer.workspace, project: peer.project,
+			projectID: peer.projectID, projectVersion: peer.projectVersion, experimentID: peer.experimentID,
+		}, peer.path)
+	}
+
 	project, err := apiClient.GetOrCreateProject(
 		attemptCtx,
 		params.start.GetWorkspace(),
@@ -260,19 +276,17 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 		)
 	}
 
+	return s.attachBound(ctx, cloudAttachParams{
+		http: httpClient, api: apiClient, workspace: workspace, project: projectName,
+		projectID: project.CUID, projectVersion: int32(project.Version), experimentID: experiment.CUID,
+	}, project.Path+"/"+firstNonEmpty(experiment.Slug, experiment.CUID))
+}
+
+func (s *Session) attachBound(ctx context.Context, target cloudAttachParams, cloudPath string) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-
-	res, err := s.buildCloudResources(cloudAttachParams{
-		http:           httpClient,
-		api:            apiClient,
-		workspace:      workspace,
-		project:        projectName,
-		projectID:      project.CUID,
-		projectVersion: int32(project.Version),
-		experimentID:   experiment.CUID,
-	})
+	res, err := s.buildCloudResources(target)
 	if err != nil {
 		return fmt.Errorf("attach: build resources: %w", err)
 	}
@@ -297,11 +311,11 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 		stopped = true
 	case state == RunStateRunning, state == RunStateDraining, state == RunStateFailed:
 		s.run.SetOnlineParams(runctx.OnlineParams{
-			Username:       workspace,
-			Project:        projectName,
-			ProjectID:      project.CUID,
-			ProjectVersion: int32(project.Version),
-			ExperimentID:   experiment.CUID,
+			Username:       target.workspace,
+			Project:        target.project,
+			ProjectID:      target.projectID,
+			ProjectVersion: target.projectVersion,
+			ExperimentID:   target.experimentID,
 		})
 		s.setCloudResources(res)
 		if state == RunStateRunning {
@@ -317,14 +331,13 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 		return errAttachStopped
 	}
 
-	cloudPath := project.Path + "/" + firstNonEmpty(experiment.Slug, experiment.CUID)
 	res.heartbeat.Start(s.ctx)
 	s.markCloudAttached(cloudPath)
 	if startedBackfill {
 		s.backfill.Wake()
 	}
 	s.wakeHealth()
-	console.Infof("cloud attach succeeded: experiment=%s path=%s", experiment.CUID, cloudPath)
+	console.Infof("cloud attach succeeded: experiment=%s path=%s", target.experimentID, cloudPath)
 	return nil
 }
 

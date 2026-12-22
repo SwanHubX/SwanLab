@@ -228,6 +228,11 @@ func (m *Manager) DeliverRunStart(
 	s.ctx, s.cancel = context.WithCancel(context.Background())
 	s.cfg = cfg
 	s.run = run
+	s.binding = &sharedBinding{
+		requestedWorkspace: rec.GetWorkspace(), workspace: boot.workspace, project: boot.project,
+		projectID: boot.projectID, projectVersion: boot.projectVer, experimentID: boot.experiment.CUID,
+		name: boot.experiment.Name, color: boot.color, path: boot.path,
+	}
 	s.metrics = boot.resumeRes.Metrics
 	s.counter = counter.New(startCounter)
 	s.epoch = counter.New(boot.resumeRes.ConsoleEpoch)
@@ -324,7 +329,15 @@ func (m *Manager) deliverRecoverStart(
 	resumeMode api.ResumeMode,
 	local *metrics.RebuildResult,
 ) (*StartResult, error) {
-	if resumeMode != api.ResumeNever && (local == nil || local.Records == 0) {
+	var peer *sharedBinding
+	var snapshot *metrics.ResumeResult
+	if resumeMode == api.ResumeAllow && local == nil && !cfg.SkipStore {
+		peer, snapshot = m.sharedSnapshot(cfg, rec)
+		if peer == nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidStartRecord, ErrSharedWriterUnavailable)
+		}
+	}
+	if peer == nil && resumeMode != api.ResumeNever && (local == nil || local.Records == 0) {
 		return nil, fmt.Errorf("%w: recover_online with resume=%s requires an existing local run file",
 			ErrInvalidStartRecord, resumeMode)
 	}
@@ -344,10 +357,19 @@ func (m *Manager) deliverRecoverStart(
 
 	serverProbe := probe.Site(cfg.APIHost, probe.ServerPath)
 	houseProbe := probe.Site(cfg.APIHost, probe.HousePath)
-	serverOK, houseOK := probe.Startup(ctx, serverProbe, houseProbe)
+	// The peer already registered this site. Don't repeat blocking probes during fallback.
+	serverOK, houseOK := true, true
+	if peer == nil {
+		serverOK, houseOK = probe.Startup(ctx, serverProbe, houseProbe)
+	}
 	healthOpts := buildHealthOpts(cfg, serverProbe, houseProbe, !serverOK, serverOK && !houseOK)
 
 	s, globalStep, globalSystemStep, newExperiment := newRunSession(cfg, run, local)
+	if peer != nil {
+		s.metrics = snapshot.Metrics
+		s.epoch = counter.New(snapshot.ConsoleEpoch)
+		globalStep, globalSystemStep, newExperiment = snapshot.GlobalStep, snapshot.GlobalSystemStep, false
+	}
 	s.initDeferredAttach()
 
 	if err = s.open(sessionInit{
@@ -362,6 +384,10 @@ func (m *Manager) deliverRecoverStart(
 	}
 
 	start := proto.Clone(rec).(*runv1.StartRecord)
+	if peer != nil {
+		start.Workspace, start.Project = peer.workspace, peer.project
+		start.Name, start.Color = peer.name, peer.color
+	}
 	if local != nil && local.Start != nil {
 		// 本地已有未完成的 StartRecord 时优先使用它的名称和颜色，保证恢复前后一致。
 		if local.Start.GetName() != "" {
@@ -378,6 +404,7 @@ func (m *Manager) deliverRecoverStart(
 		return nil, err
 	}
 	s.startAttach(attachParams{
+		peer:       peer,
 		factory:    m.factory,
 		start:      proto.Clone(start).(*runv1.StartRecord),
 		resumeMode: resumeMode,
