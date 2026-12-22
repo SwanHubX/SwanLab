@@ -101,14 +101,16 @@ class CoreServiceRpc:
             stage=Stage.TEARDOWN,
         )
 
-    def deliver_run_start(self, request: DeliverRunStartRequest) -> DeliverRunStartResponse:
+    def deliver_run_start(
+        self, request: DeliverRunStartRequest, *, timeout: float = RUN_START_TIMEOUT
+    ) -> DeliverRunStartResponse:
         """创建 run session，返回包含非空 session_id 的响应。"""
         response = call_checked(
             self._channel,
             _DELIVER_RUN_START_PATH,
             request,
             DeliverRunStartResponse,
-            timeout=RUN_START_TIMEOUT,
+            timeout=timeout,
             stage=Stage.RUN_START,
             reject_reason=ReasonCode.RUN_START_REJECTED,
             default_message="DeliverRunStart rejected",

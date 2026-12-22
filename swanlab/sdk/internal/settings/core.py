@@ -85,6 +85,14 @@ class CoreSettings(BaseModel):
     """
     Consecutive probe successes required to recover the site. ``0`` uses the core default (2).
     """
+    online_start_timeout: Optional[int] = Field(default=None, ge=1, le=30)
+    """
+    Optional foreground network budget in seconds for online Go Core startup.
+    When set, login makes one attempt (at most 10 seconds) and DeliverRunStart
+    gets the remaining budget. Expiry follows on_online_error. This is not a
+    wall-clock limit on DNS, local Core startup, recovery or swanlab.init().
+    Unset preserves normal login retries and the 30 second run-start RPC.
+    """
     detach: Optional[bool] = Field(default=None)
     """
     Run ``swanlab-core`` as a shared detached daemon instead of binding it to this run's process lifetime.

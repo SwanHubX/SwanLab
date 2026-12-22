@@ -6,6 +6,7 @@
 """
 
 import threading
+import time
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, List, Optional, cast
@@ -97,6 +98,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         binary: Optional[Path] = None,
         detach: bool = False,
         idle_timeout: float = DETACH_IDLE_TIMEOUT,
+        online_start_timeout: Optional[int] = None,
         log_dir: Optional[Path] = None,
     ) -> None:
         CoreProtocol.__init__(self, mode)
@@ -104,6 +106,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
             raise ValueError("idle_timeout must be non-negative")
         self._init_lifecycle(binary=binary, detach=detach, initial_state=CoreState.NEW)
         self._idle_timeout = idle_timeout
+        # The context constructs CoreGo before the Python login request.
+        self._online_deadline = time.monotonic() + online_start_timeout if online_start_timeout is not None else None
         self._log_dir = Path(log_dir) if log_dir is not None else None
         self._rpc: Optional[CoreServiceRpc] = None
         self._session_id: Optional[str] = None
@@ -138,7 +142,18 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         try:
             rpc = self._connect_and_spinup(binary)
             start_request.supports_session_resume = True
-            response = rpc.deliver_run_start(start_request)
+            if self._online_deadline is None or start_request.core_settings.recover_online:
+                response = rpc.deliver_run_start(start_request)
+            else:
+                remaining = self._online_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise CoreGoError(
+                        Stage.RUN_START,
+                        ReasonCode.DEADLINE_EXCEEDED,
+                        "Online startup budget exhausted before DeliverRunStart",
+                        status_name="DEADLINE_EXCEEDED",
+                    )
+                response = rpc.deliver_run_start(start_request, timeout=remaining)
 
             with self._lock:
                 if self._state is not CoreState.STARTING:
