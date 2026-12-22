@@ -160,8 +160,7 @@ def test_upsert_retries_once_after_successful_session_recovery(monkeypatch):
             epoch: int = 0,
             batch_id: Optional[str] = None,
         ) -> None:
-            _ = (epoch, batch_id)
-            self.calls.append((scalars, session_id))
+            self.calls.append((scalars, session_id, epoch, batch_id))
             if self.fail:
                 self.fail = False
                 raise CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost")
@@ -169,8 +168,11 @@ def test_upsert_retries_once_after_successful_session_recovery(monkeypatch):
     rpc = FlakyRpc()
     core = _running_core(rpc)
     core._resume_token = "resume-token"  # noqa: SLF001
+    core._session_epoch = 3  # noqa: SLF001
 
-    def recover(_epoch: int) -> bool:
+    def recover(failed_epoch: int) -> bool:
+        assert failed_epoch == 3
+        core._session_epoch = failed_epoch + 1  # noqa: SLF001
         return True
 
     monkeypatch.setattr(core, "_recover_session", recover)
@@ -178,6 +180,11 @@ def test_upsert_retries_once_after_successful_session_recovery(monkeypatch):
     core.upsert_scalars([ScalarRecord(key="loss", step=1)])
 
     assert len(rpc.calls) == 2
+    first, second = rpc.calls
+    assert (first[1], first[2]) == ("session-1", 3)
+    assert (second[1], second[2]) == ("session-1", 4)
+    assert isinstance(first[3], str) and first[3]
+    assert second[3] == first[3]
     assert core._session_lost is False  # noqa: SLF001
     assert core.last_error is None
     assert warnings == []
@@ -201,8 +208,7 @@ def test_upsert_does_not_mark_session_lost_when_recovery_succeeds(monkeypatch):
             epoch: int = 0,
             batch_id: Optional[str] = None,
         ) -> None:
-            _ = (epoch, batch_id)
-            self.calls.append((scalars, session_id))
+            self.calls.append((scalars, session_id, epoch, batch_id))
             if self.fail:
                 self.fail = False
                 raise CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "stale session")
@@ -210,9 +216,11 @@ def test_upsert_does_not_mark_session_lost_when_recovery_succeeds(monkeypatch):
     rpc = SessionNotFoundThenOkRpc()
     core = _running_core(rpc)
     core._resume_token = "resume-token"  # noqa: SLF001
+    core._session_epoch = 3  # noqa: SLF001
 
-    def recover(_epoch: int) -> bool:
-        core._session_epoch += 1  # noqa: SLF001
+    def recover(failed_epoch: int) -> bool:
+        assert failed_epoch == 3
+        core._session_epoch = failed_epoch + 1  # noqa: SLF001
         return True
 
     monkeypatch.setattr(core, "_recover_session", recover)
@@ -220,6 +228,11 @@ def test_upsert_does_not_mark_session_lost_when_recovery_succeeds(monkeypatch):
     core.upsert_scalars([ScalarRecord(key="loss", step=1)])
 
     assert len(rpc.calls) == 2
+    first, second = rpc.calls
+    assert (first[1], first[2]) == ("session-1", 3)
+    assert (second[1], second[2]) == ("session-1", 4)
+    assert isinstance(first[3], str) and first[3]
+    assert second[3] == first[3]
     assert core._session_lost is False  # noqa: SLF001
     assert core.last_error is None
     assert warnings == []
