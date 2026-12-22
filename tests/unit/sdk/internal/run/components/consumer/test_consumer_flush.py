@@ -8,6 +8,8 @@ import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from swanlab.sdk.internal.bus.events import MetricLogEvent
+from swanlab.sdk.internal.core_go.config import CoreGoError, ReasonCode, Stage
+from swanlab.sdk.internal.pkg import console as pkg_console
 from swanlab.sdk.internal.pkg import fork
 from swanlab.sdk.internal.run import Run
 from swanlab.sdk.protocol import CoreProtocolError
@@ -69,6 +71,36 @@ def test_flush_raises_when_consumer_not_running(make_retry_consumer):
     consumer, _, _ = make_retry_consumer()
     with pytest.raises(RuntimeError, match="not running"):
         consumer.flush()
+
+
+def test_flush_raises_when_session_lost(make_retry_consumer):
+    consumer, core, _ = make_retry_consumer()
+    lost = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
+    core.upsert_scalars.side_effect = lost
+    consumer.start()
+    try:
+        consumer._queue.put(_metric_event())
+        with pytest.raises(CoreGoError) as exc_info:
+            consumer.flush()
+        assert exc_info.value is lost
+    finally:
+        consumer.stop()
+        consumer.join()
+
+
+def test_flush_returns_after_deterministic_rejection(monkeypatch, make_retry_consumer):
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: None)
+    consumer, core, _ = make_retry_consumer()
+    core.upsert_scalars.side_effect = CoreProtocolError("bad record", retryable=False)
+    consumer.start()
+    try:
+        consumer._queue.put(_metric_event())
+        consumer.flush()
+        assert core.upsert_scalars.call_count == 1
+        assert consumer._scalar_batch == []
+    finally:
+        consumer.stop()
+        consumer.join()
 
 
 def test_run_log_flush_uses_settings_and_override():

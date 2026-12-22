@@ -494,7 +494,10 @@ class BackgroundConsumer(ConsumerProtocol):
                     break
                 before = self._batch_len
                 self._flush()
-                if self._batch_empty or self._fatal_error is not None:
+                if self._fatal_error is not None:
+                    request.error = self._fatal_error
+                    break
+                if self._batch_empty:
                     break
                 if self._retry_at is None:
                     # 确定性失败会丢弃失败分片并推进剩余分片；无进展时避免死循环。
@@ -505,6 +508,8 @@ class BackgroundConsumer(ConsumerProtocol):
                 wait_for = max(0.0, self._retry_at - self._clock())
                 if wait_for > 0:
                     self._sleep(wait_for)
+        except BaseException as exc:
+            request.error = exc
         finally:
             request.done.set()
 

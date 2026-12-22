@@ -403,9 +403,11 @@ def log(data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[boo
     :param data: Dictionary of metric names and values to log.
     :param step: Optional step number. If not provided, auto-increments.
     :param flush: Whether to block until all events queued before this call are consumed and
-        accepted by Core. If None (default), uses ``settings.flush``. Retryable Core errors are
-        retried with backoff, so this may block until Core recovers.
-    :raises RuntimeError: If called without an active run.
+        submitted to Core. If None (default), uses ``settings.flush``. Retryable Core errors are
+        retried with backoff; deterministic rejections follow the existing drop-with-warning
+        behavior, while terminal errors such as session loss are raised.
+    :raises RuntimeError: If called without an active run or the background consumer is not running.
+    :raises BaseException: The terminal Core error if flushing encounters session loss.
 
     Examples:
 

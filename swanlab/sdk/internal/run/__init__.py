@@ -596,8 +596,9 @@ class Run:
         :param step: Optional step index. If None, the step is auto-incremented.
 
         :param flush: Whether to block until all events queued before this call are consumed and
-            accepted by Core. If None (default), uses ``settings.flush``. Retryable Core errors are
-            retried with backoff, so this may block until Core recovers.
+            submitted to Core. If None (default), uses ``settings.flush``. Retryable Core errors are
+            retried with backoff; deterministic rejections follow the existing drop-with-warning
+            behavior, while terminal errors such as session loss are raised.
         """
         fatal = self._session_lost_error()
         if fatal is not None:
