@@ -47,6 +47,23 @@ def test_flush_setting(monkeypatch):
     assert Settings().flush is False
 
 
+def test_consumer_buffer_settings(monkeypatch):
+    monkeypatch.delenv("SWANLAB_RUN_MAX_BUFFERED_RECORDS", raising=False)
+    monkeypatch.delenv("SWANLAB_RUN_MAX_BUFFERED_BYTES", raising=False)
+    settings = Settings()
+    assert settings.run.max_buffered_records == 1_000_000
+    assert settings.run.max_buffered_bytes == 512 * 1024 * 1024
+
+    monkeypatch.setenv("SWANLAB_RUN_MAX_BUFFERED_RECORDS", "12345")
+    monkeypatch.setenv("SWANLAB_RUN_MAX_BUFFERED_BYTES", "2048")
+    settings = Settings()
+    assert settings.run.max_buffered_records == 12_345
+    assert settings.run.max_buffered_bytes == 2048
+
+    with pytest.raises(ValidationError):
+        Settings(run=Settings.Run(max_buffered_records=0))
+
+
 def test_priority_yaml_over_env(tmp_path, monkeypatch):
     """测试优先级：本地 YAML > 环境变量"""
 
