@@ -599,7 +599,7 @@ class Run:
         :param flush: Whether to block until all events queued before this call are consumed and
             submitted to Core. If None (default), uses ``settings.flush``. Retryable Core errors are
             retried with backoff; deterministic rejections follow the existing drop-with-warning
-            behavior. Flush failures never raise from ``log()``.
+            behavior. Flush failures and a lost Core session never raise from ``log()``.
         """
         if self._session_lost_error() is not None:
             return
