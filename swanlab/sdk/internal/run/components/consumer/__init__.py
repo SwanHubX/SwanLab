@@ -49,7 +49,7 @@ DEFAULT_RPC_BATCH: int = 2_000
 DEFAULT_STOP_FLUSH_TIMEOUT: Optional[float] = None
 # 重试期间允许在内存中滞留的最大记录数与 protobuf 字节数
 DEFAULT_MAX_BUFFERED_RECORDS: int = 500_000
-DEFAULT_MAX_BUFFERED_BYTES: int = 128 << 20
+DEFAULT_MAX_BUFFERED_BYTES: int = 512 << 20
 # 可重试失败的退避：base 起翻倍，封顶 max；失败期间不阻塞事件循环。
 DEFAULT_RETRY_BASE_DELAY: float = 0.1
 DEFAULT_RETRY_MAX_DELAY: float = 2.0
