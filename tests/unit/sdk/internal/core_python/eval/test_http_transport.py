@@ -768,6 +768,74 @@ def test_recovery_hint_is_appended_once_and_keeps_structured_diagnostics():
     assert unknown.retryable is True and unknown.next_action == "retry"
 
 
+class _NonJsonResponse:
+    """2xx 但响应体不是 JSON（网关/反代 HTML 页等）。"""
+
+    def __init__(self, status_code=200):
+        self.status_code = status_code
+        self.url = "http://fake.test/request"
+
+    def json(self):
+        raise ValueError("not json")
+
+
+def test_2xx_non_json_is_outcome_unknown_and_retryable():
+    """2xx 不是确认：没有可解析的 JSON 对象时不能当作 ack，记录必须保留、按结果未知重放。"""
+    calls = (
+        lambda t: t.create(create_payload()),
+        lambda t: t.log_sample(sample_payload()),
+        lambda t: t.finish(finish_payload(revision=1)),
+    )
+    for call in calls:
+        session = FakeSession([_NonJsonResponse(200)])
+        with pytest.raises(EvalServerRejection) as excinfo:
+            call(transport(session))
+        assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN
+        assert excinfo.value.retryable is True
+        assert excinfo.value.next_action == "retry"
+        assert "not a JSON object" in str(excinfo.value)
+        assert "retry flush() later" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("body", ["ok", [], 3])
+def test_2xx_json_that_is_not_an_object_is_not_an_ack(body):
+    session = FakeSession([FakeResponse(200, body)])
+    with pytest.raises(EvalServerRejection) as excinfo:
+        transport(session).finish(finish_payload(revision=1))
+    assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN
+    assert excinfo.value.retryable is True
+
+
+def test_2xx_non_json_keeps_the_queued_records_and_local_state(tmp_path):
+    """端到端队列语义：200 HTML 不是 ack——flush() 抛可重试的 OUTCOME_UNKNOWN，三条记录原样保留。"""
+    from swanlab.sdk.internal.core_python.eval import EvalRun
+
+    session = FakeSession([_NonJsonResponse(200), _NonJsonResponse(200), _NonJsonResponse(200)])
+    run = EvalRun(
+        run_id="r",
+        step=1,
+        dataset="d",
+        dataset_version="v1",
+        scoring_rule="r@v1",
+        metric="acc",
+        manifest_digest="a" * 64,
+        project_id="p1",
+        state_dir=tmp_path,
+        transport=transport(session),
+    )
+    run.log_sample(sample_id="q1", value=1.0, judged="correct")
+    run.finish()
+    assert run.pending == 3
+
+    with pytest.raises(EvalServerRejection) as excinfo:
+        run.flush()
+    assert excinfo.value.code is EvalErrorCode.OUTCOME_UNKNOWN
+    assert excinfo.value.retryable is True
+    assert run.pending == 3
+    assert [r.kind for r in run._queue.pending()] == ["create", "sample", "finish"]
+    assert len(session.calls) == 1  # 第一条就没得到确认，后面的记录没有发出去
+
+
 # --------------------------------------------------------------------------- client mode
 
 

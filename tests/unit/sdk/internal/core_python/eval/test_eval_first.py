@@ -733,6 +733,70 @@ class TestTruncatedQueueFile:
             queue.pending()
 
 
+class TestQueueTailRepair:
+    """崩溃留下的尾行必须在下一次入队前修好，否则新记录会接在残行后面把整个队列变成坏 JSON。"""
+
+    def _queue(self, tmp_path):
+        return EvalQueue(tmp_path, "5" * 32)
+
+    def test_truncated_tail_is_dropped_before_the_next_enqueue(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.enqueue("create", 0, {"a": 1})
+        queue.enqueue("sample", 1, {"a": 2})
+        raw = queue.path.read_bytes()
+        queue.path.write_bytes(raw[:-5])  # 最后一行被截断，且没有换行
+        assert [r.revision for r in queue.pending()] == [0]
+
+        queue.enqueue("sample", 2, {"a": 3})
+        assert [(r.kind, r.revision) for r in queue.pending()] == [("create", 0), ("sample", 2)]
+
+    def test_valid_tail_without_newline_is_fenced_before_the_next_enqueue(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.enqueue("create", 0, {"a": 1})
+        queue.enqueue("sample", 1, {"a": 2})
+        queue.path.write_bytes(queue.path.read_bytes().rstrip(b"\n"))
+        assert [r.revision for r in queue.pending()] == [0, 1]
+
+        queue.enqueue("sample", 2, {"a": 3})
+        assert [r.revision for r in queue.pending()] == [0, 1, 2]
+
+    def test_truncated_multibyte_utf8_tail_is_tolerated_and_repaired(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.enqueue("create", 0, {"a": 1})
+        queue.enqueue("sample", 1, {"output": "中文输出"})
+        raw = queue.path.read_bytes()
+        cut = raw.rindex("中".encode("utf-8")) + 1  # 截在多字节字符中间
+        queue.path.write_bytes(raw[:cut])
+        assert [r.revision for r in queue.pending()] == [0]
+
+        queue.enqueue("sample", 2, {"a": 2})
+        assert [r.revision for r in queue.pending()] == [0, 2]
+
+
+class TestQueueStrictJson:
+    """NaN/Infinity 不是标准 JSON，写进队列后 requests 序列化会抛错、被 flush 当成网络失败吞掉。"""
+
+    def _queue(self, tmp_path):
+        return EvalQueue(tmp_path, "6" * 32)
+
+    def test_non_finite_payload_is_rejected_before_writing(self, tmp_path):
+        queue = self._queue(tmp_path)
+        with pytest.raises(ValueError):
+            queue.enqueue("sample", 1, {"value": float("nan")})
+        with pytest.raises(ValueError):
+            queue.enqueue("sample", 1, {"value": float("inf")})
+        assert not queue.path.exists()
+        assert queue.pending() == []
+
+    def test_non_finite_constant_in_an_existing_queue_file_is_reported(self, tmp_path):
+        queue = self._queue(tmp_path)
+        queue.path.write_text(
+            '{"kind":"sample","eval_id":"' + "6" * 32 + '","revision":1,"value":NaN}\n', encoding="utf-8"
+        )
+        with pytest.raises(ValueError, match="non-finite"):
+            queue.pending()
+
+
 class TestSampleShapeRules:
     """两种对称坏形必须在 SDK 侧就被拒绝（Server 侧再拒一次，House 侧统计历史坏形）。"""
 
@@ -782,6 +846,15 @@ class TestSampleShapeRules:
         run = self._run(tmp_path)
         with pytest.raises(TypeError, match="value must be a number"):
             run.log_sample(sample_id="q_1", value="0.5")  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    def test_rejects_non_finite_value_before_queueing(self, tmp_path, bad):
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="finite"):
+            run.log_sample(sample_id="q_1", value=bad, judged="correct")
+        # 只留下初始 create；坏样本没有入队，也没有占用 sample_id
+        assert [r.kind for r in run._queue.pending()] == ["create"]
+        assert run.log_sample(sample_id="q_1", value=0.5, judged="correct") == 1
 
 
 class TestStaleRevisionRecovery:
@@ -833,6 +906,28 @@ class TestStaleRevisionRecovery:
         run.resync_revision(7, drop_stale=False)
         assert run.stale_dropped == 0
         assert len([r for r in run._queue.pending() if r.kind == "sample"]) == 1
+
+    def test_resync_drops_staged_media_of_stale_samples(self, tmp_path):
+        """被 STALE_REVISION 清掉的样本记录也要释放暂存媒体（与 _drop_closed_revisions 一致）。"""
+        import struct
+
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + struct.pack(">I", 13)
+            + b"IHDR"
+            + struct.pack(">IIBBBBB", 32, 16, 8, 2, 0, 0, 0)
+            + b"\x00\x00\x00\x00"
+        )
+        run = self._run(tmp_path)
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct", media={"input": [png]})
+        staged = list((tmp_path / "media" / run.eval_id).glob("*"))
+        assert len(staged) == 1
+
+        run.resync_revision(2)
+
+        assert list((tmp_path / "media" / run.eval_id).glob("*")) == []
+        # 新修订可以重新上报同一题
+        assert run.log_sample(sample_id="q_1", value=0.5, judged="correct") == 3
 
 
 class TestFinishRevisionIsNeverBehind:
@@ -907,6 +1002,17 @@ class TestFreeTextLimitRejectsInsteadOfTruncating:
     def test_exactly_at_the_limit_is_accepted(self, tmp_path):
         run = self._run(tmp_path)
         assert run.log_sample(sample_id="q_1", value=0.5, judged="correct", output="x" * 4096) == 1
+
+    def test_limit_is_utf8_bytes_like_house(self, tmp_path):
+        """House 的 tooLong 按 Go len(string)=UTF-8 字节数限制 4096；SDK 必须在本地同口径拒绝。"""
+        run = self._run(tmp_path)
+        with pytest.raises(ValueError, match="UTF-8 bytes"):
+            run.log_sample(sample_id="q_1", value=0.5, judged="correct", output="测" * 4096)
+        assert [r.kind for r in run._queue.pending()] == ["create"]  # 没有入队
+        # 1365 个汉字 = 4095 字节（恰好在上限内）；1366 个 = 4098 字节（超限）
+        assert run.log_sample(sample_id="q_2", value=0.5, judged="correct", output="测" * 1365) == 1
+        with pytest.raises(ValueError, match="OUTPUT_TOO_LONG"):
+            run.log_sample(sample_id="q_3", value=0.5, judged="correct", reason="测" * 1366)
 
 
 class TestFinishSealsTheRevisionCarryingTheData:

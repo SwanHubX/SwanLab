@@ -34,8 +34,9 @@ from swanlab.exceptions import ApiError
 from .errors import EvalErrorCode, EvalMediaUploadError, EvalServerRejection
 from .media import ALLOWED_MIME_TYPES, MAX_MEDIA_BYTES_BY_MIME, MIME_EXTENSIONS, house_media_payload
 
-#: ``output``/``reason`` 的单字段上限。:meth:`EvalRun.log_sample` 已经在调用点拒绝超长文本；
-#: 这里只是传输层不再裁切的说明位（House 写侧同样会拒绝 ``OUTPUT_TOO_LONG``）。
+#: ``output``/``reason`` 的单字段上限，按 **UTF-8 字节**计（House 的 ``tooLong`` 用 Go
+#: ``len(string)`` 按字节限制 4096）。:meth:`EvalRun.log_sample` 已经在调用点按同一口径拒绝
+#: 超长文本；这里只是传输层不再裁切的说明位（House 写侧同样会拒绝 ``OUTPUT_TOO_LONG``）。
 FREE_TEXT_LIMIT = 4096
 
 
@@ -173,12 +174,27 @@ class HttpEvalTransport:
         )
 
     def _handle(self, response: Any, *, sample_id: Optional[str] = None) -> dict[str, Any]:
-        """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。"""
+        """把非 2xx 响应翻译成 :class:`EvalServerRejection`（或普通错误）。
+
+        2xx 也必须有**可解析的 JSON 对象**才算确认：网关/反代的 HTML 错误页、被改写的响应
+        都可能是 200，但里面没有任何服务端确认。把 ``response.json()`` 失败当成 ``{}`` 会让
+        ``flush()`` 误以为 create/sample/finish 已被接受、把队列记录删掉——不可恢复。
+        这种情况按"结果未知"处理：记录保留，重放同一条（各写路由按幂等设计）。
+        """
         if 200 <= response.status_code < 300:
             try:
-                return response.json() or {}
+                body = response.json()
             except ValueError:
-                return {}
+                body = None
+            if isinstance(body, dict):
+                return body
+            raise EvalServerRejection(
+                EvalErrorCode.OUTCOME_UNKNOWN,
+                message=(
+                    f"eval upload got HTTP {response.status_code} but the response body is not a JSON object; "
+                    "the server did not confirm the outcome, so this record must be replayed"
+                ),
+            )
         try:
             body = response.json() or {}
         except ValueError:
@@ -350,7 +366,9 @@ class HttpEvalTransport:
             raise ValueError(
                 "this evaluation has no manifest_digest: the server requires manifestDigest when creating "
                 "an evaluation. Pass manifest_digest=<64 lowercase hex> to create_eval()/EvalRun — it is the "
-                "content hash of the dataset version and must not be invented."
+                "content hash of the dataset version and must not be invented. For an evaluation created "
+                "without one, resume with the same eval_id and manifest_digest=<64 lowercase hex>; the pending "
+                "create record is updated in place."
             )
         body = {
             "evalId": eval_id,

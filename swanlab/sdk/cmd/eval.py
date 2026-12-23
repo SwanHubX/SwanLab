@@ -82,7 +82,10 @@ def create_eval(
     :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
     :param total_samples: 目标题数（可选）
     :param manifest_digest: 数据集内容摘要（64 位小写 hex）。服务端用它把数据集版本做成内容寻址的
-        实体，**创建时必填**；没有打包流程时不能静默编造一个，所以这里不做默认值
+        实体，**在线创建时必填**；没有打包流程时不能静默编造一个，所以这里不做默认值。省略它
+        只能得到"仅本地"的评测（记录可入队，``flush()`` 会在本地拒绝上传）；之后以同一
+        ``eval_id`` 续传并补上 ``manifest_digest`` 时，这条尚未确认的 create 记录会就地更新，
+        之后即可正常上传。若 create 已带 digest，续传必须给同一个 digest
     :param run: 显式指定 run；省略时使用当前 run
     :param eval_id: 复用既有评测时传入，默认新生成 32 位 hex
     :param project_id: 项目 CUID；省略时取当前 run 的 ``project_id``。samples / finish 直写
@@ -95,6 +98,8 @@ def create_eval(
     **续传与恢复语义**（传 ``eval_id`` 复用既有评测时）：
 
     - 队列里还没确认的记录会按序重放，已登记的 ``(metric, sample_id)`` 会回填进本地查重集合；
+    - create 记录里还没有 ``manifest_digest`` 时，本次续传给出的 digest 会被写回那条记录
+      （内存与队列文件一起更新）；create 已带 digest 时以它为准，给出不同的 digest 会被拒绝；
     - 修订号**只前进**：进程重启后新上报会落到新的修订；
     - 因此**跨进程恢复时，新修订里必须把声明的指标全部报齐**再 ``finish()``——服务端按修订
       校验完整性，只补报缺的那一个指标，新修订里仍然缺其余指标（会得到带缺项的拒绝，而不是静默通过）；

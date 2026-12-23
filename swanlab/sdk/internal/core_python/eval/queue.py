@@ -10,6 +10,11 @@
 
 记录以 JSONL 落盘，每行一个 ``{"kind": ..., "eval_id": ..., "revision": ...}``，kind 取
 ``create``/``sample``/``finish``。摘要由 House 从样本聚合，不再有 summary 记录。
+
+崩溃恢复：进程可能在写某一行的中途被杀，留下**截断的尾行**（也可能正好截在多字节 UTF-8
+字符中间）或少一个换行的完整尾行。``pending()`` 把截断尾行视为不存在、把完整但缺换行的尾行
+照常算一条；``enqueue()`` 在追加前先修复尾行（截掉残行或补上换行），否则下一条记录会接在
+残行后面，把整个队列文件变成再也读不出来的坏 JSON。
 """
 
 from __future__ import annotations
@@ -20,6 +25,28 @@ import pathlib
 from typing import Any, Callable, Iterable, Iterator, Optional, Protocol
 
 KINDS = ("create", "sample", "finish")
+
+#: 解析尾行时"这一行不完整/不可信"的异常集合：截断的 UTF-8、截断的 JSON、缺键或类型不对。
+#: 中间行遇到这些异常照旧抛出——那说明文件被别的东西改过，不能装作没看见。
+_TAIL_ERRORS = (UnicodeDecodeError, ValueError, KeyError, TypeError)
+
+
+def _reject_json_constant(token: str) -> Any:
+    """拒绝 JSON 里的 ``NaN``/``Infinity``/``-Infinity``：标准 JSON 不含它们，House 也不接受。"""
+    raise ValueError(f"queue record contains non-finite number {token!r}; NaN/Infinity cannot be queued")
+
+
+def _decode_record(raw: bytes) -> "QueueRecord":
+    """把一行（不含换行符）解码成记录；任何坏行原样抛错，由调用方决定怎么处置。"""
+    data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+    if not isinstance(data, dict):
+        raise ValueError(f"queue record must be a JSON object, got {type(data).__name__}")
+    return QueueRecord(
+        data["kind"],
+        data["eval_id"],
+        data["revision"],
+        {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
+    )
 
 
 class Replayable(Protocol):
@@ -65,56 +92,97 @@ class EvalQueue:
     def path(self) -> pathlib.Path:
         return self._path
 
+    @staticmethod
+    def _dump(record: QueueRecord) -> str:
+        """严格 JSON：非有限数值直接报错，绝不把 ``NaN``/``Infinity`` 写进队列。"""
+        return json.dumps(record.to_payload(), ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
     def enqueue(self, kind: str, revision: int, payload: dict[str, Any]) -> QueueRecord:
         record = QueueRecord(kind, self._eval_id, revision, payload)
+        # 先序列化再动文件：payload 不合法（例如含 NaN）时不会留下半条记录。
+        line = self._dump(record)
         self._dir.mkdir(parents=True, exist_ok=True)
-        line = json.dumps(record.to_payload(), ensure_ascii=False, separators=(",", ":"))
+        # 上一次进程可能死在写尾行的中途：追加前先修复，否则新记录会接在残行后面。
+        self._repair_tail()
         with open(self._path, "a", encoding="utf-8") as handle:
             handle.write(line + "\n")
             handle.flush()
             os.fsync(handle.fileno())
         return record
 
+    def _repair_tail(self) -> None:
+        """修复崩溃留下的尾行：截断的残行截掉，完整但缺换行的补一个换行。
+
+        只检查文件尾部（从末尾向前找最后一个换行），不重读整个队列——``enqueue()`` 在每
+        上报一条样本时都会调用它。中间的损坏不在这里处理，交给 ``pending()`` 抛错。
+        """
+        try:
+            handle = open(self._path, "r+b")
+        except FileNotFoundError:
+            return
+        with handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            if size == 0:
+                return
+            handle.seek(size - 1)
+            if handle.read(1) == b"\n":
+                return
+            chunk = 65536
+            pos = size
+            tail_start = 0
+            while pos > 0:
+                read_from = max(0, pos - chunk)
+                handle.seek(read_from)
+                block = handle.read(pos - read_from)
+                index = block.rfind(b"\n")
+                if index >= 0:
+                    tail_start = read_from + index + 1
+                    break
+                pos = read_from
+            handle.seek(tail_start)
+            tail = handle.read()
+            try:
+                _decode_record(tail)
+            except _TAIL_ERRORS:
+                # 残行：从未写完的地方截断（它从未被 ack，重放时会重新产生）。
+                handle.truncate(tail_start)
+            else:
+                # 完整记录只是少了换行：补上，免得下一条记录和它粘成一行。
+                handle.seek(0, os.SEEK_END)
+                handle.write(b"\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+
     def pending(self) -> list[QueueRecord]:
         """按写入顺序返回待发送记录。
 
-        容忍**最后一行**被截断（进程在写这一行的中途被杀）：那是没写完的记录，视为不存在，
-        其余记录照常返回。中间行损坏则照旧抛错——那说明文件被别的什么东西改过，不能装作没看见。
+        容忍**最后一行**被截断（进程在写这一行的中途被杀，甚至截在多字节 UTF-8 字符中间）：
+        那是没写完的记录，视为不存在，其余记录照常返回。完整但缺换行的尾行照样算一条。
+        中间行损坏则照旧抛错——那说明文件被别的什么东西改过，不能装作没看见。
         """
         if not self._path.exists():
             return []
-        text = self._path.read_text(encoding="utf-8")
-        complete, _, tail = text.rpartition("\n") if text and not text.endswith("\n") else (text, "", "")
-        lines = complete.splitlines()
+        data = self._path.read_bytes()
+        if not data:
+            return []
+        if data.endswith(b"\n"):
+            lines, tail = data[:-1].split(b"\n"), b""
+        else:
+            index = data.rfind(b"\n")
+            lines, tail = (data[:index].split(b"\n"), data[index + 1 :]) if index >= 0 else ([], data)
         records: list[QueueRecord] = []
         for raw in lines:
             if not raw.strip():
                 continue
-            data = json.loads(raw)
-            records.append(
-                QueueRecord(
-                    data["kind"],
-                    data["eval_id"],
-                    data["revision"],
-                    {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
-                )
-            )
+            records.append(_decode_record(raw))
         if tail.strip():
-            # 未写完的最后一行：解析不了就丢弃（它从未被 ack，重放时会重新产生），
-            # 但能解析就说明只是缺了换行符，照样算一条。
+            # 未写完的最后一行：解析不了（JSON 截断或 UTF-8 截断）就丢弃（它从未被 ack，重放时
+            # 会重新产生），但能解析就说明只是缺了换行符，照样算一条。
             try:
-                data = json.loads(tail)
-            except json.JSONDecodeError:
-                data = None
-            if data is not None:
-                records.append(
-                    QueueRecord(
-                        data["kind"],
-                        data["eval_id"],
-                        data["revision"],
-                        {k: v for k, v in data.items() if k not in ("kind", "eval_id", "revision")},
-                    )
-                )
+                records.append(_decode_record(tail))
+            except _TAIL_ERRORS:
+                pass
         # 只按修订号做**稳定**排序：同一修订内必须保持写入顺序——样本先写、封口 finish 后写，
         # 若在修订内再按 kind 排一次，finish 可能跑到样本前面，"修订已封口"就不再是后缀事实。
         records.sort(key=lambda r: r.revision)
@@ -176,13 +244,14 @@ class EvalQueue:
         return iter(sent)
 
     def _rewrite(self, records: Iterable[QueueRecord]) -> None:
-        if not records:
+        materialized = list(records)
+        if not materialized:
             self._path.unlink(missing_ok=True)
             return
         tmp = self._path.with_suffix(".jsonl.tmp")
         with open(tmp, "w", encoding="utf-8") as handle:
-            for record in records:
-                handle.write(json.dumps(record.to_payload(), ensure_ascii=False, separators=(",", ":")) + "\n")
+            for record in materialized:
+                handle.write(self._dump(record) + "\n")
             # 与 enqueue 保持一致：replace 之后再刷盘是不可靠的，必须在 rename 之前把内容落到磁盘，
             # 否则崩溃后可能看到一个已改名但内容不全的文件（评审记录的 accepted finding）。
             handle.flush()

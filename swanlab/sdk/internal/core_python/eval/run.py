@@ -16,6 +16,7 @@ samples / finish 直连 House）。摘要、计数、覆盖全部由 House 从 s
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any, Optional, Union
 
@@ -149,6 +150,9 @@ class EvalRun:
         # 续传：把队列里还没确认的 (metric, sample_id) 回填进查重集合，否则重启后同一对在本地
         # 能通过、到服务端却撞上同一行键（服务端按 (sampleId, metric) 唯一）。
         pending = self._queue.pending()
+        # create 记录可能在"仅本地"时入队（没有 manifest_digest）：续传补上 digest 时必须同时
+        # 修好那条已入队的 create，否则它会永远以 null 重放、每次都失败。
+        self._reconcile_pending_create(pending)
         self._adopt_queued_samples(pending)
         # 崩溃时未确认的样本记录仍属于那个（还没封口的）修订：续传的新样本要落回同一修订，
         # 否则新样本会开到 N+1，而 finish 封的是另一个号。
@@ -162,6 +166,40 @@ class EvalRun:
         # 创建在服务端本就幂等，但重复入队会让队列里出现两条 create，且掩盖"这是续传"这件事。
         if not self._queue.pending() and self._revisions.last_revision == 0:
             self._queue.enqueue("create", 0, self._create_payload())
+
+    def _reconcile_pending_create(self, pending: list[QueueRecord]) -> None:
+        """让尚未确认的 ``create`` 记录与本次（续传）声明的 ``manifest_digest`` 一致。
+
+        ``create_eval()`` 允许不带 digest 地创建"仅本地"的评测（入队的 create 里是
+        ``manifest_digest: null``，传输层在 ``flush()`` 时拒绝上传）。之后以同一 ``eval_id``
+        续传并补上 digest 时，**必须把这条已入队的 create 改掉**：只改内存里的
+        ``self.manifest_digest`` 不够，队列里那条 null 记录会永远重放、永远在本地被拒，
+        文档写的"续传补齐"路径就变成了死胡同。
+
+        反过来，create 已带 digest 而本次续传没给时，以队列里的为准（它才是服务端即将收到
+        的声明，也是 samples/finish 直写 House 要带的 datasetVersionId）；两边给了不同的
+        digest 则拒绝——数据集版本的内容身份写定时不可改。
+        """
+        for record in pending:
+            if record.kind != "create":
+                continue
+            queued = record.payload.get("manifest_digest")
+            if not isinstance(queued, str) or not queued:
+                queued = None
+            if self.manifest_digest is None:
+                if queued is not None:
+                    self.manifest_digest = queued
+                return
+            if queued is not None and queued != self.manifest_digest:
+                raise ValueError(
+                    f"cannot resume eval {self.eval_id} with manifest_digest {self.manifest_digest!r}: "
+                    f"its pending create record was written with {queued!r}. An evaluation's dataset "
+                    "version content is immutable; resume with the original manifest_digest or use a new eval_id."
+                )
+            if queued != self.manifest_digest:
+                record.payload["manifest_digest"] = self.manifest_digest
+                self._queue.persist(record)
+            return
 
     def _adopt_queued_finish(self, pending: list[QueueRecord]) -> None:
         """队列里若有尚未确认的 ``finish``，本地初始终态取它。
@@ -298,6 +336,8 @@ class EvalRun:
     JUDGED_VALUES = ("correct", "incorrect", "failed")
     #: output/reason 的单字段上限（SwanArchitect 2026-12-08 定）。**超限直接拒绝，不截断**：
     #: 截断版进库后"短了但看着正常"，日后再补完整版又会变成同一修订两行，SDK 替调用方决定不了。
+    #: 单位是 **UTF-8 字节**：House 的 ``tooLong`` 用 Go ``len(string)`` 按字节数限制 4096，
+    #: 按 Python 字符数限制会让一个 4096 个汉字的 output 通过本地校验、到 House 才被拒。
     FREE_TEXT_LIMIT = 4096
 
     def log_sample(
@@ -361,15 +401,21 @@ class EvalRun:
         return revision
 
     def _validate_free_text(self, sample_id: str, *, output: Optional[str], reason: Optional[str]) -> None:
-        """超长自由文本直接拒绝，交回调用方决定（缩短、自行截断、或不传）。"""
+        """超长自由文本直接拒绝，交回调用方决定（缩短、自行截断、或不传）。
+
+        上限按 **UTF-8 字节数**计，与 House 的 ``tooLong``（Go ``len(s) > 4096``）同一口径：
+        一个汉字占 3 字节，所以 4096 个汉字（12288 字节）必须在本地就被拒绝，而不是入队后
+        被 House 以 ``OUTPUT_TOO_LONG`` 拒掉。纯 ASCII 时字节数 = 字符数，与旧口径一致。
+        """
         for name, text in (("output", output), ("reason", reason)):
             if text is None:
                 continue
             if not isinstance(text, str):
                 raise TypeError(f"{name} must be str, got {type(text).__name__}")
-            if len(text) > self.FREE_TEXT_LIMIT:
+            size = len(text.encode("utf-8"))
+            if size > self.FREE_TEXT_LIMIT:
                 raise ValueError(
-                    f"sample {sample_id!r}: {name} is {len(text)} chars, exceeding "
+                    f"sample {sample_id!r}: {name} is {size} UTF-8 bytes, exceeding "
                     f"{self.FREE_TEXT_LIMIT} (OUTPUT_TOO_LONG, maxLen={self.FREE_TEXT_LIMIT}). "
                     "Shorten it, truncate it yourself, or omit it — SwanLab will not silently "
                     "store a shortened version that looks complete."
@@ -381,6 +427,10 @@ class EvalRun:
             raise ValueError(f"judged must be one of {self.JUDGED_VALUES} or None, got {judged!r}")
         if value is not None and (not isinstance(value, (int, float)) or isinstance(value, bool)):
             raise TypeError(f"value must be a number, got {type(value).__name__}")
+        if isinstance(value, float) and not math.isfinite(value):
+            # NaN/Inf 不是合法分数：标准 JSON 表示不了，一旦入队 requests 序列化会抛
+            # InvalidJSONError（是 OSError 的子类，被 flush 当成网络失败吞掉），队首永远出不去。
+            raise ValueError(f"sample {sample_id!r}: value must be a finite number, got {value!r}")
 
         if judged == "failed":
             if value is not None:
@@ -453,16 +503,27 @@ class EvalRun:
         return self._revisions.last_revision
 
     def _drop_records_below(self, revision: int) -> int:
-        """删掉队列里修订号小于 ``revision`` 的记录（create 除外），返回删除条数。"""
+        """删掉队列里修订号小于 ``revision`` 的记录（create 除外），返回删除条数。
+
+        被丢弃的样本记录同时释放本地登记与暂存媒体（与 :meth:`_drop_closed_revisions` 一致）：
+        它们已被服务端更高水位取代、不会再重放，继续留在磁盘上只会随修订 churn 越积越多。
+        """
         kept = []
         dropped = 0
         for record in self._queue.pending():
             if record.kind != "create" and record.revision < revision:
                 dropped += 1
+                if record.kind == "sample":
+                    sample_id = record.payload.get("sample_id")
+                    metric = record.payload.get("metric")
+                    if isinstance(sample_id, str) and isinstance(metric, str):
+                        self._samples.discard(metric, sample_id, record.revision)
+                remove_staged_media(self._state_dir, record.payload.get("media"))
                 continue
             kept.append(record)
-        self._queue._rewrite(kept)  # noqa: SLF001 - 同一个模块的队列内务
-        self.stale_dropped += dropped
+        if dropped:
+            self._queue._rewrite(kept)  # noqa: SLF001 - 同一个模块的队列内务
+            self.stale_dropped += dropped
         return dropped
 
     def reopen_revision(self) -> int:

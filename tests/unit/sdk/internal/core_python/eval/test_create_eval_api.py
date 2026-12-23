@@ -140,3 +140,58 @@ def test_records_survive_and_replay_later(tmp_path):
     assert again.flush() == 2
     assert [name for name, _ in again_transport.calls] == ["create", "log_sample"]
     assert first_transport.calls == []
+
+
+def test_resuming_with_digest_repairs_the_pending_create_record(tmp_path):
+    """不带 digest 只能得到"仅本地"的评测；续传补 digest 时必须把队里那条 null create 一起修好。"""
+    digest = "b" * 64
+    run = FakeRun(directory=tmp_path)
+    ev = create_eval(run=run, transport=RecordingTransport(), **_kwargs())
+    assert ev.pending == 1
+    assert [r for r in ev._queue.pending() if r.kind == "create"][0].payload["manifest_digest"] is None
+
+    resumed = create_eval(
+        run=run,
+        transport=RecordingTransport(),
+        eval_id=ev.eval_id,
+        manifest_digest=digest,
+        **_kwargs(),
+    )
+    creates = [r for r in resumed._queue.pending() if r.kind == "create"]
+    assert len(creates) == 1  # 没有重复入队 create
+    assert creates[0].payload["manifest_digest"] == digest
+    assert resumed.manifest_digest == digest
+    assert resumed.flush() == 1
+    assert resumed.pending == 0
+
+
+def test_resume_without_digest_adopts_the_queued_digest(tmp_path):
+    digest = "c" * 64
+    run = FakeRun(directory=tmp_path)
+    ev = create_eval(run=run, transport=RecordingTransport(), manifest_digest=digest, **_kwargs())
+    again = create_eval(run=run, transport=RecordingTransport(), eval_id=ev.eval_id, **_kwargs())
+    assert again.manifest_digest == digest
+
+
+def test_resume_with_a_different_digest_is_rejected(tmp_path):
+    run = FakeRun(directory=tmp_path)
+    ev = create_eval(run=run, transport=RecordingTransport(), manifest_digest="a" * 64, **_kwargs())
+    with pytest.raises(ValueError, match="immutable"):
+        create_eval(
+            run=run,
+            transport=RecordingTransport(),
+            eval_id=ev.eval_id,
+            manifest_digest="b" * 64,
+            **_kwargs(),
+        )
+
+
+def test_public_type_stub_declares_create_eval():
+    """`swanlab/__init__.pyi` 是顶层公开 API 的单一事实源：运行时导出的 create_eval 必须在存根里。"""
+    from pathlib import Path
+
+    import swanlab
+
+    stub = Path(swanlab.__file__).with_name("__init__.pyi").read_text(encoding="utf-8")
+    assert "def create_eval(" in stub
+    assert '"create_eval"' in stub
