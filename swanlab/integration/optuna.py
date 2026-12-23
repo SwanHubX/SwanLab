@@ -48,6 +48,8 @@ class SwanLabCallback:
     are forwarded to :func:`swanlab.init`. If a run is already active, the trial is
     recorded into it instead (state in config, since tags cannot be added post-init)
     and the run is left open. Failed trials only reach callbacks when ``catch`` includes them.
+    Only serial optimization is supported: keep ``study.optimize(n_jobs=1)``, since
+    swanlab runs are process-global and concurrent trials would collide.
     """
 
     def __init__(
