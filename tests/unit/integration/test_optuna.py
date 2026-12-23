@@ -299,6 +299,23 @@ class TestTrialStates:
         assert swanlab_mock.logged == []
         assert swanlab_mock.finished == ["success"]
 
+    def test_pruned_after_report_records_last_intermediate(self, swanlab_mock):
+        """带 trial.report 的 pruned trial: values 为最后一次 report 值，记录指标并打 PRUNED tag。"""
+        cb = SwanLabCallback()
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            trial.report(x, step=0)
+            raise optuna.TrialPruned()
+
+        run_study(cb, objective, n_trials=1)
+
+        kwargs = swanlab_mock.init_kwargs[0]
+        assert kwargs["tags"] == ["PRUNED"]
+        # 记录的是最后一次 report 的中间值
+        assert swanlab_mock.logged[0]["value"] == pytest.approx(kwargs["config"]["x"])
+        assert swanlab_mock.finished == ["success"]
+
     def test_failed_trial(self, swanlab_mock):
         cb = SwanLabCallback()
 
