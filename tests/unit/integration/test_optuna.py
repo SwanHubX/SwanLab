@@ -254,6 +254,30 @@ class TestMetrics:
 
         assert set(swanlab_mock.logged[0]) == {"loss", "accuracy"}
 
+    def test_metric_names_mismatch_warns_and_falls_back(self, swanlab_mock):
+        cb = SwanLabCallback(metric_names=["a", "b", "c"])
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            return x, -x
+
+        with pytest.warns(UserWarning, match="metric_names"):
+            run_study(cb, objective, directions=["minimize", "maximize"], n_trials=1)
+
+        # 长度不匹配时回退到生成的默认名
+        assert set(swanlab_mock.logged[0]) == {"value_0", "value_1"}
+
+    def test_metric_names_match_does_not_warn(self, swanlab_mock, recwarn):
+        cb = SwanLabCallback(metric_names=["loss", "accuracy"])
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            return x, -x
+
+        run_study(cb, objective, directions=["minimize", "maximize"], n_trials=1)
+
+        assert len(recwarn) == 0
+
 
 # ---------------------------------------------------------------------------
 # TrialStates
