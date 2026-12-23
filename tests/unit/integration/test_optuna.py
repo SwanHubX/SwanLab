@@ -185,6 +185,7 @@ class TestDefaults:
         run_study(cb, objective, n_trials=1)
 
         config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
         assert config["user_key"] == 42
         assert "x" in config and "y" in config
         assert config["trial_number"] == 0
@@ -332,6 +333,25 @@ class TestActiveRun:
         assert swanlab_mock.init_kwargs == []
         assert swanlab_mock.finished == []
         # trial 结果记入用户的 run
+        assert user_run.config.updated[0]["FRAMEWORK"] == "optuna"
         assert user_run.config.updated[0]["trial_number"] == 0
         assert "x" in user_run.config.updated[0]
         assert swanlab_mock.logged[-1] == {"value": pytest.approx(user_run.config.updated[0]["x"])}
+
+    def test_active_run_pruned_records_state_in_config(self, swanlab_mock):
+        """active run 无法补 tag（init 后不可改），状态回退记录到 config。"""
+        cb = SwanLabCallback()
+        runs = []
+
+        def objective(trial):
+            trial.suggest_float("x", -10, 10)
+            runs.append(swanlab_mock.start_user_run())
+            if trial.number == 0:
+                raise optuna.TrialPruned()
+            return 1.0
+
+        run_study(cb, objective, n_trials=2)
+
+        assert runs[0].config.updated[0]["trial_state"] == "PRUNED"
+        # 正常 trial 不写 trial_state
+        assert "trial_state" not in runs[1].config.updated[0]

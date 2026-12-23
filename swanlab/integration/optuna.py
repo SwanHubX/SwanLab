@@ -40,16 +40,13 @@ except ImportError as e:
 
 
 class SwanLabCallback:
-    """Pass to ``study.optimize`` callbacks to log each finished trial as one SwanLab run.
+    """Pass to ``study.optimize`` callbacks: each finished trial becomes one SwanLab run.
 
-    Trials of the same study share a group (the study name by default). Each run
-    receives the trial's parameters in its config and the objective value(s) as
-    metrics. All keyword arguments are forwarded to :func:`swanlab.init`; values
-    you pass explicitly take precedence over the defaults this callback generates.
-    If a run is already active (e.g. initialized inside the objective), the trial
-    is recorded into it instead, and the run is left open. Note that Optuna only
-    invokes callbacks for failed trials when their exception type is included in
-    ``study.optimize``'s ``catch`` argument.
+    Same-study trials share a group (the study name by default); trial parameters go
+    into the run config and objective value(s) become metrics. All keyword arguments
+    are forwarded to :func:`swanlab.init`. If a run is already active, the trial is
+    recorded into it instead (state in config, since tags cannot be added post-init)
+    and the run is left open. Failed trials only reach callbacks when ``catch`` includes them.
     """
 
     def __init__(
@@ -93,6 +90,7 @@ class SwanLabCallback:
     def _get_config(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
         user_config = self._init_kwargs.get("config")
         config = dict(user_config) if isinstance(user_config, dict) else {}
+        config["FRAMEWORK"] = "optuna"
         config.update(trial.params)
         config["trial_number"] = trial.number
         return config
@@ -111,14 +109,22 @@ class SwanLabCallback:
 
     def _get_tags(self, trial: "optuna.trial.FrozenTrial") -> List[str]:
         user_tags = self._init_kwargs.get("tags") or []
-        state_tags = {TrialState.PRUNED: "PRUNED", TrialState.FAIL: "FAIL"}
-        tag = state_tags.get(trial.state)
+        tag = self._get_state_tag(trial)
         return [*user_tags, tag] if tag else list(user_tags)
+
+    @staticmethod
+    def _get_state_tag(trial: "optuna.trial.FrozenTrial") -> Optional[str]:
+        return {TrialState.PRUNED: "PRUNED", TrialState.FAIL: "FAIL"}.get(trial.state)
 
     def _record_into_active_run(self, trial: "optuna.trial.FrozenTrial", metrics: Dict[str, Any]) -> None:
         run = swanlab.get_run()
-        update: Dict[str, Any] = dict(trial.params)
+        update: Dict[str, Any] = {"FRAMEWORK": "optuna"}
+        update.update(trial.params)
         update["trial_number"] = trial.number
+        # Tags cannot be changed after init, so fall back to config for the state
+        state = self._get_state_tag(trial)
+        if state:
+            update["trial_state"] = state
         run.config.update(update)
         if metrics:
             swanlab.log(metrics)
