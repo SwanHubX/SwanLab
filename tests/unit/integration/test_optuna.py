@@ -317,13 +317,12 @@ class TestTrialStates:
 class TestActiveRun:
     def test_records_into_active_run_and_keeps_it_open(self, swanlab_mock):
         cb = SwanLabCallback(project="should-not-be-used")
-        user_run = None
+        runs = []
 
         def objective(trial):
-            nonlocal user_run
             x = trial.suggest_float("x", -10, 10)
             # 模拟用户在 objective 内部自行初始化 run 并实时记录
-            user_run = swanlab_mock.start_user_run()
+            runs.append(swanlab_mock.start_user_run())
             swanlab_mock.log({"epoch_loss": x})
             return x
 
@@ -333,10 +332,10 @@ class TestActiveRun:
         assert swanlab_mock.init_kwargs == []
         assert swanlab_mock.finished == []
         # trial 结果记入用户的 run
-        assert user_run.config.updated[0]["FRAMEWORK"] == "optuna"
-        assert user_run.config.updated[0]["trial_number"] == 0
-        assert "x" in user_run.config.updated[0]
-        assert swanlab_mock.logged[-1] == {"value": pytest.approx(user_run.config.updated[0]["x"])}
+        assert runs[0].config.updated[0]["FRAMEWORK"] == "optuna"
+        assert runs[0].config.updated[0]["trial_number"] == 0
+        assert "x" in runs[0].config.updated[0]
+        assert swanlab_mock.logged[-1] == {"value": pytest.approx(runs[0].config.updated[0]["x"])}
 
     def test_active_run_pruned_records_state_in_config(self, swanlab_mock):
         """active run 无法补 tag（init 后不可改），状态回退记录到 config。"""
