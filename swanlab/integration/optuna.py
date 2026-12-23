@@ -1,6 +1,4 @@
 """
-Docs: https://docs.swanlab.cn/guide_cloud/integration/integration-optuna.html
-
 Usage:
 ------
 import optuna
@@ -49,7 +47,9 @@ class SwanLabCallback:
     metrics. All keyword arguments are forwarded to :func:`swanlab.init`; values
     you pass explicitly take precedence over the defaults this callback generates.
     If a run is already active (e.g. initialized inside the objective), the trial
-    is recorded into it instead, and the run is left open.
+    is recorded into it instead, and the run is left open. Note that Optuna only
+    invokes callbacks for failed trials when their exception type is included in
+    ``study.optimize``'s ``catch`` argument.
     """
 
     def __init__(
