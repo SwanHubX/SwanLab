@@ -103,13 +103,13 @@ class SwanLabCallback:
         if values is None:
             return {}
         names = self._metric_names
-        if names is not None and len(names) != len(values):
-            warnings.warn(
-                f"metric_names has {len(names)} names but the study has {len(values)} objectives; "
-                f"falling back to generated names (base: {self._metric_name!r}).",
-                stacklevel=2,
-            )
         if names is None or len(names) != len(values):
+            if names is not None:
+                warnings.warn(
+                    f"metric_names has {len(names)} names but the study has {len(values)} objectives; "
+                    f"falling back to generated names (base: {self._metric_name!r}).",
+                    stacklevel=2,
+                )
             if len(values) == 1:
                 names = [self._metric_name]
             else:
