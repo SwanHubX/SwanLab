@@ -88,6 +88,7 @@ dev = [
     "pytest-benchmark",
     "nanoid",
     "omegaconf",
+    "optuna",
     "ipython",
     "ipykernel",
     "torch>=2.5.0",
