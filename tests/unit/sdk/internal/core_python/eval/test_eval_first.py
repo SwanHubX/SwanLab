@@ -413,14 +413,14 @@ class TestResumeAndOfflineRecovery:
     def test_aggregate_dead_rejection_revokes_following_finish(self, tmp_path):
         class Reject(RecordingTransport):
             def report(self, payload):
-                raise EvalServerRejection(EvalErrorCode.INVALID_PARAMETER, message="bad aggregate")
+                raise EvalServerRejection(EvalErrorCode.INVALID_AGGREGATE, message="bad aggregate")
 
         run = self._run(tmp_path, transport=Reject())
         run.report(metric="accuracy", avg_value=0.8)
         run.finish()
         with pytest.raises(EvalServerRejection) as excinfo:
             run.flush()
-        assert excinfo.value.code is EvalErrorCode.INVALID_PARAMETER
+        assert excinfo.value.code is EvalErrorCode.INVALID_AGGREGATE
         assert run.state == "RUNNING"
         assert [r.kind for r in run._queue.pending()] == []
         # status 没有发送；修正后必须重新 finish。
@@ -435,7 +435,7 @@ class TestResumeAndOfflineRecovery:
             def report(self, payload):
                 if not self.failed:
                     self.failed = True
-                    raise EvalServerRejection(EvalErrorCode.EVAL_BUSY, message="busy")
+                    raise EvalServerRejection(EvalErrorCode.EVAL_SCOPE_UNAVAILABLE, message="scope unavailable")
                 super().report(payload)
 
         transport = BusyOnce()

@@ -113,5 +113,5 @@ ev.flush()
 - 同一聚合 metric 后写覆盖；同一 `(metric, sample_id)` 后写覆盖。
 - 已确认的聚合 metric 与展示状态保存在 `state_dir`，重启后 `finish(FINISHED)` 的前置检查仍成立。
 - 响应 2xx 但不是 JSON 对象、或服务端返回结果未知时，按 `OUTCOME_UNKNOWN` 保留记录并重试。
-- `EvalServerRejection.retryable` 表示同一条记录原样重放是否可能成功；`EVAL_BUSY`、
+- `EvalServerRejection.retryable` 表示同一条记录原样重放是否可能成功；`EVAL_SCOPE_UNAVAILABLE`、
   `MEDIA_STORAGE_UNAVAILABLE`、`OUTCOME_UNKNOWN` 可重试，确定的内容/范围错误不可重试。

@@ -345,6 +345,7 @@ def test_dataset_version_mismatch_is_typed():
     ("code", "expected"),
     [
         ("INVALID_PARAMETER", EvalErrorCode.INVALID_PARAMETER),
+        ("INVALID_AGGREGATE", EvalErrorCode.INVALID_AGGREGATE),
         ("INVALID_SAMPLE", EvalErrorCode.INVALID_SAMPLE),
         ("OUTPUT_TOO_LONG", EvalErrorCode.OUTPUT_TOO_LONG),
     ],
@@ -370,9 +371,9 @@ def test_media_rejections_carry_sample_id():
 @pytest.mark.parametrize(
     ("status", "code", "expected", "retryable"),
     [
-        (503, "EVAL_BUSY", EvalErrorCode.EVAL_BUSY, True),
+        (503, "EVAL_SCOPE_UNAVAILABLE", EvalErrorCode.EVAL_SCOPE_UNAVAILABLE, True),
         (503, "MEDIA_STORAGE_UNAVAILABLE", EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE, True),
-        (502, "EVAL_BUSY", EvalErrorCode.OUTCOME_UNKNOWN, True),
+        (502, "EVAL_SCOPE_UNAVAILABLE", EvalErrorCode.OUTCOME_UNKNOWN, True),
         (500, "whatever", EvalErrorCode.OUTCOME_UNKNOWN, True),
     ],
 )
@@ -417,12 +418,13 @@ def test_every_error_code_pins_retryable_and_next_action():
         EvalErrorCode.EVAL_NOT_FOUND: (False, "check_eval"),
         EvalErrorCode.DATASET_VERSION_MISMATCH: (False, "fix_dataset_version"),
         EvalErrorCode.INVALID_PARAMETER: (False, "fix_request"),
+        EvalErrorCode.INVALID_AGGREGATE: (False, "fix_aggregate"),
         EvalErrorCode.INVALID_SAMPLE: (False, "fix_sample"),
         EvalErrorCode.OUTPUT_TOO_LONG: (False, "shorten_output"),
         EvalErrorCode.INVALID_MEDIA: (False, "fix_media"),
         EvalErrorCode.MEDIA_OBJECT_INVALID: (False, "fix_media"),
         EvalErrorCode.MEDIA_STORAGE_UNAVAILABLE: (True, "retry"),
-        EvalErrorCode.EVAL_BUSY: (True, "retry"),
+        EvalErrorCode.EVAL_SCOPE_UNAVAILABLE: (True, "retry"),
         EvalErrorCode.OUTCOME_UNKNOWN: (True, "retry"),
     }
     for code, (retryable, action) in expected.items():

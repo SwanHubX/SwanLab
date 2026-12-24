@@ -205,6 +205,8 @@ class HttpEvalTransport:
                 )
             if EvalErrorCode.INVALID_SAMPLE in matching:
                 raise EvalServerRejection(EvalErrorCode.INVALID_SAMPLE, message=message)
+            if EvalErrorCode.INVALID_AGGREGATE in matching:
+                raise EvalServerRejection(EvalErrorCode.INVALID_AGGREGATE, message=message)
             if EvalErrorCode.INVALID_PARAMETER in matching:
                 raise EvalServerRejection(EvalErrorCode.INVALID_PARAMETER, message=message)
             if matching:
@@ -251,11 +253,10 @@ class HttpEvalTransport:
                 sample_id=resolved,
                 message=_with_sample_id(message, resolved),
             )
+        if status == 503 and EvalErrorCode.EVAL_SCOPE_UNAVAILABLE in matching:
+            raise EvalServerRejection(EvalErrorCode.EVAL_SCOPE_UNAVAILABLE, message=message)
         if status in (429, 500, 502, 503, 504):
-            code = EvalErrorCode.OUTCOME_UNKNOWN
-            if status == 503 and EvalErrorCode.EVAL_BUSY in matching:
-                code = EvalErrorCode.EVAL_BUSY
-            raise EvalServerRejection(code, message=message)
+            raise EvalServerRejection(EvalErrorCode.OUTCOME_UNKNOWN, message=message)
 
         if matching:
             raise EvalServerRejection(

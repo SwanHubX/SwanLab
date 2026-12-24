@@ -585,6 +585,7 @@ class EvalRun:
             return False
         permanent = {
             EvalErrorCode.INVALID_PARAMETER,
+            EvalErrorCode.INVALID_AGGREGATE,
             EvalErrorCode.INVALID_SAMPLE,
             EvalErrorCode.OUTPUT_TOO_LONG,
             EvalErrorCode.INVALID_MEDIA,

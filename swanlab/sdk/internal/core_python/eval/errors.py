@@ -23,12 +23,13 @@ class EvalErrorCode(str, Enum):
     EVAL_NOT_FOUND = "EVAL_NOT_FOUND"
     DATASET_VERSION_MISMATCH = "DATASET_VERSION_MISMATCH"
     INVALID_PARAMETER = "INVALID_PARAMETER"
+    INVALID_AGGREGATE = "INVALID_AGGREGATE"
     INVALID_SAMPLE = "INVALID_SAMPLE"
     OUTPUT_TOO_LONG = "OUTPUT_TOO_LONG"
     INVALID_MEDIA = "INVALID_MEDIA"
     MEDIA_OBJECT_INVALID = "MEDIA_OBJECT_INVALID"
     MEDIA_STORAGE_UNAVAILABLE = "MEDIA_STORAGE_UNAVAILABLE"
-    EVAL_BUSY = "EVAL_BUSY"
+    EVAL_SCOPE_UNAVAILABLE = "EVAL_SCOPE_UNAVAILABLE"
     OUTCOME_UNKNOWN = "OUTCOME_UNKNOWN"
 
 
@@ -40,6 +41,7 @@ _NON_RETRYABLE_CODES = frozenset(
         EvalErrorCode.EVAL_NOT_FOUND,
         EvalErrorCode.DATASET_VERSION_MISMATCH,
         EvalErrorCode.INVALID_PARAMETER,
+        EvalErrorCode.INVALID_AGGREGATE,
         EvalErrorCode.INVALID_SAMPLE,
         EvalErrorCode.OUTPUT_TOO_LONG,
         EvalErrorCode.INVALID_MEDIA,
@@ -79,6 +81,11 @@ _RECOVERY: dict[EvalErrorCode, tuple[str, str, str]] = {
         "fix the request fields reported by the server before sending them again",
         "fix the request fields",
     ),
+    EvalErrorCode.INVALID_AGGREGATE: (
+        "fix_aggregate",
+        "fix the aggregate metrics/counts reported by the server before sending them again",
+        "fix the aggregate",
+    ),
     EvalErrorCode.INVALID_SAMPLE: (
         "fix_sample",
         "fix this sample and log_sample() it again",
@@ -104,9 +111,9 @@ _RECOVERY: dict[EvalErrorCode, tuple[str, str, str]] = {
         "object storage is temporarily unavailable; the record and uploaded keys are kept — retry flush() later",
         "retry flush() later",
     ),
-    EvalErrorCode.EVAL_BUSY: (
+    EvalErrorCode.EVAL_SCOPE_UNAVAILABLE: (
         "retry",
-        "the eval write lock is busy; the record is kept — retry flush() later",
+        "the read-only eval scope check is temporarily unavailable; the record is kept — retry flush() later",
         "retry flush() later",
     ),
     EvalErrorCode.OUTCOME_UNKNOWN: (
@@ -121,8 +128,8 @@ class EvalServerRejection(Exception):
     """服务端按上述约定拒绝了一次上报。
 
     ``retryable`` 回答的是"**同一条记录原样重放**是否可能成功"：确定拒绝为 ``False``，记录
-    若可丢弃会在 :meth:`EvalRun.flush` 中按类型出队；``EVAL_BUSY`` / ``MEDIA_STORAGE_UNAVAILABLE``
-    / ``OUTCOME_UNKNOWN`` 为 ``True``，记录保留，稍后重放同一条即可。``next_action`` 给出
+    若可丢弃会在 :meth:`EvalRun.flush` 中按类型出队；``MEDIA_STORAGE_UNAVAILABLE`` /
+    ``EVAL_SCOPE_UNAVAILABLE`` / ``OUTCOME_UNKNOWN`` 为 ``True``，记录保留，稍后重放同一条即可。``next_action`` 给出
     简短下一步动作。
 
     :param code: 拒绝码
