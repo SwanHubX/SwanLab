@@ -382,9 +382,11 @@ def create_eval(
     state_dir: Optional[Union[str, Path]] = None,
     transport: Optional[EvalTransport] = None,
 ) -> EvalRun:
-    """Create an evaluation and return a handle for logging per-sample results.
+    """Create an evaluation and return a handle for final aggregates and optional samples.
 
     Records go into a local offline queue first and are replayed by ``EvalRun.flush()``.
+    Use ``EvalRun.report(...)`` for user-computed final metric aggregates (required before
+    ``finish(FINISHED)``) and ``EvalRun.log_sample(...)`` for optional per-sample detail.
     ``manifest_digest`` (64 lowercase hex characters) is required for online upload; it
     is the content hash of the dataset version and is never invented by the SDK.
 
@@ -402,7 +404,7 @@ def create_eval(
     :param run: Explicit run; defaults to the current run.
     :param eval_id: Reuse an existing evaluation id (32 lowercase hex characters).
     :param project_id: Project CUID; defaults to the current run's ``project_id``.
-    :param state_dir: Directory for the offline queue and revision state.
+    :param state_dir: Directory for the offline queue and local acknowledgement state.
     :param transport: Upload transport; selected automatically when omitted.
     :return: An :class:`~swanlab.sdk.internal.core_python.eval.run.EvalRun` handle.
     """
