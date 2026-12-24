@@ -68,7 +68,7 @@ _RECOVERY: dict[EvalErrorCode, tuple[str, str, str]] = {
     ),
     EvalErrorCode.EVAL_NOT_FOUND: (
         "check_eval",
-        "check evalId and projectId (or datasetVersionId when writing data) before retrying",
+        "check evalId and projectId (or manifestDigest when writing data) before retrying",
         "check evalId and projectId",
     ),
     EvalErrorCode.DATASET_VERSION_MISMATCH: (
@@ -134,7 +134,6 @@ class EvalServerRejection(Exception):
 
     :param code: 拒绝码
     :param metrics: 服务端记录在案的声明集合（``EVAL_METRICS_IMMUTABLE`` 时给出）
-    :param primary_metric: 服务端记录在案的主指标（同上）
     :param sample_id: 触发媒体拒绝的样本 ID（House 回包带 ``sample`` 或调用点上下文）
     :param message: 服务端原始诊断
     """
@@ -144,13 +143,11 @@ class EvalServerRejection(Exception):
         code: EvalErrorCode,
         *,
         metrics: list[str] | None = None,
-        primary_metric: str | None = None,
         sample_id: str | None = None,
         message: str | None = None,
     ) -> None:
         self.code = code
         self.metrics = metrics
-        self.primary_metric = primary_metric
         self.sample_id = sample_id
         self.retryable = code not in _NON_RETRYABLE_CODES
         next_action, hint, existing_cue = _RECOVERY.get(code, ("inspect_error", "", ""))

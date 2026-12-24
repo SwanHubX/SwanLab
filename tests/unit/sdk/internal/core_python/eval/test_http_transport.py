@@ -44,7 +44,7 @@ class FakeSession:
 
 EVAL_ID = "a" * 32
 PROJECT_ID = "proj_cuid_1"
-DATASET_VERSION_ID = "f" * 64
+MANIFEST_DIGEST = "f" * 64
 
 
 def transport(session, storage_session=None):
@@ -65,17 +65,13 @@ def create_payload(**over):
         "eval_id": EVAL_ID,
         "run_id": "run_cuid",
         "step": 1000,
-        "dataset": "mnist",
-        "dataset_key": "ds_cuid",
         "dataset_name": "mnist",
         "dataset_version": "v1",
-        "manifest_digest": DATASET_VERSION_ID,
-        "scoring_rule": "exact_match@v1",
-        "metric": "accuracy",
+        "manifest_digest": MANIFEST_DIGEST,
+        "scoring_rule_ref": "exact_match@v1",
         "metrics": ["accuracy"],
-        "primary_metric": "accuracy",
-        "checkpoint": None,
-        "total_samples": 100,
+        "checkpoint_id": None,
+        "target_samples": 100,
     }
     payload.update(over)
     return payload
@@ -86,7 +82,7 @@ def report_payload(**over):
         "kind": "aggregate",
         "eval_id": EVAL_ID,
         "project_id": PROJECT_ID,
-        "dataset_version_id": DATASET_VERSION_ID,
+        "manifest_digest": MANIFEST_DIGEST,
         "metrics": [
             {
                 "metric": "accuracy",
@@ -113,7 +109,7 @@ def sample_payload(**over):
         "output": "cat",
         "reason": None,
         "project_id": PROJECT_ID,
-        "dataset_version_id": DATASET_VERSION_ID,
+        "manifest_digest": MANIFEST_DIGEST,
     }
     payload.update(over)
     return payload
@@ -139,26 +135,29 @@ def test_create_posts_to_project_scoped_server_route():
     assert method == "POST"
     assert url == "http://localhost:8000/api/projects/alice/mnist/evals"
     assert body["evalId"] == EVAL_ID
-    assert body["datasetKey"] == "ds_cuid"
-    assert body["manifestDigest"] == DATASET_VERSION_ID
+    assert body["datasetName"] == "mnist"
+    assert body["manifestDigest"] == MANIFEST_DIGEST
+    assert body["scoringRuleRef"] == "exact_match@v1"
+    assert body["metrics"] == ["accuracy"]
     assert body["targetSamples"] == 100
+    assert "primaryMetric" not in body
+    assert "datasetKey" not in body
     assert "checkpointId" not in body
 
 
-def test_multi_metric_sends_the_full_set_and_the_explicit_primary():
+def test_multi_metric_sends_the_ordered_set_without_primary():
     session = FakeSession()
-    transport(session).create(create_payload(metrics=["f1", "accuracy"], primary_metric="accuracy"))
+    transport(session).create(create_payload(metrics=["f1", "accuracy"]))
     body = session.calls[0][2]
     assert body["metrics"] == ["f1", "accuracy"]
-    assert body["primaryMetric"] == "accuracy"
-
-
-def test_single_metric_sends_the_set_and_omits_the_primary():
-    session = FakeSession()
-    transport(session).create(create_payload(metrics=["accuracy"]))
-    body = session.calls[0][2]
-    assert body["metrics"] == ["accuracy"]
     assert "primaryMetric" not in body
+
+
+def test_checkpoint_id_is_sent_as_checkpointId():
+    session = FakeSession()
+    transport(session).create(create_payload(checkpoint_id="ck_cuid"))
+    body = session.calls[0][2]
+    assert body["checkpointId"] == "ck_cuid"
 
 
 def test_create_refuses_missing_manifest_digest_instead_of_sending_null():
@@ -179,7 +178,7 @@ def test_report_posts_to_house_aggregate_route_with_api_field_names():
     assert url == "http://localhost:8000/api/house/eval/" + EVAL_ID + "/aggregate"
     assert body == {
         "projectId": PROJECT_ID,
-        "datasetVersionId": DATASET_VERSION_ID,
+        "manifestDigest": MANIFEST_DIGEST,
         "metrics": [
             {
                 "metric": "accuracy",
@@ -215,8 +214,8 @@ def test_report_refuses_missing_scope_without_network():
     session = FakeSession()
     with pytest.raises(ValueError, match="projectId"):
         transport(session).report(report_payload(project_id=None))
-    with pytest.raises(ValueError, match="datasetVersionId"):
-        transport(session).report(report_payload(dataset_version_id=None))
+    with pytest.raises(ValueError, match="manifestDigest"):
+        transport(session).report(report_payload(manifest_digest=None))
     assert session.calls == []
 
 
@@ -231,7 +230,7 @@ def test_sample_posts_directly_to_house_samples_route_without_clock_fields():
     assert url == "http://localhost:8000/api/house/eval/" + EVAL_ID + "/samples"
     assert body == {
         "projectId": PROJECT_ID,
-        "datasetVersionId": DATASET_VERSION_ID,
+        "manifestDigest": MANIFEST_DIGEST,
         "samples": [
             {
                 "sampleId": "q_001",
@@ -260,8 +259,8 @@ def test_sample_refuses_missing_scope_without_network():
     session = FakeSession()
     with pytest.raises(ValueError, match="projectId"):
         transport(session).log_sample(sample_payload(project_id=None))
-    with pytest.raises(ValueError, match="datasetVersionId"):
-        transport(session).log_sample(sample_payload(dataset_version_id=None))
+    with pytest.raises(ValueError, match="manifestDigest"):
+        transport(session).log_sample(sample_payload(manifest_digest=None))
     assert session.calls == []
 
 
@@ -308,12 +307,11 @@ def test_immutable_metrics_error_carries_server_declaration():
     rejection = _reject(
         "create",
         409,
-        {"code": "EVAL_METRICS_IMMUTABLE", "metrics": ["f1"], "primaryMetric": "f1", "message": "fixed"},
+        {"code": "EVAL_METRICS_IMMUTABLE", "metrics": ["f1"], "message": "fixed"},
         payload=create_payload(),
     )
     assert rejection.code is EvalErrorCode.EVAL_METRICS_IMMUTABLE
     assert rejection.metrics == ["f1"]
-    assert rejection.primary_metric == "f1"
     assert rejection.retryable is False
 
 

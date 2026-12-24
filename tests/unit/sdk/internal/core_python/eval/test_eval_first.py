@@ -207,9 +207,9 @@ class TestEvalRun:
         args: dict[str, Any] = dict(
             run_id="run-1",
             step=1000,
-            dataset="mnist",
+            dataset_name="mnist",
             dataset_version="v2",
-            scoring_rule="exact_match@v1",
+            scoring_rule_ref="exact_match@v1",
             metric="accuracy",
             manifest_digest="d" * 64,
             project_id="proj_cuid_1",
@@ -286,7 +286,7 @@ class TestEvalRun:
             run.report([{"metric": f"m{i}", "avg_value": 1.0} for i in range(257)])
 
     def test_finish_finished_requires_every_declared_metric(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
         run.report(metric="accuracy", avg_value=0.8)
         with pytest.raises(ValueError, match="f1"):
             run.finish()
@@ -365,9 +365,9 @@ class TestResumeAndOfflineRecovery:
         args: dict[str, Any] = dict(
             run_id="run-1",
             step=1,
-            dataset="mnist",
+            dataset_name="mnist",
             dataset_version="v02",
-            scoring_rule="exact_match@v1",
+            scoring_rule_ref="exact_match@v1",
             metric="accuracy",
             manifest_digest="d" * 64,
             project_id="proj_cuid_1",
@@ -479,9 +479,9 @@ class TestSampleValidation:
         return EvalRun(
             run_id="run-1",
             step=1,
-            dataset="mnist",
+            dataset_name="mnist",
             dataset_version="v2",
-            scoring_rule="exact_match@v1",
+            scoring_rule_ref="exact_match@v1",
             metric="accuracy",
             manifest_digest="d" * 64,
             project_id="proj",
@@ -530,32 +530,28 @@ class TestMultiMetric:
         return EvalRun(
             run_id="run-1",
             step=1,
-            dataset="mnist",
+            dataset_name="mnist",
             dataset_version="v2",
-            scoring_rule="exact_match@v1",
+            scoring_rule_ref="exact_match@v1",
             state_dir=tmp_path,
             transport=RecordingTransport(),
             **kw,
         )
 
-    def test_declares_set_and_defaults_to_primary(self, tmp_path):
-        run = self._run(tmp_path, metrics=["f1", "accuracy"], primary="accuracy")
+    def test_declares_ordered_set_and_first_metric_is_primary(self, tmp_path):
+        run = self._run(tmp_path, metrics=["f1", "accuracy"])
         assert run.metrics == ("f1", "accuracy")
-        assert run.metric == "accuracy"
+        assert run.metric == "f1"
         run.log_sample(sample_id="q_1", value=0.5, judged="correct")
-        assert [r.payload["metric"] for r in run._queue.pending() if r.kind == "sample"] == ["accuracy"]
+        assert [r.payload["metric"] for r in run._queue.pending() if r.kind == "sample"] == ["f1"]
 
-    def test_multi_metric_needs_explicit_primary(self, tmp_path):
-        with pytest.raises(ValueError, match="primary= is required"):
-            self._run(tmp_path, metrics=["accuracy", "f1"])
-
-    def test_primary_must_be_declared(self, tmp_path):
-        with pytest.raises(ValueError, match="not among the declared"):
-            self._run(tmp_path, metrics=["accuracy", "f1"], primary="recall")
+    def test_primary_keyword_is_rejected(self, tmp_path):
+        with pytest.raises(TypeError):
+            self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
 
     def test_metric_and_metrics_are_mutually_exclusive(self, tmp_path):
         with pytest.raises(ValueError, match="not both"):
-            self._run(tmp_path, metric="accuracy", metrics=["accuracy"], primary="accuracy")
+            self._run(tmp_path, metric="accuracy", metrics=["accuracy"])
 
     def test_one_of_them_is_required(self, tmp_path):
         with pytest.raises(ValueError, match="required"):
@@ -563,18 +559,20 @@ class TestMultiMetric:
 
     def test_duplicate_metrics_are_rejected(self, tmp_path):
         with pytest.raises(ValueError, match="duplicates"):
-            self._run(tmp_path, metrics=["accuracy", "accuracy"], primary="accuracy")
+            self._run(tmp_path, metrics=["accuracy", "accuracy"])
 
-    def test_undeclared_sample_metric_is_rejected_but_report_can_carry_extra_metrics(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy"], primary="accuracy")
-        with pytest.raises(ValueError, match="was not declared"):
-            run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="f1")
+    def test_sample_metric_need_not_be_declared_but_must_be_a_canonical_key(self, tmp_path):
+        run = self._run(tmp_path, metrics=["accuracy"])
+        run.log_sample(sample_id="q_1", value=0.5, judged="correct", metric="f1")
+        assert [r.payload["metric"] for r in run._queue.pending() if r.kind == "sample"] == ["f1"]
+        with pytest.raises(ValueError):
+            run.log_sample(sample_id="q_2", value=0.5, judged="correct", metric=" accuracy ")
         run.report({"accuracy": 0.8, "extra_metric": 0.2})
         run.finish()
         assert run.state == "FINISHED"
 
     def test_finish_finished_requires_aggregate_for_every_declared_metric(self, tmp_path):
-        run = self._run(tmp_path, metrics=["accuracy", "f1"], primary="accuracy")
+        run = self._run(tmp_path, metrics=["accuracy", "f1"])
         run.report({"accuracy": 0.8, "f1": 0.7})
         run.finish()
         assert run.state == "FINISHED"
@@ -584,9 +582,9 @@ def test_queue_jsonl_contains_expected_fields(tmp_path):
     run = EvalRun(
         run_id="run-1",
         step=1,
-        dataset="mnist",
+        dataset_name="mnist",
         dataset_version="v2",
-        scoring_rule="exact_match@v1",
+        scoring_rule_ref="exact_match@v1",
         metric="accuracy",
         state_dir=tmp_path,
         transport=RecordingTransport(),
@@ -606,5 +604,5 @@ def test_queue_jsonl_contains_expected_fields(tmp_path):
         "output",
         "reason",
         "project_id",
-        "dataset_version_id",
+        "manifest_digest",
     }
