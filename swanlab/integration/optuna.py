@@ -44,12 +44,17 @@ class SwanLabCallback:
     """Pass to ``study.optimize`` callbacks: each finished trial becomes one SwanLab run.
 
     Same-study trials share a group (the study name by default); trial parameters go
-    into the run config and objective value(s) become metrics. All keyword arguments
+    into the run config and objective value(s) become metrics. Extra keyword arguments
     are forwarded to :func:`swanlab.init`. If a run is already active, the trial is
     recorded into it instead (state in config, since tags cannot be added post-init)
     and the run is left open. Failed trials only reach callbacks when ``catch`` includes them.
     Only serial optimization is supported: keep ``study.optimize(n_jobs=1)``, since
     swanlab runs are process-global and concurrent trials would collide.
+
+    Set ``log_intermediate_values=True`` to log ``trial.report()`` values at their
+    original steps when each trial ends. ``intermediate_metric_name`` defaults to
+    ``intermediate_value`` and must differ from the objective name. In an active
+    run, the callback prefixes each curve with ``trial-{number}/``.
     """
 
     def __init__(
@@ -57,10 +62,22 @@ class SwanLabCallback:
         *,
         metric_name: str = "value",
         metric_names: Optional[Sequence[str]] = None,
+        log_intermediate_values: bool = False,
+        intermediate_metric_name: str = "intermediate_value",
         **swanlab_init_kwargs: Any,
     ) -> None:
         self._metric_name = metric_name
         self._metric_names = list(metric_names) if metric_names is not None else None
+        if log_intermediate_values:
+            if not intermediate_metric_name.strip():
+                raise ValueError("intermediate_metric_name must not be empty")
+            # Optuna only supports trial.report() for a single objective.
+            objective_name = (
+                self._metric_names[0] if self._metric_names and len(self._metric_names) == 1 else metric_name
+            )
+            if intermediate_metric_name == objective_name:
+                raise ValueError("intermediate_metric_name must differ from the objective metric name")
+        self._intermediate_metric_name = intermediate_metric_name if log_intermediate_values else None
         self._init_kwargs = swanlab_init_kwargs
 
     def __call__(self, study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
@@ -80,6 +97,7 @@ class SwanLabCallback:
             tags=tags,
             **self._extra_init_kwargs(),
         )
+        self._log_intermediate_values(trial)
         if metrics:
             swanlab.log(metrics)
         swanlab.finish(state="crashed" if trial.state == TrialState.FAIL else "success")
@@ -116,6 +134,15 @@ class SwanLabCallback:
                 names = [f"{self._metric_name}_{i}" for i in range(len(values))]
         return {name: value for name, value in zip(names, values) if value is not None}
 
+    def _log_intermediate_values(self, trial: "optuna.trial.FrozenTrial", *, active_run: bool = False) -> None:
+        name = self._intermediate_metric_name
+        if name is None:
+            return
+        if active_run:
+            name = f"trial-{trial.number}/{name}"
+        for step, value in sorted(trial.intermediate_values.items()):
+            swanlab.log({name: value}, step=step)
+
     def _get_tags(self, trial: "optuna.trial.FrozenTrial") -> List[str]:
         user_tags = self._init_kwargs.get("tags") or []
         tag = self._get_state_tag(trial)
@@ -135,6 +162,7 @@ class SwanLabCallback:
         if state:
             update["trial_state"] = state
         run.config.update(update)
+        self._log_intermediate_values(trial, active_run=True)
         if metrics:
             swanlab.log(metrics)
 

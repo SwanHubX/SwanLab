@@ -6,6 +6,7 @@
   - TestKwargsPassthrough   : 任意 swanlab.init 参数透传
   - TestDefaults            : group/name/config/tags 默认值与用户值优先级
   - TestMetrics             : 单目标 / 多目标指标记录
+  - TestIntermediateValues  : 按 trial.report 的原始 step 补录中间值
   - TrialStates             : pruned / failed trial 不崩溃，状态标记正确
   - TestActiveRun           : 已有 active run 时记入且不误关
 """
@@ -44,6 +45,7 @@ class SwanLabMock:
     def __init__(self, monkeypatch):
         self.init_kwargs = []
         self.logged = []
+        self.steps = []
         self.finished = []
         self.active_run = None
 
@@ -58,8 +60,9 @@ class SwanLabMock:
         self.active_run = FakeRun()
         return self.active_run
 
-    def log(self, data):
+    def log(self, data, step=None):
         self.logged.append(dict(data))
+        self.steps.append(step)
 
     def _finish(self, state="success", **kwargs):
         self.finished.append(state)
@@ -277,6 +280,89 @@ class TestMetrics:
         run_study(cb, objective, directions=["minimize", "maximize"], n_trials=1)
 
         assert len(recwarn) == 0
+
+
+# ---------------------------------------------------------------------------
+# TestIntermediateValues
+# ---------------------------------------------------------------------------
+
+
+class TestIntermediateValues:
+    def test_disabled_by_default(self, swanlab_mock):
+        def objective(trial):
+            trial.report(0.2, step=0)
+            return 0.1
+
+        run_study(SwanLabCallback(), objective, n_trials=1)
+
+        assert swanlab_mock.logged == [{"value": 0.1}]
+        assert swanlab_mock.steps == [None]
+
+    @pytest.mark.parametrize(("name", "metric_names"), [(" ", None), ("value", None), ("loss", ["loss"])])
+    def test_rejects_empty_or_conflicting_names(self, name, metric_names):
+        with pytest.raises(ValueError, match="intermediate_metric_name"):
+            SwanLabCallback(log_intermediate_values=True, intermediate_metric_name=name, metric_names=metric_names)
+
+    def test_metric_names_overrides_default_name(self, swanlab_mock):
+        cb = SwanLabCallback(log_intermediate_values=True, intermediate_metric_name="value", metric_names=["best"])
+
+        def objective(trial):
+            trial.report(0.5, step=1)
+            return 0.5
+
+        run_study(cb, objective, n_trials=1)
+
+        assert swanlab_mock.logged == [{"value": 0.5}, {"best": 0.5}]
+
+    def test_replays_reports_in_step_order_before_objective(self, swanlab_mock):
+        cb = SwanLabCallback(log_intermediate_values=True, intermediate_metric_name="val/acc", metric_name="best")
+
+        def objective(trial):
+            trial.report(0.6, step=5)
+            trial.report(0.8, step=0)
+            return 0.8
+
+        run_study(cb, objective, n_trials=1)
+
+        assert swanlab_mock.logged == [{"val/acc": 0.8}, {"val/acc": 0.6}, {"best": 0.8}]
+        assert swanlab_mock.steps == [0, 5, None]
+        assert "log_intermediate_values" not in swanlab_mock.init_kwargs[0]
+        assert "intermediate_metric_name" not in swanlab_mock.init_kwargs[0]
+
+    def test_no_reports(self, swanlab_mock):
+        cb = SwanLabCallback(log_intermediate_values=True)
+        run_study(cb, lambda trial: (1.0, 2.0), directions=["minimize", "maximize"], n_trials=1)
+
+        assert swanlab_mock.logged == [{"value_0": 1.0, "value_1": 2.0}]
+
+    def test_pruned_and_failed_trials_keep_partial_history(self, swanlab_mock):
+        def objective(trial):
+            trial.report(0.5, step=1)
+            if trial.number == 0:
+                raise optuna.TrialPruned()
+            raise ValueError("boom")
+
+        run_study(SwanLabCallback(log_intermediate_values=True), objective, catch=(ValueError,))
+
+        assert swanlab_mock.logged == [{"intermediate_value": 0.5}, {"value": 0.5}, {"intermediate_value": 0.5}]
+        assert swanlab_mock.steps == [1, None, 1]
+        assert [kwargs["tags"] for kwargs in swanlab_mock.init_kwargs] == [["PRUNED"], ["FAIL"]]
+        assert swanlab_mock.finished == ["success", "crashed"]
+
+    def test_active_run_keeps_each_trial_curve_separate(self, swanlab_mock):
+        run = swanlab_mock.start_user_run()
+        cb = SwanLabCallback(log_intermediate_values=True, intermediate_metric_name="loss")
+
+        def objective(trial):
+            trial.report(2.0 - trial.number, step=0)
+            return 0.5
+
+        run_study(cb, objective)
+
+        assert swanlab_mock.logged == [{"trial-0/loss": 2.0}, {"value": 0.5}, {"trial-1/loss": 1.0}, {"value": 0.5}]
+        assert swanlab_mock.steps == [0, None, 0, None]
+        assert swanlab_mock.active_run is run
+        assert swanlab_mock.finished == []
 
 
 # ---------------------------------------------------------------------------
