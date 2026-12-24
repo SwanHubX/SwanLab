@@ -7,8 +7,11 @@
   - TestDefaults            : group/name/config/tags 默认值与用户值优先级
   - TestMetrics             : 单目标 / 多目标指标记录
   - TrialStates             : pruned / failed trial 不崩溃，状态标记正确
+  - TestTrialDuration       : 可选记录 Optuna trial 耗时
   - TestActiveRun           : 已有 active run 时记入且不误关
 """
+
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -348,6 +351,66 @@ class TestTrialStates:
 
         assert swanlab_mock.finished == ["success", "crashed", "success"]
         assert len(swanlab_mock.logged) == 1
+
+
+# ---------------------------------------------------------------------------
+# TestTrialDuration
+# ---------------------------------------------------------------------------
+
+
+class TestTrialDuration:
+    def test_records_duration_for_each_finished_trial(self, swanlab_mock):
+        def objective(trial):
+            if trial.number == 1:
+                raise optuna.TrialPruned()
+            if trial.number == 2:
+                raise ValueError("boom")
+            return 0.75
+
+        cb = SwanLabCallback(log_trial_duration=True)
+        study = run_study(cb, objective, n_trials=3, catch=(ValueError,))
+
+        assert len(swanlab_mock.logged) == 3
+        for trial, metrics in zip(study.trials, swanlab_mock.logged):
+            assert trial.duration is not None
+            expected = {"optuna/duration_seconds": trial.duration.total_seconds()}
+            if trial.number == 0:
+                expected["value"] = 0.75
+            assert metrics == expected
+        assert swanlab_mock.finished == ["success", "success", "crashed"]
+        assert all("log_trial_duration" not in kwargs for kwargs in swanlab_mock.init_kwargs)
+
+    @pytest.mark.parametrize("seconds", [None, 0.0, 86400.25])
+    def test_duration_in_seconds(self, swanlab_mock, seconds):
+        trial = optuna.trial.create_trial(value=0.75)
+        trial.datetime_start = datetime(2026, 1, 1)
+        trial.datetime_complete = None if seconds is None else trial.datetime_start + timedelta(seconds=seconds)
+        cb = SwanLabCallback(log_trial_duration=True)
+        cb(optuna.create_study(), trial)
+
+        expected = {"value": 0.75}
+        if seconds is not None:
+            expected["optuna/duration_seconds"] = seconds
+        assert swanlab_mock.logged == [expected]
+
+    def test_multi_objective_in_active_run(self, swanlab_mock):
+        run = swanlab_mock.start_user_run()
+        cb = SwanLabCallback(metric_names=["loss", "accuracy"], log_trial_duration=True)
+        study = run_study(cb, lambda trial: (0.2, 0.9), directions=["minimize", "maximize"], n_trials=1)
+
+        duration = study.trials[0].duration
+        assert duration is not None
+        assert swanlab_mock.logged == [
+            {"loss": 0.2, "accuracy": 0.9, "optuna/duration_seconds": duration.total_seconds()}
+        ]
+        assert swanlab_mock.active_run is run
+        assert swanlab_mock.finished == []
+
+    def test_preserves_objective_with_same_name(self, swanlab_mock):
+        cb = SwanLabCallback(metric_name="optuna/duration_seconds", log_trial_duration=True)
+        run_study(cb, lambda trial: 42.0, n_trials=1)
+
+        assert swanlab_mock.logged == [{"optuna/duration_seconds": 42.0}]
 
 
 # ---------------------------------------------------------------------------
