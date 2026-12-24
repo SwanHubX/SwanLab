@@ -208,15 +208,18 @@ class EvalRun:
     def _validate_avg_value(metric: str, value: Any) -> float:
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise TypeError(f"metric {metric!r}: avg_value must be a number, got {type(value).__name__}")
-        numeric = float(value)
+        try:
+            numeric = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"metric {metric!r}: avg_value must be finite, got {value!r}") from exc
         if not math.isfinite(numeric):
             raise ValueError(f"metric {metric!r}: avg_value must be finite, got {value!r}")
         return numeric
 
     @staticmethod
     def _validate_count(metric: str, name: str, value: Any) -> int:
-        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-            raise ValueError(f"metric {metric!r}: {name} must be a non-negative int, got {value!r}")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > 0xFFFFFFFFFFFFFFFF:
+            raise ValueError(f"metric {metric!r}: {name} must be a non-negative int that fits UInt64, got {value!r}")
         return value
 
     def _normalize_report_record(self, record: Mapping[str, Any], *, name_hint: Optional[str] = None) -> dict[str, Any]:
@@ -225,6 +228,10 @@ class EvalRun:
         unknown = set(record) - _REPORT_KEYS
         if unknown:
             raise ValueError(f"unknown report field(s): {sorted(unknown)}")
+        if name_hint is not None and "metric" in record and record.get("metric") != name_hint:
+            raise ValueError(
+                f"metric {name_hint!r}: embedded metric {record.get('metric')!r} does not match the mapping key"
+            )
         metric = name_hint if name_hint is not None else record.get("metric")
         if not isinstance(metric, str):
             raise ValueError("report item needs a metric name")

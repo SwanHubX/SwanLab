@@ -258,14 +258,14 @@ class TestEvalRun:
         for name in ("reported", "valued", "total", "correct", "incorrect", "failed", "unjudged"):
             assert name not in item
 
-    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), 10**400])
     def test_report_rejects_non_finite_avg_value_before_queueing(self, tmp_path, bad):
         run = self._run(tmp_path)
         with pytest.raises(ValueError, match="finite"):
-            run.report(metric="accuracy", avg_value=bad)
+            run.report(metric="accuracy", avg_value=bad)  # type: ignore[arg-type]
         assert [r.kind for r in run._queue.pending()] == ["create"]
 
-    @pytest.mark.parametrize("bad", [-1, 1.5, True, "1"])
+    @pytest.mark.parametrize("bad", [-1, 1.5, True, "1", 1 << 64])
     def test_report_rejects_invalid_counts_before_queueing(self, tmp_path, bad):
         run = self._run(tmp_path)
         with pytest.raises(ValueError, match="non-negative int"):
@@ -276,6 +276,8 @@ class TestEvalRun:
         run = self._run(tmp_path)
         with pytest.raises(ValueError, match="unknown report field"):
             run.report([{"metric": "accuracy", "avg_value": 0.5, "extra": 1}])
+        with pytest.raises(ValueError, match="does not match"):
+            run.report({"accuracy": {"metric": "f1", "avg_value": 0.5}})
         with pytest.raises(ValueError, match="duplicate metric"):
             run.report([{"metric": "accuracy", "avg_value": 0.5}, {"metric": "accuracy", "avg_value": 0.6}])
         with pytest.raises(ValueError, match="at least one"):
