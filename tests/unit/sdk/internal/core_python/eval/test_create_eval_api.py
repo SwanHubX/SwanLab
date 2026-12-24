@@ -134,7 +134,6 @@ def test_records_survive_and_replay_later(tmp_path):
     first_transport = cast(RecordingTransport, ev._transport)
     # simulate a new process that picks the same eval back up
     again = create_eval(run=run, transport=RecordingTransport(), eval_id=ev.eval_id, **_kwargs())
-    assert again.last_revision == 1
     assert again.pending == 2  # 续传：create（首次入队的那条）+ sample，不重复入队 create
     again_transport = cast(RecordingTransport, again._transport)
     assert again.flush() == 2

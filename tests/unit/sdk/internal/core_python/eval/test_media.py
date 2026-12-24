@@ -335,7 +335,7 @@ class TestImageValidation:
             with pytest.raises(ValueError, match=expected):
                 run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [item]})
             assert [record.kind for record in run._queue.pending()] == ["create"]
-        assert run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes()]}) == 1
+        assert run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes()]}) is None
 
     def test_short_read_file_object_is_read_to_eof(self, tmp_path: Path) -> None:
         class _ShortReader:
@@ -445,6 +445,30 @@ def test_log_sample_stages_media_and_flush_uploads_before_sending_the_sample(tmp
     assert not (tmp_path / "media" / run.eval_id).exists() or not list((tmp_path / "media" / run.eval_id).iterdir())
 
 
+def test_duplicate_same_key_samples_keep_distinct_media_keys_during_one_flush(tmp_path: Path) -> None:
+    transport = RecordingTransport()
+    run = make_run(tmp_path, transport)
+    run.log_sample(
+        sample_id="q_1",
+        value=0.1,
+        judged="incorrect",
+        media={"input": [png_bytes(8, 8)]},
+    )
+    run.log_sample(
+        sample_id="q_1",
+        value=0.9,
+        judged="correct",
+        media={"input": [png_bytes(16, 16)]},
+    )
+    assert run.flush() == 3
+    samples = [payload for name, payload in transport.calls if name == "log_sample"]
+    assert [sample["value"] for sample in samples] == [0.1, 0.9]
+    keys = [sample["media"]["input"][0]["key"] for sample in samples]
+    assert len(set(keys)) == 2  # 两条同键样本各自保留自己的媒体 key，未被另一条覆盖
+    media_dir = tmp_path / "media" / run.eval_id
+    assert not media_dir.exists() or not list(media_dir.iterdir())
+
+
 def test_log_sample_uploads_mixed_image_audio_video_in_declared_order(tmp_path: Path) -> None:
     transport = _RunTransport()
     run = make_run(tmp_path, transport)
@@ -543,7 +567,7 @@ def test_dead_sample_rejection_cleans_staged_media_and_releases_the_id(tmp_path:
     run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes()]})
     with pytest.raises(EvalServerRejection):
         run.flush()
-    assert run.log_sample(sample_id="q_1", value=1.0, judged="correct") == 1
+    assert run.log_sample(sample_id="q_1", value=1.0, judged="correct") is None
     media_dir = tmp_path / "media" / run.eval_id
     assert not media_dir.exists() or not list(media_dir.iterdir())
 
@@ -574,8 +598,9 @@ def test_media_dead_sample_rejection_releases_id_and_can_be_resubmitted(tmp_path
     assert not media_dir.exists() or not list(media_dir.iterdir())
 
     run.log_sample(sample_id="q_1", value=1.0, judged="correct", media={"input": [png_bytes(8, 8)]})
+    run.report(metric="accuracy", avg_value=1.0)
     run.finish()
-    assert run.flush() == 2
+    assert run.flush() == 3
     assert run._queue.pending() == []
 
 
