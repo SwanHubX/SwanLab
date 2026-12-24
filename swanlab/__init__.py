@@ -16,6 +16,7 @@ from swanlab.sdk import (
     Video,
     async_log,
     config,
+    create_eval,
     define_metric,
     echarts,
     finish,
@@ -51,6 +52,7 @@ __version__ = pkg.helper.get_swanlab_version()
 
 __all__ = [
     # cmd
+    "create_eval",
     "merge_callbacks",
     "merge_settings",
     "require",

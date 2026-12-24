@@ -207,6 +207,40 @@ for i in range(10):
 
 大功告成！前往[SwanLab](https://swanlab.cn)查看你的第一个 SwanLab 实验。
 
+### 4. 记录评测结果（Eval）
+
+使用 `swanlab.create_eval()` 上报评测。最终指标聚合必须由调用方算好并通过 `eval.report(...)` 上报；
+逐题样本通过 `eval.log_sample(...)` 可选上报。两者互不推导、互不覆盖。
+
+```python
+import swanlab
+
+# 需要已有在线 run（先 swanlab.init(...)）；manifest_digest 是 64 位小写 hex 的数据集摘要
+eval_run = swanlab.create_eval(
+    step=100,
+    dataset_name="cifar100-test",
+    dataset_version="v1",
+    scoring_rule_ref="accuracy@v1",
+    metric="accuracy",
+    manifest_digest="<64 lowercase hex>",
+)
+
+# 只报最终聚合（没有逐题样本）
+eval_run.report(metric="accuracy", avg_value=0.82, reported=500, total=500,
+                correct=420, incorrect=80, failed=0, unjudged=0)
+eval_run.finish()  # 所有已声明 metric 都已有聚合记录，可标 FINISHED
+eval_run.flush()
+
+# 也可以同时上报逐题样本与聚合：
+# eval_run.log_sample(sample_id="q-1", metric="accuracy", value=1.0, judged="correct")
+# eval_run.report(metric="accuracy", avg_value=0.82, reported=500, total=500)
+# eval_run.finish(); eval_run.flush()
+```
+
+`report(...)` 可一次上报多个 metric；七个计数均为可选，未给即未知，SDK 不推导、不补 0。
+`finish(FINISHED)` 会强制检查所有声明 metric 是否已有聚合，`finish(FAILED)` 不要求聚合。完整说明见
+[docs/eval.md](docs/eval.md)。
+
 <br>
 
 ## 💻 自托管

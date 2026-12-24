@@ -30,6 +30,8 @@ from .sdk import (
     plot,
     sync,
 )
+from .sdk.internal.core_python.eval.run import EvalRun
+from .sdk.internal.core_python.eval.transport import EvalTransport
 from .sdk.typings.cmd import ConfigLike, LoginType
 from .sdk.typings.context import CallbacksType
 from .sdk.typings.run import (
@@ -56,6 +58,7 @@ __version__: str
 
 __all__ = [
     # cmd
+    "create_eval",
     "merge_callbacks",
     "merge_settings",
     "require",
@@ -356,6 +359,52 @@ def require(*requirements: str) -> List[str]:
         Configure via environment variable instead:
 
         >>> # SWANLAB_REQUIRE=core python train.py
+    """
+    ...
+
+# ── evaluation ─────────────────────────────────────────────────────────────────
+
+def create_eval(
+    *,
+    step: int,
+    dataset_name: str,
+    dataset_version: str,
+    scoring_rule_ref: str,
+    metric: Optional[str] = None,
+    metrics: Optional[List[str]] = None,
+    checkpoint_id: Optional[str] = None,
+    target_samples: Optional[int] = None,
+    manifest_digest: Optional[str] = None,
+    run: Optional[Run] = None,
+    eval_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    state_dir: Optional[Union[str, Path]] = None,
+    transport: Optional[EvalTransport] = None,
+) -> EvalRun:
+    """Create an evaluation and return a handle for final aggregates and optional samples.
+
+    Records go into a local offline queue first and are replayed by ``EvalRun.flush()``.
+    Use ``EvalRun.report(...)`` for user-computed final metric aggregates (required before
+    ``finish(FINISHED)``) and ``EvalRun.log_sample(...)`` for optional per-sample detail.
+    ``manifest_digest`` (64 lowercase hex characters) is required for online upload; it
+    is the content hash of the dataset version and is never invented by the SDK.
+
+    :param step: Evaluated step.
+    :param dataset_name: Dataset name within the project.
+    :param dataset_version: Immutable, already-normalized dataset version string.
+    :param scoring_rule_ref: Scoring rule reference, e.g. ``"exact_match@v1"``.
+    :param metric: Metric name for a single-metric evaluation (use instead of ``metrics``).
+    :param metrics: Ordered declared metric names; mutually exclusive with ``metric``.
+        The first item (``metrics[0]``) is the primary metric.
+    :param checkpoint_id: Registered checkpoint cuid (optional).
+    :param target_samples: Target number of samples (optional).
+    :param manifest_digest: Dataset content digest, 64 lowercase hex characters.
+    :param run: Explicit run; defaults to the current run.
+    :param eval_id: Reuse an existing evaluation id (32 lowercase hex characters).
+    :param project_id: Project CUID; defaults to the current run's ``project_id``.
+    :param state_dir: Directory for the offline queue and local acknowledgement state.
+    :param transport: Upload transport; selected automatically when omitted.
+    :return: An :class:`~swanlab.sdk.internal.core_python.eval.run.EvalRun` handle.
     """
     ...
 

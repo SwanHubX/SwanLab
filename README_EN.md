@@ -207,6 +207,41 @@ for i in range(10):
 
 That's it! Head over to [SwanLab](https://swanlab.cn) to inspect your first experiment run.
 
+### 4. Log Evaluation Results (Eval)
+
+Use `swanlab.create_eval()` for evaluation reporting. You compute and report final metric aggregates
+with `eval.report(...)`; per-sample detail is optional via `eval.log_sample(...)`. Samples and aggregate
+summaries are independent: neither is derived from or overwrites the other.
+
+```python
+import swanlab
+
+# Requires an online run (call swanlab.init(...) first). manifest_digest is a 64-char lowercase hex digest.
+eval_run = swanlab.create_eval(
+    step=100,
+    dataset_name="cifar100-test",
+    dataset_version="v1",
+    scoring_rule_ref="accuracy@v1",
+    metric="accuracy",
+    manifest_digest="<64 lowercase hex>",
+)
+
+# Aggregate-only evaluation (no per-sample detail)
+eval_run.report(metric="accuracy", avg_value=0.82, reported=500, total=500,
+                correct=420, incorrect=80, failed=0, unjudged=0)
+eval_run.finish()  # every declared metric has an aggregate, so FINISHED is allowed
+eval_run.flush()
+
+# You can also report samples and aggregates together:
+# eval_run.log_sample(sample_id="q-1", metric="accuracy", value=1.0, judged="correct")
+# eval_run.report(metric="accuracy", avg_value=0.82, reported=500, total=500)
+# eval_run.finish(); eval_run.flush()
+```
+
+`report(...)` accepts multiple metrics per call. All seven optional counts are unknown when omitted:
+SDK neither derives nor fills zeros. `finish(FINISHED)` requires an aggregate record for every declared
+metric; `finish(FAILED)` does not. See [docs/eval.md](docs/eval.md) for the full contract.
+
 <br>
 
 ## 💻 Self-Hosting
