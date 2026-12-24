@@ -12,11 +12,11 @@
 
 import pytest
 
-import swanlab
-from swanlab.integration.optuna import SwanLabCallback
-
+# 先探测 optuna: 集成模块顶部会导入它, 缺失时必须跳过而非收集报错
 optuna = pytest.importorskip("optuna")
 
+import swanlab  # noqa: E402
+from swanlab.integration.optuna import SwanLabCallback  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # swanlab 层替身
