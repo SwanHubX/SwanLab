@@ -6,9 +6,9 @@ House 的 ``api_prefix`` ``api/house`` 在这里写作 ``house/eval/...``：
 
 | 端点 | body |
 |---|---|
-| ``POST /projects/{u}/{p}/evals`` | ``{evalId, runId, step, checkpointId?, datasetKey?, datasetName?, datasetVersion, manifestDigest, targetSamples?, scoringRuleRef, metrics, primaryMetric?}`` |
-| ``POST /house/eval/{evalId}/aggregate`` | ``{projectId, datasetVersionId, metrics:[{metric, avgValue, reported?, valued?, total?, correct?, incorrect?, failed?, unjudged?}]}`` |
-| ``POST /house/eval/{evalId}/samples`` | ``{projectId, datasetVersionId, samples:[{sampleId, metric, value?, judged?, output?, reason?, media?}]}`` |
+| ``POST /projects/{u}/{p}/evals`` | ``{evalId, runId, step, checkpointId?, datasetName?, datasetVersion, manifestDigest, targetSamples?, scoringRuleRef, metrics}`` |
+| ``POST /house/eval/{evalId}/aggregate`` | ``{projectId, manifestDigest, metrics:[{metric, avgValue, reported?, valued?, total?, correct?, incorrect?, failed?, unjudged?}]}`` |
+| ``POST /house/eval/{evalId}/samples`` | ``{projectId, manifestDigest, samples:[{sampleId, metric, value?, judged?, output?, reason?, media?}]}`` |
 | ``PATCH /projects/{u}/{p}/evals/{evalId}/status`` | ``{status}`` |
 
 错误响应统一带 ``code`` + ``error``（同为业务码）与 ``message``。这一层只做"把一条队列记录
@@ -108,20 +108,20 @@ class HttpEvalTransport:
         return f"house/eval/{eval_id}/{action}"
 
     def _write_scope(self, payload: dict[str, Any]) -> tuple[str, str]:
-        """直写 House 需要的 ``projectId`` 与 ``datasetVersionId``（= 创建时的 manifestDigest）。"""
+        """直写 House 需要的 ``projectId`` 与 ``manifestDigest``。"""
         project_id = payload.get("project_id")
         if not isinstance(project_id, str) or not project_id:
             raise ValueError(
                 "direct House eval write needs projectId: the evaluation has no project_id. "
                 "Pass project_id=<project CUID> to EvalRun/create_eval() (online runs expose it as Run.project_id)."
             )
-        version_id = payload.get("dataset_version_id") or payload.get("manifest_digest")
-        if not isinstance(version_id, str) or not version_id:
+        digest = payload.get("manifest_digest")
+        if not isinstance(digest, str) or not digest:
             raise ValueError(
-                "direct House eval write needs datasetVersionId: the evaluation has no manifest_digest. "
+                "direct House eval write needs manifestDigest: the evaluation has no manifest_digest. "
                 "Pass manifest_digest=<64 lowercase hex> to create_eval()/EvalRun."
             )
-        return project_id, version_id
+        return project_id, digest
 
     def _request(self, method: str, path: str, body: dict[str, Any]) -> Any:
         """发一次请求，返回**响应对象**（成功或失败都返回，由 :meth:`_handle` 翻译）。"""
@@ -235,13 +235,9 @@ class HttpEvalTransport:
                     declared = body.get("metrics") if isinstance(body.get("metrics"), list) else None
                     if declared:
                         message = f"{message}; the evaluation is already declared with {declared}"
-                    primary_metric = body.get("primaryMetric") if isinstance(body.get("primaryMetric"), str) else None
-                    if primary_metric is not None:
-                        message = f"{message} (primary {primary_metric})"
                     raise EvalServerRejection(
                         preferred,
                         metrics=declared,
-                        primary_metric=primary_metric,
                         message=message,
                     )
                 raise EvalServerRejection(preferred, message=message)
@@ -287,22 +283,18 @@ class HttpEvalTransport:
             "step": payload["step"],
             "datasetVersion": payload["dataset_version"],
             "manifestDigest": digest,
-            "scoringRuleRef": payload["scoring_rule"],
+            "scoringRuleRef": payload["scoring_rule_ref"],
             "metrics": list(payload["metrics"]),
         }
-        if len(payload["metrics"]) > 1:
-            body["primaryMetric"] = payload["primary_metric"]
-        if payload.get("dataset_key"):
-            body["datasetKey"] = payload["dataset_key"]
         if payload.get("dataset_name"):
             body["datasetName"] = payload["dataset_name"]
-        checkpoint = payload.get("checkpoint")
-        if isinstance(checkpoint, dict):
-            body["checkpoint"] = {k: v for k, v in checkpoint.items() if v is not None}
-        elif checkpoint is not None:
-            body["checkpointId"] = checkpoint
-        if payload.get("total_samples") is not None:
-            body["targetSamples"] = payload["total_samples"]
+        checkpoint_id = payload.get("checkpoint_id")
+        if isinstance(checkpoint_id, dict):
+            body["checkpoint"] = {k: v for k, v in checkpoint_id.items() if v is not None}
+        elif checkpoint_id is not None:
+            body["checkpointId"] = checkpoint_id
+        if payload.get("target_samples") is not None:
+            body["targetSamples"] = payload["target_samples"]
         url = f"projects/{self._username}/{self._project}/evals"
         self._handle(self._request("POST", url, body))
 
@@ -380,7 +372,7 @@ class HttpEvalTransport:
 
     def report(self, payload: dict[str, Any]) -> None:
         """把一组用户算好的聚合指标直写 House。"""
-        project_id, version_id = self._write_scope(payload)
+        project_id, digest = self._write_scope(payload)
         metrics: list[dict[str, Any]] = []
         for item in payload["metrics"]:
             metric: dict[str, Any] = {
@@ -393,7 +385,7 @@ class HttpEvalTransport:
             metrics.append(metric)
         body = {
             "projectId": project_id,
-            "datasetVersionId": version_id,
+            "manifestDigest": digest,
             "metrics": metrics,
         }
         url = self._house_eval_path(payload["eval_id"], "aggregate")
@@ -401,7 +393,7 @@ class HttpEvalTransport:
 
     def log_sample(self, payload: dict[str, Any]) -> None:
         """把一条逐题样本直写 House。"""
-        project_id, version_id = self._write_scope(payload)
+        project_id, digest = self._write_scope(payload)
         sample: dict[str, Any] = {
             "sampleId": payload["sample_id"],
             "metric": payload["metric"],
@@ -419,7 +411,7 @@ class HttpEvalTransport:
             sample["media"] = media
         body = {
             "projectId": project_id,
-            "datasetVersionId": version_id,
+            "manifestDigest": digest,
             "samples": [sample],
         }
         url = self._house_eval_path(payload["eval_id"], "samples")

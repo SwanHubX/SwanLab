@@ -7,7 +7,11 @@
 - `report(...)`（用户算好的最终聚合指标）与 `log_sample(...)`（可选逐题明细）：直连 House。
 
 House 不做从样本到 summary 的聚合；样本和聚合完全解耦，互不推导、互不覆盖。创建时仍必须声明
-至少一个 metric，多 metric 时必须显式给出 `primary`。
+至少一个 metric：`metric=` 声明单指标，或 `metrics=[…]` 声明多个（有序，首项 `metrics[0]`
+即主指标；没有单独的 `primary` 参数，请求体也不带 `primaryMetric`）。
+
+`create_eval` 的参数与表字段同名：`step`、`dataset_name`、`dataset_version`、
+`scoring_rule_ref`、`metric` / `metrics`、`checkpoint_id`、`target_samples`、`manifest_digest`。
 
 ## 只上报最终聚合（没有逐题明细）
 
@@ -18,9 +22,9 @@ swanlab.init(project="my-eval-project")
 
 ev = swanlab.create_eval(
     step=100,
-    dataset="cifar100-test",
+    dataset_name="cifar100-test",
     dataset_version="v1",
-    scoring_rule="accuracy@v1",
+    scoring_rule_ref="accuracy@v1",
     metric="accuracy",
     manifest_digest="<64 lowercase hex dataset digest>",
 )
@@ -73,6 +77,10 @@ ev.log_sample(
 # 同一 (metric, sample_id) 可以重报，后写覆盖前一格；不需要先报聚合。
 ev.log_sample(sample_id="q-1", metric="accuracy", value=0.0, judged="incorrect")
 
+# 显式 metric 只做 Series key 校验，不要求属于创建时声明的 metrics；
+# 省略 metric 时落到主指标 metrics[0]。
+ev.log_sample(sample_id="q-1", metric="f1", value=0.0, judged="incorrect")
+
 # 聚合仍由调用方自己计算/上报；样本不会自动生成 summary。
 ev.report(metric="accuracy", avg_value=0.82, reported=500, total=500)
 ev.finish()
@@ -87,6 +95,9 @@ ev.flush()
 | `log_sample(sample_id=, value=, judged=, metric=, output=, reason=, media=)` | 上报可选的逐题明细 | House `POST /api/house/eval/:evalId/samples` |
 | `finish(*, status="FINISHED")` | 更新展示状态（`RUNNING` / `FINISHED` / `FAILED`，可任意覆盖） | Server `PATCH /projects/:u/:p/evals/:evalId/status` |
 | `flush()` | 按入队顺序重放队列，返回成功发送的条数 | 上述路由 |
+
+House 直写请求的 scope 是 `{projectId, manifestDigest}`（`manifestDigest` 取创建时的
+`manifest_digest`）；聚合与样本请求都带这两个字段。
 
 ### 聚合上报参数
 

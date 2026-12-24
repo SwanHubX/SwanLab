@@ -367,14 +367,13 @@ def require(*requirements: str) -> List[str]:
 def create_eval(
     *,
     step: int,
-    dataset: str,
+    dataset_name: str,
     dataset_version: str,
-    scoring_rule: str,
+    scoring_rule_ref: str,
     metric: Optional[str] = None,
     metrics: Optional[List[str]] = None,
-    primary: Optional[str] = None,
-    checkpoint: Optional[str] = None,
-    total_samples: Optional[int] = None,
+    checkpoint_id: Optional[str] = None,
+    target_samples: Optional[int] = None,
     manifest_digest: Optional[str] = None,
     run: Optional[Run] = None,
     eval_id: Optional[str] = None,
@@ -391,15 +390,14 @@ def create_eval(
     is the content hash of the dataset version and is never invented by the SDK.
 
     :param step: Evaluated step.
-    :param dataset: Dataset name within the project.
+    :param dataset_name: Dataset name within the project.
     :param dataset_version: Immutable, already-normalized dataset version string.
-    :param scoring_rule: Scoring rule reference, e.g. ``"exact_match@v1"``.
+    :param scoring_rule_ref: Scoring rule reference, e.g. ``"exact_match@v1"``.
     :param metric: Metric name for a single-metric evaluation (use instead of ``metrics``).
-    :param metrics: Declared metric names; mutually exclusive with ``metric``.
-    :param primary: Primary metric. Required for multi-metric evaluations and must be
-        a member of ``metrics``; optional for single-metric evaluations.
-    :param checkpoint: Registered checkpoint cuid (optional).
-    :param total_samples: Target number of samples (optional).
+    :param metrics: Ordered declared metric names; mutually exclusive with ``metric``.
+        The first item (``metrics[0]``) is the primary metric.
+    :param checkpoint_id: Registered checkpoint cuid (optional).
+    :param target_samples: Target number of samples (optional).
     :param manifest_digest: Dataset content digest, 64 lowercase hex characters.
     :param run: Explicit run; defaults to the current run.
     :param eval_id: Reuse an existing evaluation id (32 lowercase hex characters).

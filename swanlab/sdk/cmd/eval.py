@@ -59,14 +59,13 @@ class UnavailableTransport:
 def create_eval(
     *,
     step: int,
-    dataset: str,
+    dataset_name: str,
     dataset_version: str,
-    scoring_rule: str,
+    scoring_rule_ref: str,
     metric: Optional[str] = None,
     metrics: Optional[list[str]] = None,
-    primary: Optional[str] = None,
-    checkpoint: Optional[str] = None,
-    total_samples: Optional[int] = None,
+    checkpoint_id: Optional[str] = None,
+    target_samples: Optional[int] = None,
     manifest_digest: Optional[str] = None,
     run: Any = None,
     eval_id: Optional[str] = None,
@@ -77,16 +76,15 @@ def create_eval(
     """创建一次评测，返回可上报的句柄。
 
     :param step: 被评的 step
-    :param dataset: 项目内数据集名
+    :param dataset_name: 项目内数据集名
     :param dataset_version: 不可变版本串，必须已归一化（SDK 不做静默改写）
-    :param scoring_rule: 计分规则引用，形如 ``exact_match@v1``
+    :param scoring_rule_ref: 计分规则引用，形如 ``exact_match@v1``
     :param metric: 指标名（与 ``Series.key`` 规则一致）；单指标时用它
-    :param metrics: 声明多个指标；与 ``metric`` 二选一，创建时必填
-    :param primary: 主指标。**多指标时必填**、且必须是 ``metrics`` 的成员；单指标时可省
-        （唯一那个即主指标）。主指标决定列表页展示哪个指标、列表排序按哪个，以及
-        ``log_sample()`` 不指定 metric 时记到哪个
-    :param checkpoint: 已登记的 Checkpoint 的 cuid（可选）
-    :param total_samples: 目标题数（可选）
+    :param metrics: 声明多个指标（有序）；与 ``metric`` 二选一，创建时必填。列表首项即主指标
+        （``metrics[0]``）：决定列表页展示哪个指标、列表排序按哪个，以及 ``log_sample()``
+        不指定 metric 时记到哪个
+    :param checkpoint_id: 已登记的 Checkpoint 的 cuid（可选）
+    :param target_samples: 目标题数（可选）
     :param manifest_digest: 数据集内容摘要（64 位小写 hex）。服务端用它把数据集版本做成内容寻址的
         实体，**在线创建时必填**；没有打包流程时不能静默编造一个，所以这里不做默认值。省略它
         只能得到"仅本地"的评测（记录可入队，``flush()`` 会在本地拒绝上传）；之后以同一
@@ -108,7 +106,8 @@ def create_eval(
       unjudged`` 非负整数计数；未给=未知，不推导、不补 0。直写 House
       ``POST /api/house/eval/:evalId/aggregate``，可反复调用、同 metric 后写覆盖整行。
     - ``log_sample(...)``：上报可选的逐题明细，直写 House ``POST /api/house/eval/:evalId/samples``。
-      同一条 ``(metric, sample_id)`` 可重报并覆盖，按后写为准。
+      同一条 ``(metric, sample_id)`` 可重报并覆盖，按后写为准；显式 ``metric`` 只做 Series key
+      校验，不要求属于创建时声明的 metrics。
     - ``finish(status)``：PATCH Server ``/projects/:u/:p/evals/:evalId/status``，status 可取
       ``RUNNING / FINISHED / FAILED``，任意覆盖。``FINISHED`` 要求每个声明 metric 都已有聚合
       记录（已确认或仍在队列），缺失会抛 ``ValueError`` 并列出缺项；``FAILED`` 不强求聚合。
@@ -122,8 +121,8 @@ def create_eval(
       create 已带 digest 时以它为准，给出不同的 digest 会被拒绝；
     - 同一聚合 metric 可反复上报，后写覆盖；``finish(FINISHED)`` 的本地检查在重启后仍成立；
     - 服务端返回确定拒绝时（如 ``EVAL_NOT_FOUND`` / ``DATASET_VERSION_MISMATCH`` /
-      ``INVALID_SAMPLE``），SDK 不无限重试；可重试的 ``EVAL_BUSY`` / ``MEDIA_STORAGE_UNAVAILABLE``
-      / ``OUTCOME_UNKNOWN`` 保留记录并等待下一次 ``flush()``。
+      ``INVALID_SAMPLE``），SDK 不无限重试；可重试的 ``EVAL_SCOPE_UNAVAILABLE`` /
+      ``MEDIA_STORAGE_UNAVAILABLE`` / ``OUTCOME_UNKNOWN`` 保留记录并等待下一次 ``flush()``。
 
     **媒体证据（图片/音频/视频）示例**：``log_sample(media=...)`` 的 ``input`` / ``output`` / ``reason``
     每个字段接受本地路径、bytes 或二进制文件对象；每字段最多 8 项（图片+音频+视频合计，允许混排并
@@ -134,8 +133,8 @@ def create_eval(
     只有最终聚合、没有逐题明细的评测::
 
         >>> ev = swanlab.create_eval(
-        ...     step=100, dataset="vqa", dataset_version="v1",
-        ...     scoring_rule="accuracy@v1", metric="accuracy",
+        ...     step=100, dataset_name="vqa", dataset_version="v1",
+        ...     scoring_rule_ref="accuracy@v1", metric="accuracy",
         ...     manifest_digest=dataset_digest,
         ... )
         >>> ev.report(metric="accuracy", avg_value=0.82, reported=500, total=500)
@@ -145,8 +144,8 @@ def create_eval(
     同时上报聚合与逐题明细::
 
         >>> ev = swanlab.create_eval(
-        ...     step=100, dataset="vqa", dataset_version="v1",
-        ...     scoring_rule="accuracy@v1", metric="accuracy",
+        ...     step=100, dataset_name="vqa", dataset_version="v1",
+        ...     scoring_rule_ref="accuracy@v1", metric="accuracy",
         ...     manifest_digest=dataset_digest,
         ... )
         >>> ev.log_sample(
@@ -188,14 +187,13 @@ def create_eval(
         run_id=str(run_id),
         manifest_digest=manifest_digest,
         step=step,
-        dataset=dataset,
+        dataset_name=dataset_name,
         dataset_version=dataset_version,
-        scoring_rule=scoring_rule,
+        scoring_rule_ref=scoring_rule_ref,
         metric=metric,
         metrics=metrics,
-        primary=primary,
-        checkpoint=checkpoint,
-        total_samples=total_samples,
+        checkpoint_id=checkpoint_id,
+        target_samples=target_samples,
         eval_id=eval_id,
         project_id=str(resolved_project_id),
         state_dir=state_dir,

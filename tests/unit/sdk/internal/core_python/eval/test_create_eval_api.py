@@ -31,9 +31,9 @@ class FakeRun:
 def _kwargs(**over: Any) -> dict[str, Any]:
     base = dict(
         step=1000,
-        dataset="mnist",
+        dataset_name="mnist",
         dataset_version="v2",
-        scoring_rule="exact_match@v1",
+        scoring_rule_ref="exact_match@v1",
         metric="accuracy",
     )
     base.update(over)
@@ -76,7 +76,7 @@ def test_binds_the_project_cuid_for_direct_house_writes(tmp_path):
     ev.log_sample(sample_id="q_1", value=0.5, judged="correct")
     sample = [r for r in ev._queue.pending() if r.kind == "sample"][0]
     assert sample.payload["project_id"] == "project-cuid-xyz"
-    assert sample.payload["dataset_version_id"] == "a" * 64
+    assert sample.payload["manifest_digest"] == "a" * 64
 
 
 def test_needs_a_run():
@@ -194,3 +194,45 @@ def test_public_type_stub_declares_create_eval():
     stub = Path(swanlab.__file__).with_name("__init__.pyi").read_text(encoding="utf-8")
     assert "def create_eval(" in stub
     assert '"create_eval"' in stub
+
+
+def test_renamed_parameters_are_carried_into_the_handle_and_queue(tmp_path):
+    run = FakeRun(directory=tmp_path)
+    ev = create_eval(
+        run=run,
+        transport=RecordingTransport(),
+        step=100,
+        scoring_rule_ref="exact_match@v1",
+        dataset_name="mnist",
+        dataset_version="v2",
+        metrics=["f1", "accuracy"],
+        checkpoint_id="ck_cuid",
+        target_samples=100,
+        manifest_digest="a" * 64,
+    )
+    assert ev.dataset_name == "mnist"
+    assert ev.scoring_rule_ref == "exact_match@v1"
+    assert ev.metrics == ("f1", "accuracy")
+    assert ev.metric == "f1"  # metrics[0] 即主指标，没有 primary 参数
+    assert ev.checkpoint_id == "ck_cuid"
+    assert ev.target_samples == 100
+    create = [r for r in ev._queue.pending() if r.kind == "create"][0]
+    assert create.payload["scoring_rule_ref"] == "exact_match@v1"
+    assert create.payload["dataset_name"] == "mnist"
+    assert create.payload["metrics"] == ["f1", "accuracy"]
+    assert create.payload["checkpoint_id"] == "ck_cuid"
+    assert create.payload["target_samples"] == 100
+    assert "primary_metric" not in create.payload
+
+
+def test_removed_primary_and_legacy_parameter_names_are_not_accepted(tmp_path):
+    run = FakeRun(directory=tmp_path)
+    for legacy in (
+        {"dataset": "mnist"},
+        {"scoring_rule": "exact_match@v1"},
+        {"total_samples": 100},
+        {"checkpoint": "ck_cuid"},
+        {"primary": "accuracy"},
+    ):
+        with pytest.raises(TypeError):
+            create_eval(run=run, transport=RecordingTransport(), **_kwargs(**legacy))

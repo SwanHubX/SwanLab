@@ -219,9 +219,9 @@ import swanlab
 # Requires an online run (call swanlab.init(...) first). manifest_digest is a 64-char lowercase hex digest.
 eval_run = swanlab.create_eval(
     step=100,
-    dataset="cifar100-test",
+    dataset_name="cifar100-test",
     dataset_version="v1",
-    scoring_rule="accuracy@v1",
+    scoring_rule_ref="accuracy@v1",
     metric="accuracy",
     manifest_digest="<64 lowercase hex>",
 )

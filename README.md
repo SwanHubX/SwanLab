@@ -218,9 +218,9 @@ import swanlab
 # 需要已有在线 run（先 swanlab.init(...)）；manifest_digest 是 64 位小写 hex 的数据集摘要
 eval_run = swanlab.create_eval(
     step=100,
-    dataset="cifar100-test",
+    dataset_name="cifar100-test",
     dataset_version="v1",
-    scoring_rule="accuracy@v1",
+    scoring_rule_ref="accuracy@v1",
     metric="accuracy",
     manifest_digest="<64 lowercase hex>",
 )

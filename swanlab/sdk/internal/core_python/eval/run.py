@@ -40,15 +40,13 @@ class EvalRun:
         *,
         run_id: str,
         step: int,
-        dataset: str,
+        dataset_name: str,
         dataset_version: str,
-        scoring_rule: str,
+        scoring_rule_ref: str,
         metric: Optional[str] = None,
         metrics: Optional[list[str]] = None,
-        primary: Optional[str] = None,
-        checkpoint: Optional[Union[str, dict[str, Any]]] = None,
-        total_samples: Optional[int] = None,
-        dataset_key: Optional[str] = None,
+        checkpoint_id: Optional[Union[str, dict[str, Any]]] = None,
+        target_samples: Optional[int] = None,
         manifest_digest: Optional[str] = None,
         eval_id: Optional[str] = None,
         project_id: Optional[str] = None,
@@ -57,8 +55,8 @@ class EvalRun:
     ) -> None:
         if not isinstance(step, int) or isinstance(step, bool) or step < 0:
             raise ValueError(f"step must be a non-negative int, got {step!r}")
-        if not dataset:
-            raise ValueError("dataset must not be empty")
+        if not dataset_name:
+            raise ValueError("dataset_name must not be empty")
         if metric is not None and metrics is not None:
             raise ValueError("pass either metric= or metrics=, not both")
         declared = list(metrics) if metrics is not None else ([metric] if metric is not None else [])
@@ -68,37 +66,26 @@ class EvalRun:
             raise ValueError(f"metrics contains duplicates: {declared}")
         for item in declared:
             ensure_metric_id(item)
-        if primary is None:
-            if len(declared) > 1:
-                raise ValueError(
-                    f"primary= is required when declaring multiple metrics {declared}; "
-                    "the primary metric decides what the list page shows and what log_sample() "
-                    "reports to by default, and it must not be implied by array order"
-                )
-            primary = declared[0]
-        elif primary not in declared:
-            raise ValueError(f"primary {primary!r} is not among the declared metrics {declared}")
-        ensure_scoring_rule_ref(scoring_rule)
-        if total_samples is not None and (
-            not isinstance(total_samples, int) or isinstance(total_samples, bool) or total_samples < 0
+        ensure_scoring_rule_ref(scoring_rule_ref)
+        if target_samples is not None and (
+            not isinstance(target_samples, int) or isinstance(target_samples, bool) or target_samples < 0
         ):
-            raise ValueError(f"total_samples must be a non-negative int, got {total_samples!r}")
+            raise ValueError(f"target_samples must be a non-negative int, got {target_samples!r}")
 
         self.eval_id = eval_id or new_eval_id()
         if not is_valid_eval_id(self.eval_id):
             raise ValueError(f"eval_id must match ^[0-9a-f]{{32}}$, got {self.eval_id!r}")
 
         self.dataset_version = ensure_normalized_version(dataset_version)
-        self.dataset = dataset
-        self.scoring_rule = scoring_rule
+        self.dataset_name = dataset_name
+        self.scoring_rule_ref = scoring_rule_ref
         self.metrics = tuple(declared)
-        self.primary = primary
-        self.metric = primary
+        # metrics 有序；首项即主指标（与接口/DTO 的 metrics[0] 一致）。
+        self.metric = declared[0]
         self.run_id = run_id
         self.step = step
-        self.checkpoint = checkpoint
-        self.total_samples = total_samples
-        self.dataset_key = dataset_key
+        self.checkpoint_id = checkpoint_id
+        self.target_samples = target_samples
         self.project_id = project_id
         self.manifest_digest = manifest_digest
 
@@ -178,29 +165,23 @@ class EvalRun:
         return {
             "run_id": self.run_id,
             "step": self.step,
-            "dataset": self.dataset,
-            "dataset_key": self.dataset_key,
-            "dataset_name": self.dataset,
+            "dataset_name": self.dataset_name,
             "manifest_digest": self.manifest_digest,
             "dataset_version": self.dataset_version,
-            "scoring_rule": self.scoring_rule,
-            "metric": self.metric,
+            "scoring_rule_ref": self.scoring_rule_ref,
             "metrics": list(self.metrics),
-            "primary_metric": self.primary,
-            "checkpoint": self.checkpoint,
-            "total_samples": self.total_samples,
+            "checkpoint_id": self.checkpoint_id,
+            "target_samples": self.target_samples,
         }
 
     def _house_scope(self) -> dict[str, Any]:
-        """House 直写请求都带 projectId 与 datasetVersionId（= manifestDigest）。"""
-        return {"project_id": self.project_id, "dataset_version_id": self.manifest_digest}
+        """House 直写请求都带 projectId 与 manifestDigest（写入时即 manifest_digest）。"""
+        return {"project_id": self.project_id, "manifest_digest": self.manifest_digest}
 
     def _resolve_metric(self, metric: Optional[str]) -> str:
         if metric is None:
             return self.metric
-        if metric not in self.metrics:
-            raise ValueError(f"metric {metric!r} was not declared for this evaluation (declared: {list(self.metrics)})")
-        return metric
+        return ensure_metric_id(metric)
 
     # ---------------------------------------------------------------- report
 
@@ -369,7 +350,6 @@ class EvalRun:
         """
         validate_sample_id(sample_id)
         resolved_metric = self._resolve_metric(metric)
-        ensure_metric_id(resolved_metric)
         self._validate_sample_shape(sample_id, value, judged)
         self._validate_free_text(sample_id, output=output, reason=reason)
         prepared_media = prepare_media(media, state_dir=self._state_dir, eval_id=self.eval_id)
@@ -472,8 +452,8 @@ class EvalRun:
             if record.kind in ("aggregate", "sample"):
                 if not record.payload.get("project_id"):
                     record.payload["project_id"] = self.project_id
-                if not record.payload.get("dataset_version_id"):
-                    record.payload["dataset_version_id"] = self.manifest_digest
+                if not record.payload.get("manifest_digest"):
+                    record.payload["manifest_digest"] = self.manifest_digest
             try:
                 if record.kind == "sample":
                     self._upload_sample_media(record)
