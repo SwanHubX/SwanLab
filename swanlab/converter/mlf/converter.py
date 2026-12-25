@@ -24,8 +24,9 @@ class MLFlowConverter(BaseConverter):
     ) -> None:
         mlflow = vendor.mlflow
 
+        from mlflow.exceptions import MlflowException  # type: ignore
+
         import swanlab
-        from swanlab.vendor.mlflow.exceptions import MlflowException  # type: ignore
 
         client = mlflow.MlflowClient(tracking_uri=tracking_uri)
 
@@ -36,14 +37,22 @@ class MLFlowConverter(BaseConverter):
         if not ex:
             raise ValueError(f'Could not find MLflow experiment with id or name "{experiment}"')
 
-        runs = client.search_runs(ex.experiment_id)
+        # search_runs returns one page at a time; follow the token to the last page.
+        runs = []
+        page_token = None
+        while True:
+            page = client.search_runs(ex.experiment_id, page_token=page_token)
+            runs.extend(page)
+            page_token = page.token
+            if not page_token:
+                break
 
         if run_id is not None:
             runs = [r for r in runs if r.info.run_id == run_id]
             if not runs:
                 raise ValueError(f'Could not find MLflow run with id "{run_id}" in experiment "{ex.name}"')
 
-        print(f'Experiment "{ex.name}" — {len(runs)} run(s) to convert.')
+        print(f'Experiment "{ex.name}" - {len(runs)} run(s) to convert.')
 
         for run in runs:
             mlflow_run_id = run.info.run_id
@@ -82,6 +91,6 @@ class MLFlowConverter(BaseConverter):
                     swanlab_run.log({m.key: m.value}, step=m.step)
 
             swanlab_run.finish()
-            print(f"  ✓ Finished converting run: {mlflow_run_name or mlflow_run_id[:8]}")
+            print(f"  Finished converting run: {mlflow_run_name or mlflow_run_id[:8]}")
 
         print("All MLflow runs converted successfully.")
