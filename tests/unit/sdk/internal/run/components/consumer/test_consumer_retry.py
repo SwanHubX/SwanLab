@@ -21,6 +21,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 
 from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnRecord, ColumnType
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, MediaRecord, ScalarRecord
+from swanlab.proto.swanlab.save.v1.save_pb2 import SavePolicy, SaveRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogLevel
 from swanlab.sdk.internal.bus import RunEmitter
 from swanlab.sdk.internal.bus.events import LogEvent, MetricLogEvent
@@ -74,6 +75,47 @@ def test_retryable_error_logs_no_warning(monkeypatch, make_retry_consumer):
     assert warnings == []
 
 
+def test_idempotency_key_is_unique_per_logical_batch_and_stable_on_retry(make_retry_consumer):
+    """两个字段相同的独立 save 必须使用不同 Idempotency-Key；同一批重试复用原 key。"""
+    consumer, core, clock = make_retry_consumer()
+    core.supports_idempotency_keys = True
+
+    def save_record() -> SaveRecord:
+        return SaveRecord(
+            name="checkpoint.pt",
+            source_path="/tmp/checkpoint.pt",
+            policy=SavePolicy.SAVE_POLICY_NOW,
+        )
+
+    first = save_record()
+    consumer._save_batch.append(first)
+    consumer._flush()
+    assert core.upsert_batch.call_args.args == ("saves", [first])
+    first_key = core.upsert_batch.call_args.kwargs["idempotency_key"]
+    assert isinstance(first_key, str) and len(first_key) == 32
+
+    # 相同 payload 的第二个逻辑调用是合法的新保存，不能被服务端按同 key 去重掉。
+    second = save_record()
+    consumer._save_batch.append(second)
+    consumer._flush()
+    second_key = core.upsert_batch.call_args.kwargs["idempotency_key"]
+    assert second_key != first_key
+
+    third = save_record()
+    consumer._save_batch.append(third)
+    core.upsert_batch.side_effect = [CoreProtocolError("busy", retryable=True), None]
+    consumer._flush()
+    failed_key = core.upsert_batch.call_args.kwargs["idempotency_key"]
+    assert consumer._save_batch == [third]
+    assert consumer._batch_keys  # 失败批次仍保留 key 映射
+
+    clock.advance(0.5)
+    consumer._flush()
+    assert core.upsert_batch.call_args.kwargs["idempotency_key"] == failed_key
+    assert consumer._save_batch == []
+    assert not consumer._batch_keys
+
+
 def test_terminal_error_drops_batch_with_one_warning(monkeypatch, make_retry_consumer):
     warnings = []
     monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
@@ -104,6 +146,21 @@ def test_unknown_exception_is_terminal_and_dropped(monkeypatch, make_retry_consu
     assert consumer._scalar_batch == []
     assert consumer._retry_at is None
     assert len(warnings) == 1
+
+
+def test_session_not_found_is_terminal_rejection(monkeypatch, make_retry_consumer):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+    consumer, core, _ = make_retry_consumer()
+    consumer._scalar_batch.append(_scalar())
+    core.upsert_scalars.side_effect = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
+
+    consumer._flush()
+
+    assert consumer._scalar_batch == []
+    assert consumer._retry_at is None
+    assert len(warnings) == 1
+    assert "Dropping scalars records after terminal failure" in warnings[0][0]
 
 
 def test_buffer_cap_drops_new_records_and_rate_limits_warning(monkeypatch, make_retry_consumer):

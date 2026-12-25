@@ -222,31 +222,6 @@ func TestProfileValidate(t *testing.T) {
 	}
 }
 
-// TestParseExpiredAt 覆盖登录响应过期时间的多种排版。
-func TestParseExpiredAt(t *testing.T) {
-	want := time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)
-	cases := []string{
-		"2999-01-01T00:00:00.000000Z",
-		"2999-01-01T00:00:00Z",
-		"2999-01-01T00:00:00",
-	}
-	for _, tc := range cases {
-		got, err := parseExpiredAt(tc)
-		if err != nil {
-			t.Fatalf("parseExpiredAt(%q): %v", tc, err)
-		}
-		if !got.Equal(want) {
-			t.Fatalf("parseExpiredAt(%q) = %v, want %v", tc, got, want)
-		}
-	}
-	if _, err := parseExpiredAt(""); err == nil {
-		t.Fatal("empty expiredAt must be rejected")
-	}
-	if _, err := parseExpiredAt("tomorrow"); err == nil {
-		t.Fatal("unparsable expiredAt must be rejected")
-	}
-}
-
 // TestEncodedBodyPassthrough 覆盖 []byte 请求体直通（供预编码 payload 复用）。
 func TestEncodedBodyPassthrough(t *testing.T) {
 	raw := []byte(`{"a":1}`)

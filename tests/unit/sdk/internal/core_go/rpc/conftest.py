@@ -1,45 +1,36 @@
-"""core_go RPC 单元测试共享 Stub / Channel fixture。"""
+"""core_go RPC 单元测试共享 Fake Channel fixture。"""
 
-from typing import Optional
+from typing import Any, Dict, List, Optional, Tuple, Type, TypeVar
 
 import pytest
 
 from swanlab.sdk.internal.core_go.config import RPC_TIMEOUT, Stage
 
-
-class FakeRpcStub:
-    """按方法名记录调用并按需返回预置响应。"""
-
-    def __init__(self) -> None:
-        self.calls = []
-        self.responses = {}
-
-    def __getattr__(self, name: str):
-        if name.startswith("_"):
-            raise AttributeError(name)
-
-        def method(request, timeout=None):
-            self.calls.append((name, request, timeout))
-            return self.responses.get(name)
-
-        return method
+_RespT = TypeVar("_RespT")
 
 
 class FakeRpcChannel:
-    """记录调用 Stage 并直接透传给 FakeRpcStub 方法的假 Channel。"""
+    """记录调用路径、请求、响应类型、超时与 Stage 的假 HTTP Channel。"""
 
     def __init__(self) -> None:
-        self.raw = object()
-        self.stages = []
+        self.calls: List[Tuple[str, Any, Any, Optional[float]]] = []
+        self.stages: List[Any] = []
+        self.responses: Dict[str, Any] = {}
 
-    def call(self, method, request, timeout: Optional[float] = RPC_TIMEOUT, *, stage=Stage.RPC):
+    def call(
+        self,
+        path: str,
+        request: Any,
+        response_type: Type[_RespT],
+        timeout: Optional[float] = RPC_TIMEOUT,
+        *,
+        stage: Any = Stage.RPC,
+    ) -> _RespT:
+        self.calls.append((path, request, response_type, timeout))
         self.stages.append(stage)
-        return method(request, timeout=timeout)
-
-
-@pytest.fixture
-def fake_rpc_stub() -> FakeRpcStub:
-    return FakeRpcStub()
+        if path in self.responses:
+            return self.responses[path]
+        return response_type()
 
 
 @pytest.fixture

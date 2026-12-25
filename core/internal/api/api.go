@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
+	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 )
 
 // 秒级 Unix 时间戳的合法区间，对齐 Python utils/time.TIMESTAMP_S_MIN/MAX。
@@ -45,10 +46,17 @@ func (c *Client) Username() string { return c.http.Username() }
 // 项目
 // ---------------------------------------------------------------------------
 
+// legacyProjectWarning 提示项目不支持视图，文案与 Python 端
+// swanlab/deprecated/project.py 中 get_or_create_old_project 的告警一致。
+const legacyProjectWarning = "You are accessing a legacy project that does not support views. " +
+	"Legacy projects will no longer be supported in v0.11 and will be removed soon. " +
+	"Please create a new project or upgrade this project in the web app."
+
 // GetOrCreateProject 获取项目，不存在时创建，返回最终的项目信息。
 //
 // 流程：先查询，已存在直接返回（避免只写权限用户触发创建接口的 403）；404 时调用
 // 新接口创建，新接口 404（旧后端）回退旧接口且 409 视为已存在；最后重新查询。
+// 回退到旧接口说明后端还不支持视图，此时打印与 Python 端相同的告警。
 func (c *Client) GetOrCreateProject(ctx context.Context, username, name string, public bool) (*Project, error) {
 	owner := username
 	if owner == "" {
@@ -90,6 +98,7 @@ func (c *Client) GetOrCreateProject(ctx context.Context, username, name string, 
 		if legacyErr != nil && client.StatusCode(legacyErr) != http.StatusConflict {
 			return nil, legacyErr
 		}
+		console.Warning(legacyProjectWarning)
 	}
 	return c.getProject(ctx, queryPath)
 }
@@ -299,6 +308,20 @@ func (c *Client) UploadColumns(
 		Method:  http.MethodPost,
 		Path:    "/projects/" + pathSegment(username) + "/" + pathSegment(project) + "/series",
 		Body:    map[string]any{"series": columns},
+		Retries: client.NoRetries(),
+	})
+	return err
+}
+
+// UploadLegacyColumns 上报列定义（POST /experiment/{experimentID}/columns）。
+//
+// 只用于历史项目：后端在 Project.version != 0 时会拒绝该请求。
+// 请求体就是列定义数组，后端限制 3000 条以内。
+func (c *Client) UploadLegacyColumns(ctx context.Context, experimentID string, columns []LegacyColumn) error {
+	_, err := c.http.Do(ctx, client.Request{
+		Method:  http.MethodPost,
+		Path:    "/experiment/" + pathSegment(experimentID) + "/columns",
+		Body:    columns,
 		Retries: client.NoRetries(),
 	})
 	return err

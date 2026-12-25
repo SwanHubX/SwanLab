@@ -28,22 +28,24 @@ import (
 )
 
 type cloudAttachParams struct {
-	http         *client.Client
-	api          *api.Client
-	workspace    string
-	project      string
-	projectID    string
-	experimentID string
+	http           *client.Client
+	api            *api.Client
+	workspace      string
+	project        string
+	projectID      string
+	projectVersion int32
+	experimentID   string
 }
 
 // buildCloudResources 装配 uploader、未启动的 heartbeat 与 releaseFn，供首次直连或延迟接入共用。
 func (s *Session) buildCloudResources(params cloudAttachParams) (*cloudResources, error) {
 	senderOpts := sender.Options{
-		API:          params.api,
-		Username:     params.workspace,
-		Project:      params.project,
-		ProjectID:    params.projectID,
-		ExperimentID: params.experimentID,
+		API:            params.api,
+		Username:       params.workspace,
+		Project:        params.project,
+		ProjectID:      params.projectID,
+		ProjectVersion: params.projectVersion,
+		ExperimentID:   params.experimentID,
 		Files: sender.FileOptions{
 			MediaDir:  s.run.MediaDir(),
 			FilesDir:  s.run.FilesDir(),
@@ -229,12 +231,13 @@ func (s *Session) open(init sessionInit) error {
 	switch {
 	case init.cfg.NormalizedMode() == config.ModeOnline && !init.cfg.RecoverOnline:
 		res, err := s.buildCloudResources(cloudAttachParams{
-			http:         init.http,
-			api:          init.api,
-			workspace:    init.workspace,
-			project:      init.project,
-			projectID:    init.projectID,
-			experimentID: init.experimentID,
+			http:           init.http,
+			api:            init.api,
+			workspace:      init.workspace,
+			project:        init.project,
+			projectID:      init.projectID,
+			projectVersion: init.projectVersion,
+			experimentID:   init.experimentID,
 		})
 		if err != nil {
 			return err

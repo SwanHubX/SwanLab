@@ -86,7 +86,7 @@ class CoreGoBase(Generic[_StateT]):
     def _as_core_error(exc: BaseException, stage: Stage) -> CoreGoError:
         if isinstance(exc, CoreGoError):
             return exc
-        return CoreGoError(stage, ReasonCode.GRPC_ERROR, str(exc), cause=exc)
+        return CoreGoError(stage, ReasonCode.RPC_ERROR, str(exc), cause=exc)
 
     def _owned_by_current_process(self) -> bool:
         # 只拦真正的 os.fork()；macOS 默认 spawn，不会继承本对象。
@@ -156,6 +156,13 @@ class CoreGoBase(Generic[_StateT]):
                         launcher.close()
                 self._exit_code = launcher.exit_code
         finally:
+            # 恢复/重开控制连接后，当前 rpc 可能指向替换出的新 Channel，而 launcher
+            # 仍持有启动时的旧 Channel；这里显式关闭当前 Channel，保证 close/abort 释放完整。
+            channel = getattr(rpc, "_channel", None) if rpc is not None else None
+            close_channel = getattr(channel, "close", None)
+            if callable(close_channel):
+                with safe.block(level="debug", message=f"{self._teardown_log_prefix} channel {action} failed"):
+                    close_channel()
             with self._lock:
                 self._clear_transport_locked()
                 self._launcher = None

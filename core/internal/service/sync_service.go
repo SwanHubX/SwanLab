@@ -5,12 +5,10 @@ import (
 	"errors"
 	"sync"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/syncer"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
@@ -20,7 +18,7 @@ import (
 const syncOKMessage = "success"
 
 // SyncManager 是 SyncService 依赖的 sync 会话编排接口，由 syncer.Manager 实现；
-// gRPC 单测可注入 Fake，避免每个 RPC 用例都依赖磁盘扫描与云端交互。
+// 单测可注入 Fake，避免每个 RPC 用例都依赖磁盘扫描与云端交互。
 type SyncManager interface {
 	DeliverSyncStart(context.Context, syncer.StartOptions) (string, error)
 	DeliverSyncFlush(context.Context, string) (syncer.FlushResult, error)
@@ -31,10 +29,8 @@ type SyncManager interface {
 
 var _ SyncManager = (*syncer.Manager)(nil)
 
-// SyncService 实现 CoreSyncServiceServer 契约，按 gRPC 连接绑定并驱动本地 Run 离线同步会话。
+// SyncService 实现 CoreSyncService 契约，按连接绑定并驱动本地 Run 离线同步会话。
 type SyncService struct {
-	corev1.UnimplementedCoreSyncServiceServer
-
 	lifecycle *server.Lifecycle
 	syncs     SyncManager
 
@@ -44,7 +40,7 @@ type SyncService struct {
 	cleanups    *disconnectPool
 }
 
-// NewSyncService 创建 CoreSyncService gRPC 接入实例，关联服务生命周期与 syncer 管理器。
+// NewSyncService 创建 CoreSyncService 接入实例，关联服务生命周期与 syncer 管理器。
 func NewSyncService(controller *server.Controller, syncManager SyncManager) *SyncService {
 	var lifecycle *server.Lifecycle
 	if controller != nil {
@@ -59,18 +55,13 @@ func NewSyncService(controller *server.Controller, syncManager SyncManager) *Syn
 	}
 }
 
-// Register 将 CoreSyncService 注册到指定的 gRPC Server。
-func (s *SyncService) Register(g *grpc.Server) {
-	corev1.RegisterCoreSyncServiceServer(g, s)
-}
-
 func (s *SyncService) requireActive() error {
 	if s.lifecycle == nil {
 		return nil
 	}
 	switch s.lifecycle.Get() {
 	case server.StateStopping, server.StateClosed:
-		return status.Error(codes.FailedPrecondition, "service is stopping or closed")
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, "service is stopping or closed")
 	default:
 		return nil
 	}
@@ -85,11 +76,11 @@ func (s *SyncService) DeliverSyncStart(
 		return nil, err
 	}
 	if req == nil || req.GetCoreSettings() == nil {
-		return nil, status.Error(codes.InvalidArgument, "core_settings must not be nil")
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, "core_settings must not be nil")
 	}
 	settings, err := protoToSettings(req.GetCoreSettings())
 	if err != nil {
-		return nil, status.Error(codes.InvalidArgument, err.Error())
+		return nil, rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	}
 
 	connID := syncConnID(ctx)
@@ -114,7 +105,7 @@ func (s *SyncService) DeliverSyncStart(
 
 	if !s.commitConnSession(ctx, connID, sid) {
 		s.cleanupDisconnected(sid)
-		return nil, status.Error(codes.Canceled, "client connection closed during DeliverSyncStart")
+		return nil, rpcstatus.Error(rpcstatus.Canceled, "client connection closed during DeliverSyncStart")
 	}
 	return &corev1.DeliverSyncStartResponse{Success: true, Message: syncOKMessage}, nil
 }
@@ -129,13 +120,13 @@ func (s *SyncService) DeliverSyncFlush(
 	}
 	sid, ok := s.boundSession(syncConnID(ctx))
 	if !ok {
-		return nil, status.Error(codes.FailedPrecondition, "sync session not started; call DeliverSyncStart first")
+		return nil, rpcstatus.Error(rpcstatus.FailedPrecondition, "sync session not started; call DeliverSyncStart first")
 	}
 
 	res, err := s.syncs.DeliverSyncFlush(ctx, sid)
 	if err != nil {
 		if errors.Is(err, syncer.ErrSessionNotFound) || errors.Is(err, syncer.ErrInvalidState) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
+			return nil, rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 		}
 		if ctxErr := syncContextStatus(ctx, err); ctxErr != nil {
 			return nil, ctxErr
@@ -188,13 +179,13 @@ func (s *SyncService) ConfirmSyncFinish(
 	connID := syncConnID(ctx)
 	sid, ok := s.boundSession(connID)
 	if !ok {
-		return nil, status.Error(codes.FailedPrecondition, "sync session not started; call DeliverSyncStart first")
+		return nil, rpcstatus.Error(rpcstatus.FailedPrecondition, "sync session not started; call DeliverSyncStart first")
 	}
 
 	res, err := s.syncs.ConfirmSyncFinish(ctx, sid)
 	if err != nil {
 		if errors.Is(err, syncer.ErrInvalidState) {
-			return nil, status.Error(codes.FailedPrecondition, err.Error())
+			return nil, rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 		}
 		if ctxErr := syncContextStatus(ctx, err); ctxErr != nil {
 			return nil, ctxErr
@@ -248,13 +239,13 @@ func (s *SyncService) reserveConn(ctx context.Context, connID uint64) error {
 	s.connMu.Lock()
 	defer s.connMu.Unlock()
 	if s.cleanups.isClosed() || server.IsConnClosed(ctx) {
-		return status.Error(codes.Canceled, "client connection closed")
+		return rpcstatus.Error(rpcstatus.Canceled, "client connection closed")
 	}
 	if _, exists := s.byConn[connID]; exists {
-		return status.Error(codes.FailedPrecondition, "sync session already active on this connection")
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, "sync session already active on this connection")
 	}
 	if _, pending := s.pendingConn[connID]; pending {
-		return status.Error(codes.FailedPrecondition, "sync session start already in progress on this connection")
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, "sync session start already in progress on this connection")
 	}
 	s.pendingConn[connID] = struct{}{}
 	return nil
@@ -315,10 +306,10 @@ func isSyncStartRejection(err error) bool {
 
 func syncContextStatus(ctx context.Context, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return status.Error(codes.DeadlineExceeded, err.Error())
+		return rpcstatus.Error(rpcstatus.DeadlineExceeded, err.Error())
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-		return status.Error(codes.Canceled, err.Error())
+		return rpcstatus.Error(rpcstatus.Canceled, err.Error())
 	}
 	return nil
 }
@@ -326,22 +317,22 @@ func syncContextStatus(ctx context.Context, err error) error {
 func syncStatus(err error) error {
 	switch {
 	case errors.Is(err, syncer.ErrEmptySessionID):
-		return status.Error(codes.InvalidArgument, err.Error())
+		return rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	case errors.Is(err, syncer.ErrSessionNotFound):
-		return status.Error(codes.NotFound, err.Error())
+		return rpcstatus.Error(rpcstatus.NotFound, err.Error())
 	case errors.Is(err, syncer.ErrInvalidState):
-		return status.Error(codes.FailedPrecondition, err.Error())
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
 	case errors.Is(err, syncer.ErrInvalidSettings),
 		errors.Is(err, syncer.ErrInvalidStartRecord),
 		errors.Is(err, syncer.ErrInvalidSyncRange):
-		return status.Error(codes.InvalidArgument, err.Error())
+		return rpcstatus.Error(rpcstatus.InvalidArgument, err.Error())
 	case errors.Is(err, syncer.ErrTooManySessions):
-		return status.Error(codes.ResourceExhausted, err.Error())
+		return rpcstatus.Error(rpcstatus.ResourceExhausted, err.Error())
 	case errors.Is(err, context.DeadlineExceeded):
-		return status.Error(codes.DeadlineExceeded, err.Error())
+		return rpcstatus.Error(rpcstatus.DeadlineExceeded, err.Error())
 	case errors.Is(err, context.Canceled):
-		return status.Error(codes.Canceled, err.Error())
+		return rpcstatus.Error(rpcstatus.Canceled, err.Error())
 	default:
-		return status.Error(codes.Internal, err.Error())
+		return rpcstatus.Error(rpcstatus.Internal, err.Error())
 	}
 }

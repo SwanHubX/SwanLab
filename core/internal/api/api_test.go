@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,31 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/clienttest"
 )
+
+// captureStderr 捕获 fn 执行期间写到 os.Stderr 的内容。
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	defer func() { os.Stderr = old }()
+
+	fn()
+
+	os.Stderr = old
+	_ = w.Close()
+	out := <-done
+	_ = r.Close()
+	return out
+}
 
 // TestCreateExperimentCreatesNew 覆盖 201 分支：新建实验以「发起请求的当前 UTC 时间」
 // 作为 createdAt，且缺失字段从请求体中剔除。
@@ -242,7 +269,7 @@ func TestGetOrCreateProjectCreates(t *testing.T) {
 }
 
 // TestGetOrCreateProjectFallsBackToLegacy 覆盖旧后端：新接口 404 时调用旧接口，
-// 409（已存在）视为成功。
+// 409（已存在）视为成功，并打印与 Python 端相同的告警。
 func TestGetOrCreateProjectFallsBackToLegacy(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var created bool
@@ -260,8 +287,15 @@ func TestGetOrCreateProjectFallsBackToLegacy(t *testing.T) {
 	})
 
 	svc, _ := newTestClient(t, cloud, client.Options{})
-	if _, err := svc.GetOrCreateProject(context.Background(), "alice", "demo", false); err != nil {
-		t.Fatalf("get or create project: %v", err)
+	var projectErr error
+	stderr := captureStderr(t, func() {
+		_, projectErr = svc.GetOrCreateProject(context.Background(), "alice", "demo", false)
+	})
+	if projectErr != nil {
+		t.Fatalf("get or create project: %v", projectErr)
+	}
+	if !strings.Contains(stderr, legacyProjectWarning) {
+		t.Fatalf("stderr = %q, want it to contain %q", stderr, legacyProjectWarning)
 	}
 	legacyReqs := cloud.RequestsFor(http.MethodPost, "/api/project")
 	if len(legacyReqs) != 1 {

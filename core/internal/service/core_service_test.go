@@ -2,25 +2,22 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/stats"
-	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/config"
 	"github.com/swanhubx/swanlab/core/internal/manager"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	columnv1 "github.com/swanhubx/swanlab/core/proto/swanlab/metric/column/v1"
@@ -33,13 +30,18 @@ import (
 )
 
 const (
-	bufconnSize      = 1 << 20
 	callTimeout      = 2 * time.Second
 	noShutdownWindow = 200 * time.Millisecond
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func TestDefaultSessionLeaseIsThirtyMinutes(t *testing.T) {
+	if DefaultSessionLease != 30*time.Minute {
+		t.Fatalf("DefaultSessionLease = %v, want 30m", DefaultSessionLease)
+	}
 }
 
 // fakeManager 只实现 service 用到的编排接口，用于验证 RPC 契约与错误映射。
@@ -279,40 +281,35 @@ func (f *fakeManager) disconnectedSnapshot() []string {
 }
 
 type testEnv struct {
-	client corev1.CoreServiceClient
+	client *httpTestClient
 	ctrl   *server.Controller
 	runs   *fakeManager
 }
 
-func dialBufconn(t *testing.T, lis *bufconn.Listener) (*grpc.ClientConn, corev1.CoreServiceClient) {
-	t.Helper()
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
-			return lis.DialContext(context.Background())
-		}),
-	)
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return conn, corev1.NewCoreServiceClient(conn)
-}
-
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
-	g := grpc.NewServer()
-	ctrl := server.NewController(g, 2*time.Second)
+	srv := server.NewServer(server.Config{})
+	ctrl := server.NewController(srv, 2*time.Second)
 	runs := newFakeManager()
-	NewCoreService(ctrl, runs).Register(g)
-	lis := bufconn.Listen(bufconnSize)
-	go func() { _ = g.Serve(lis) }()
+	server.RegisterCoreService(srv, NewCoreService(ctrl, runs))
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(lis)
+	}()
+	client := newHTTPTestClient(t, lis.Addr().String())
 	t.Cleanup(func() {
+		_ = client.Close()
 		ctrl.Shutdown("test-cleanup")
 		<-ctrl.Done()
+		_ = lis.Close()
+		<-serveDone
 	})
-	_, client := dialBufconn(t, lis)
 	return &testEnv{client: client, ctrl: ctrl, runs: runs}
 }
 
@@ -403,7 +400,7 @@ func TestRunRPCsRejectedBeforeReady(t *testing.T) {
 			return err
 		},
 	} {
-		if err := call(); status.Code(err) != codes.FailedPrecondition {
+		if err := call(); rpcstatus.CodeOf(err) != rpcstatus.FailedPrecondition {
 			t.Fatalf("%s before ready: err=%v, want FailedPrecondition", name, err)
 		}
 	}
@@ -458,7 +455,7 @@ func TestDeliverRunStartRecoverOnlineAllowsEmptyPath(t *testing.T) {
 	if _, err = env.client.DeliverRunStart(callCtx(t), &corev1.DeliverRunStartRequest{
 		CoreSettings: noRecover,
 		StartRecord:  &runv1.StartRecord{Project: "demo", Id: "run-normal"},
-	}); status.Code(err) != codes.InvalidArgument {
+	}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("normal online empty path err=%v, want InvalidArgument", err)
 	}
 }
@@ -470,12 +467,12 @@ func TestDeliverRunStartValidatesRequest(t *testing.T) {
 
 	if _, err := env.client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
 		CoreSettings: validSettings(t),
-	}); status.Code(err) != codes.InvalidArgument {
+	}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("missing start_record err=%v, want InvalidArgument", err)
 	}
 	if _, err := env.client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
 		StartRecord: &runv1.StartRecord{},
-	}); status.Code(err) != codes.InvalidArgument {
+	}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("missing core_settings err=%v, want InvalidArgument", err)
 	}
 
@@ -484,7 +481,7 @@ func TestDeliverRunStartValidatesRequest(t *testing.T) {
 	if _, err := env.client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
 		CoreSettings: settings,
 		StartRecord:  &runv1.StartRecord{},
-	}); status.Code(err) != codes.InvalidArgument {
+	}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("zero save_size err=%v, want InvalidArgument", err)
 	}
 }
@@ -509,12 +506,12 @@ func TestDeliverRunStartMapsCloudErrors(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
-		want codes.Code
+		want rpcstatus.Code
 	}{
-		{"auth", client.ErrNotAuthenticated, codes.Unauthenticated},
-		{"not found", &client.APIError{StatusCode: 404}, codes.NotFound},
-		{"unavailable", &client.APIError{StatusCode: 503, Retryable: true}, codes.Unavailable},
-		{"invalid start", fmt.Errorf("start: %w", manager.ErrInvalidStartRecord), codes.InvalidArgument},
+		{"auth", client.ErrNotAuthenticated, rpcstatus.Unauthenticated},
+		{"not found", &client.APIError{StatusCode: 404}, rpcstatus.NotFound},
+		{"unavailable", &client.APIError{StatusCode: 503, Retryable: true}, rpcstatus.Unavailable},
+		{"invalid start", fmt.Errorf("start: %w", manager.ErrInvalidStartRecord), rpcstatus.InvalidArgument},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -525,7 +522,7 @@ func TestDeliverRunStartMapsCloudErrors(t *testing.T) {
 				CoreSettings: validSettings(t),
 				StartRecord:  &runv1.StartRecord{},
 			})
-			if code := status.Code(err); code != tc.want {
+			if code := rpcstatus.CodeOf(err); code != tc.want {
 				t.Fatalf("code = %v, want %v (err=%v)", code, tc.want, err)
 			}
 		})
@@ -768,7 +765,7 @@ func TestUpsertStoreUnavailableMapsFailedPrecondition(t *testing.T) {
 		SessionId: handle,
 		Data:      []*datav1.ScalarRecord{{Key: "loss"}},
 	})
-	if code := status.Code(err); code != codes.FailedPrecondition {
+	if code := rpcstatus.CodeOf(err); code != rpcstatus.FailedPrecondition {
 		t.Fatalf("code = %v, want FailedPrecondition (err=%v)", code, err)
 	}
 }
@@ -809,14 +806,14 @@ func TestUpsertRPCsMapErrors(t *testing.T) {
 	tests := []struct {
 		name string
 		err  error
-		want codes.Code
+		want rpcstatus.Code
 	}{
-		{"not running", manager.ErrNotRunning, codes.FailedPrecondition},
-		{"overloaded", manager.ErrOverloaded, codes.ResourceExhausted},
-		{"invalid record", manager.ErrInvalidRecord, codes.InvalidArgument},
-		{"request too large", manager.ErrRequestTooLarge, codes.InvalidArgument},
-		{"unknown session", manager.ErrSessionNotFound, codes.NotFound},
-		{"empty session", manager.ErrEmptySessionID, codes.InvalidArgument},
+		{"not running", manager.ErrNotRunning, rpcstatus.FailedPrecondition},
+		{"overloaded", manager.ErrOverloaded, rpcstatus.ResourceExhausted},
+		{"invalid record", manager.ErrInvalidRecord, rpcstatus.InvalidArgument},
+		{"request too large", manager.ErrRequestTooLarge, rpcstatus.InvalidArgument},
+		{"unknown session", manager.ErrSessionNotFound, rpcstatus.NotFound},
+		{"empty session", manager.ErrEmptySessionID, rpcstatus.InvalidArgument},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -825,7 +822,7 @@ func TestUpsertRPCsMapErrors(t *testing.T) {
 				SessionId: handle,
 				Data:      []*datav1.ScalarRecord{{Key: "loss"}},
 			})
-			if status.Code(err) != tc.want {
+			if rpcstatus.CodeOf(err) != tc.want {
 				t.Fatalf("err=%v, want code %s", err, tc.want)
 			}
 		})
@@ -881,13 +878,13 @@ func TestRunLifecycleAndErrorMapping(t *testing.T) {
 	spinup(t, env)
 	ctx := callCtx(t)
 
-	if _, err := env.client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{}); status.Code(err) != codes.InvalidArgument {
+	if _, err := env.client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("missing start_record err=%v, want InvalidArgument", err)
 	}
-	if _, err := env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{}); status.Code(err) != codes.InvalidArgument {
+	if _, err := env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("empty handle err=%v, want InvalidArgument", err)
 	}
-	if _, err := env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{SessionId: "missing"}); status.Code(err) != codes.NotFound {
+	if _, err := env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{SessionId: "missing"}); rpcstatus.CodeOf(err) != rpcstatus.NotFound {
 		t.Fatalf("unknown handle err=%v, want NotFound", err)
 	}
 
@@ -896,7 +893,7 @@ func TestRunLifecycleAndErrorMapping(t *testing.T) {
 	if err != nil || resp.GetStats().GetState() != operationv1.CoreState_CORE_STATE_RUNNING {
 		t.Fatalf("running stats: resp=%v err=%v", resp, err)
 	}
-	if _, err = env.client.ConfirmRunFinish(ctx, &corev1.ConfirmRunFinishRequest{SessionId: handle}); status.Code(err) != codes.FailedPrecondition {
+	if _, err = env.client.ConfirmRunFinish(ctx, &corev1.ConfirmRunFinishRequest{SessionId: handle}); rpcstatus.CodeOf(err) != rpcstatus.FailedPrecondition {
 		t.Fatalf("early confirm err=%v, want FailedPrecondition", err)
 	}
 	if _, err = env.client.DeliverRunFinish(ctx, &corev1.DeliverRunFinishRequest{
@@ -920,7 +917,7 @@ func TestRunLifecycleAndErrorMapping(t *testing.T) {
 		t.Fatal("ConfirmRunFinish must not stop the server")
 	case <-time.After(noShutdownWindow):
 	}
-	if _, err := env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{SessionId: handle}); status.Code(err) != codes.NotFound {
+	if _, err := env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{SessionId: handle}); rpcstatus.CodeOf(err) != rpcstatus.NotFound {
 		t.Fatalf("released handle err=%v, want NotFound", err)
 	}
 }
@@ -931,7 +928,7 @@ func TestDeliverRunFinishValidationAndFailureResponse(t *testing.T) {
 	ctx := callCtx(t)
 	handle := startRun(t, env, &runv1.StartRecord{})
 
-	if _, err := env.client.DeliverRunFinish(ctx, &corev1.DeliverRunFinishRequest{SessionId: handle}); status.Code(err) != codes.InvalidArgument {
+	if _, err := env.client.DeliverRunFinish(ctx, &corev1.DeliverRunFinishRequest{SessionId: handle}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
 		t.Fatalf("missing finish_record err=%v, want InvalidArgument", err)
 	}
 
@@ -1000,7 +997,7 @@ func TestConfirmRunFinishCarriesReleaseFailure(t *testing.T) {
 
 func TestConfirmRunFinishUnbindsSessionWhenReleasedWithFailure(t *testing.T) {
 	env := newTrackedTestEnv(t, 2*time.Second)
-	conn, client := env.dial(t)
+	client := env.dial(t)
 	ctx := callCtx(t)
 	if _, err := client.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
 		t.Fatalf("SpinupService: %v", err)
@@ -1038,8 +1035,8 @@ func TestConfirmRunFinishUnbindsSessionWhenReleasedWithFailure(t *testing.T) {
 	}
 
 	// 会话已随 failure 清理并解绑，连接断开不得触发 DisconnectSession。
-	if closeErr := conn.Close(); closeErr != nil {
-		t.Fatalf("conn.Close: %v", closeErr)
+	if closeErr := client.Close(); closeErr != nil {
+		t.Fatalf("client.Close: %v", closeErr)
 	}
 	time.Sleep(30 * time.Millisecond)
 	if got := env.runs.disconnectedSnapshot(); len(got) != 0 {
@@ -1068,7 +1065,7 @@ func TestConfirmRunFinishRetryableReleaseReturnsUnavailable(t *testing.T) {
 	env.runs.mu.Unlock()
 
 	_, err := env.client.ConfirmRunFinish(ctx, &corev1.ConfirmRunFinishRequest{SessionId: handle})
-	if code := status.Code(err); code != codes.Unavailable {
+	if code := rpcstatus.CodeOf(err); code != rpcstatus.Unavailable {
 		t.Fatalf("code = %v, want Unavailable (err=%v)", code, err)
 	}
 	if _, err = env.client.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{SessionId: handle}); err != nil {
@@ -1078,7 +1075,7 @@ func TestConfirmRunFinishRetryableReleaseReturnsUnavailable(t *testing.T) {
 
 func TestManagerStatusMapsSessionCapacity(t *testing.T) {
 	err := managerStatus(fmt.Errorf("start: %w", manager.ErrTooManySessions))
-	if code := status.Code(err); code != codes.ResourceExhausted {
+	if code := rpcstatus.CodeOf(err); code != rpcstatus.ResourceExhausted {
 		t.Fatalf("code = %v, want ResourceExhausted", code)
 	}
 }
@@ -1087,15 +1084,15 @@ func TestManagerStatusMapsRunFailureAndTimeout(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
-		want codes.Code
+		want rpcstatus.Code
 	}{
-		{"failed", fmt.Errorf("confirm: %w", manager.ErrRunFailed), codes.FailedPrecondition},
-		{"deadline", fmt.Errorf("wait: %w", context.DeadlineExceeded), codes.DeadlineExceeded},
-		{"canceled", fmt.Errorf("wait: %w", context.Canceled), codes.Canceled},
+		{"failed", fmt.Errorf("confirm: %w", manager.ErrRunFailed), rpcstatus.FailedPrecondition},
+		{"deadline", fmt.Errorf("wait: %w", context.DeadlineExceeded), rpcstatus.DeadlineExceeded},
+		{"canceled", fmt.Errorf("wait: %w", context.Canceled), rpcstatus.Canceled},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if code := status.Code(managerStatus(tc.err)); code != tc.want {
+			if code := rpcstatus.CodeOf(managerStatus(tc.err)); code != tc.want {
 				t.Fatalf("code = %v, want %v", code, tc.want)
 			}
 		})
@@ -1106,20 +1103,20 @@ func TestManagerStatusMapsClientErrors(t *testing.T) {
 	cases := []struct {
 		name string
 		err  error
-		want codes.Code
+		want rpcstatus.Code
 	}{
-		{"invalid settings", manager.ErrInvalidSettings, codes.InvalidArgument},
-		{"invalid start", fmt.Errorf("start: %w", manager.ErrInvalidStartRecord), codes.InvalidArgument},
-		{"invalid finish", fmt.Errorf("finish: %w", manager.ErrInvalidFinishRecord), codes.InvalidArgument},
-		{"missing key", client.ErrMissingAPIKey, codes.InvalidArgument},
-		{"auth", fmt.Errorf("start: %w", client.ErrNotAuthenticated), codes.Unauthenticated},
-		{"not found", &client.APIError{StatusCode: 404}, codes.NotFound},
-		{"unavailable", &client.APIError{StatusCode: 503, Retryable: true}, codes.Unavailable},
-		{"bad request", &client.APIError{StatusCode: 400}, codes.Internal},
+		{"invalid settings", manager.ErrInvalidSettings, rpcstatus.InvalidArgument},
+		{"invalid start", fmt.Errorf("start: %w", manager.ErrInvalidStartRecord), rpcstatus.InvalidArgument},
+		{"invalid finish", fmt.Errorf("finish: %w", manager.ErrInvalidFinishRecord), rpcstatus.InvalidArgument},
+		{"missing key", client.ErrMissingAPIKey, rpcstatus.InvalidArgument},
+		{"auth", fmt.Errorf("start: %w", client.ErrNotAuthenticated), rpcstatus.Unauthenticated},
+		{"not found", &client.APIError{StatusCode: 404}, rpcstatus.NotFound},
+		{"unavailable", &client.APIError{StatusCode: 503, Retryable: true}, rpcstatus.Unavailable},
+		{"bad request", &client.APIError{StatusCode: 400}, rpcstatus.Internal},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if code := status.Code(managerStatus(tc.err)); code != tc.want {
+			if code := rpcstatus.CodeOf(managerStatus(tc.err)); code != tc.want {
 				t.Fatalf("code = %v, want %v", code, tc.want)
 			}
 		})
@@ -1148,26 +1145,33 @@ type trackedTestEnv struct {
 	svc     *CoreService
 	tracker *server.ConnTracker
 	runs    *fakeManager
-	lis     *bufconn.Listener
+	addr    string
 }
 
 func newTrackedTestEnv(t *testing.T, grace time.Duration) *trackedTestEnv {
 	t.Helper()
 	tracker := server.NewConnTracker()
-	g := grpc.NewServer(grpc.StatsHandler(tracker))
-	ctrl := server.NewController(g, grace)
+	srv := server.NewServer(server.Config{
+		ConnContext: tracker.ConnContext,
+		ConnState:   tracker.ConnState,
+	})
+	ctrl := server.NewController(srv, grace)
 	runs := newFakeManager()
 	runs.disconnectNotify = make(chan string, 16)
 	svc := NewCoreService(ctrl, runs)
+	svc.sessionLease = 40 * time.Millisecond
 	tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	ctrl.SetOnShutdown(svc.WaitDisconnectCleanups)
-	svc.Register(g)
+	server.RegisterCoreService(srv, svc)
 
-	lis := bufconn.Listen(bufconnSize)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		_ = g.Serve(lis)
+		_ = srv.Serve(lis)
 	}()
 
 	t.Cleanup(func() {
@@ -1176,18 +1180,18 @@ func newTrackedTestEnv(t *testing.T, grace time.Duration) *trackedTestEnv {
 		_ = lis.Close()
 		<-serveDone
 	})
-	return &trackedTestEnv{ctrl: ctrl, svc: svc, tracker: tracker, runs: runs, lis: lis}
+	return &trackedTestEnv{ctrl: ctrl, svc: svc, tracker: tracker, runs: runs, addr: lis.Addr().String()}
 }
 
-func (e *trackedTestEnv) dial(t *testing.T) (*grpc.ClientConn, corev1.CoreServiceClient) {
+func (e *trackedTestEnv) dial(t *testing.T) *httpTestClient {
 	t.Helper()
-	return dialBufconn(t, e.lis)
+	return newHTTPTestClient(t, e.addr)
 }
 
 func TestConnDisconnectCleansOnlyDisconnectedClientSessions(t *testing.T) {
 	env := newTrackedTestEnv(t, 2*time.Second)
-	connA, clientA := env.dial(t)
-	connB, clientB := env.dial(t)
+	clientA := env.dial(t)
+	clientB := env.dial(t)
 
 	ctx := callCtx(t)
 	if _, err := clientA.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
@@ -1220,8 +1224,8 @@ func TestConnDisconnectCleansOnlyDisconnectedClientSessions(t *testing.T) {
 	}); confErr != nil {
 		t.Fatalf("ConfirmRunFinish A: %v", confErr)
 	}
-	if closeErr := connA.Close(); closeErr != nil {
-		t.Fatalf("connA.Close: %v", closeErr)
+	if closeErr := clientA.Close(); closeErr != nil {
+		t.Fatalf("clientA.Close: %v", closeErr)
 	}
 
 	// B 仍在运行，确认未被 A 的断连误伤。
@@ -1236,8 +1240,8 @@ func TestConnDisconnectCleansOnlyDisconnectedClientSessions(t *testing.T) {
 	}
 
 	// B 未经 finish 直接断开连接：服务端自动清理 B 的会话。
-	if closeErr := connB.Close(); closeErr != nil {
-		t.Fatalf("connB.Close: %v", closeErr)
+	if closeErr := clientB.Close(); closeErr != nil {
+		t.Fatalf("clientB.Close: %v", closeErr)
 	}
 	select {
 	case sid := <-env.runs.disconnectNotify:
@@ -1251,8 +1255,13 @@ func TestConnDisconnectCleansOnlyDisconnectedClientSessions(t *testing.T) {
 
 func TestDuplicateDisconnectIsIdempotent(t *testing.T) {
 	env := newTrackedTestEnv(t, 2*time.Second)
-	connCtx := env.tracker.TagConn(context.Background(), &stats.ConnTagInfo{})
-	env.tracker.HandleConn(connCtx, &stats.ConnBegin{})
+	c, cPeer := net.Pipe()
+	t.Cleanup(func() {
+		_ = c.Close()
+		_ = cPeer.Close()
+	})
+	connCtx := env.tracker.ConnContext(context.Background(), c)
+	env.tracker.ConnState(c, http.StateNew)
 
 	ctx := callCtx(t)
 	if _, err := env.svc.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
@@ -1269,8 +1278,8 @@ func TestDuplicateDisconnectIsIdempotent(t *testing.T) {
 	if !ok {
 		t.Fatal("expected connID in tagged context")
 	}
-	env.tracker.HandleConn(connCtx, &stats.ConnEnd{})
-	env.tracker.HandleConn(connCtx, &stats.ConnEnd{})
+	env.tracker.ConnState(c, http.StateClosed)
+	env.tracker.ConnState(c, http.StateClosed)
 	env.svc.HandleConnDisconnect(connID)
 
 	select {
@@ -1288,8 +1297,13 @@ func TestDuplicateDisconnectIsIdempotent(t *testing.T) {
 
 func TestDisconnectDuringDeliverRunStartCleansOrphanSession(t *testing.T) {
 	env := newTrackedTestEnv(t, 2*time.Second)
-	connCtx := env.tracker.TagConn(context.Background(), &stats.ConnTagInfo{})
-	env.tracker.HandleConn(connCtx, &stats.ConnBegin{})
+	c, cPeer := net.Pipe()
+	t.Cleanup(func() {
+		_ = c.Close()
+		_ = cPeer.Close()
+	})
+	connCtx := env.tracker.ConnContext(context.Background(), c)
+	env.tracker.ConnState(c, http.StateNew)
 
 	ctx := callCtx(t)
 	if _, err := env.svc.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
@@ -1297,15 +1311,15 @@ func TestDisconnectDuringDeliverRunStartCleansOrphanSession(t *testing.T) {
 	}
 	// 模拟 DeliverRunStart 执行期间底层连接突然断开的竞态。
 	env.runs.onStart = func() {
-		env.tracker.HandleConn(connCtx, &stats.ConnEnd{})
+		env.tracker.ConnState(c, http.StateClosed)
 	}
 
 	_, err := env.svc.DeliverRunStart(connCtx, &corev1.DeliverRunStartRequest{
 		CoreSettings: validSettings(t),
 		StartRecord:  &runv1.StartRecord{Project: "smoke"},
 	})
-	if status.Code(err) != codes.Canceled {
-		t.Fatalf("DeliverRunStart code = %v, want Canceled (err=%v)", status.Code(err), err)
+	if rpcstatus.CodeOf(err) != rpcstatus.Canceled {
+		t.Fatalf("DeliverRunStart code = %v, want Canceled (err=%v)", rpcstatus.CodeOf(err), err)
 	}
 
 	select {
@@ -1322,9 +1336,9 @@ func TestConcurrentClientsSessionLimitAndRecovery(t *testing.T) {
 	env := newTrackedTestEnv(t, 2*time.Second)
 	env.runs.maxSessions = 2
 
-	conn1, client1 := env.dial(t)
-	_, client2 := env.dial(t)
-	_, client3 := env.dial(t)
+	client1 := env.dial(t)
+	client2 := env.dial(t)
+	client3 := env.dial(t)
 
 	ctx := callCtx(t)
 	if _, err := client1.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
@@ -1343,13 +1357,13 @@ func TestConcurrentClientsSessionLimitAndRecovery(t *testing.T) {
 	if _, err := client2.DeliverRunStart(ctx, req()); err != nil {
 		t.Fatalf("client2 DeliverRunStart: %v", err)
 	}
-	if _, err := client3.DeliverRunStart(ctx, req()); status.Code(err) != codes.ResourceExhausted {
-		t.Fatalf("client3 over-limit code = %v, want ResourceExhausted", status.Code(err))
+	if _, err := client3.DeliverRunStart(ctx, req()); rpcstatus.CodeOf(err) != rpcstatus.ResourceExhausted {
+		t.Fatalf("client3 over-limit code = %v, want ResourceExhausted", rpcstatus.CodeOf(err))
 	}
 
 	// 客户端 1 异常断开后，会话清理释放槽位，客户端 3 可以立刻重新启动。
-	if err := conn1.Close(); err != nil {
-		t.Fatalf("conn1.Close: %v", err)
+	if err := client1.Close(); err != nil {
+		t.Fatalf("client1.Close: %v", err)
 	}
 	select {
 	case <-env.runs.disconnectNotify:
@@ -1371,7 +1385,7 @@ func TestWaitDisconnectCleanupsCancelsSlowDrainOnShutdown(t *testing.T) {
 		close(canceled)
 	}
 
-	conn, client := env.dial(t)
+	client := env.dial(t)
 	ctx := callCtx(t)
 	if _, err := client.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
 		t.Fatalf("SpinupService: %v", err)
@@ -1382,8 +1396,8 @@ func TestWaitDisconnectCleanupsCancelsSlowDrainOnShutdown(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DeliverRunStart: %v", err)
 	}
-	if err := conn.Close(); err != nil {
-		t.Fatalf("conn.Close: %v", err)
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close: %v", err)
 	}
 
 	select {
@@ -1402,6 +1416,527 @@ func TestWaitDisconnectCleanupsCancelsSlowDrainOnShutdown(t *testing.T) {
 	}
 }
 
+func waitForCondition(t *testing.T, description string, timeout time.Duration, predicate func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if predicate() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", description)
+}
+
+func (e *trackedTestEnv) sessionDetached(sessionID string) bool {
+	e.svc.connMu.Lock()
+	defer e.svc.connMu.Unlock()
+	binding := e.svc.sessions[sessionID]
+	return binding != nil && binding.detached && binding.connID == 0
+}
+
+func startTrackedRun(t *testing.T, client *httpTestClient) *corev1.DeliverRunStartResponse {
+	t.Helper()
+	ctx := callCtx(t)
+	resp, err := client.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
+		CoreSettings:          validSettings(t),
+		StartRecord:           &runv1.StartRecord{Project: "smoke"},
+		SupportsSessionResume: true,
+	})
+	if err != nil {
+		t.Fatalf("DeliverRunStart: %v", err)
+	}
+	if resp.GetResumeToken() == "" || resp.GetEpoch() == 0 {
+		t.Fatalf("DeliverRunStart must return resume token and positive epoch: %v", resp)
+	}
+	return resp
+}
+
+func TestControlDisconnectDetachesThenResumeRebindsSameSession(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 5 * time.Minute
+	held := make(chan struct{}, 4)
+	released := make(chan struct{}, 4)
+	env.svc.SetLeaseHooks(
+		func() { held <- struct{}{} },
+		func() { released <- struct{}{} },
+	)
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+	select {
+	case <-held:
+	case <-time.After(time.Second):
+		t.Fatal("detached session must hold idle monitor")
+	}
+	if got := env.runs.disconnectedSnapshot(); len(got) != 0 {
+		t.Fatalf("detached session must be retained during lease, got cleanup %v", got)
+	}
+
+	clientB := env.dial(t)
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil {
+		t.Fatalf("ResumeRunSession: %v", err)
+	}
+	if resumed.GetEpoch() <= start.GetEpoch() || resumed.GetLeaseTtlMs() != uint64(5*time.Minute/time.Millisecond) {
+		t.Fatalf("unexpected resume response: %v", resumed)
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("reattach must release idle hold")
+	}
+
+	if _, err = clientB.UpsertScalars(callCtx(t), &corev1.UpsertScalarsRequest{
+		SessionId:    sid,
+		SessionEpoch: resumed.GetEpoch(),
+		BatchId:      "after-resume",
+		Data:         []*datav1.ScalarRecord{{Key: "loss", Step: 2}},
+	}); err != nil {
+		t.Fatalf("UpsertScalars after resume: %v", err)
+	}
+	// 验证完 reattach 后再缩短租约，避免测试成功窗口受调度抖动影响。
+	env.svc.SetSessionLease(40 * time.Millisecond)
+	if err := clientB.Close(); err != nil {
+		t.Fatalf("clientB.Close: %v", err)
+	}
+	select {
+	case got := <-env.runs.disconnectNotify:
+		if got != sid {
+			t.Fatalf("disconnected session = %q, want %q", got, sid)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("reattached session must be cleaned after the new connection closes and lease expires")
+	}
+	if got := env.runs.disconnectedSnapshot(); len(got) != 1 {
+		t.Fatalf("DisconnectSession called %d times, want 1", len(got))
+	}
+}
+
+func TestResumeRejectsBadToken(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 5 * time.Minute
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+
+	clientB := env.dial(t)
+	_, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: "wrong-token",
+	})
+	if rpcstatus.CodeOf(err) != rpcstatus.Unauthenticated {
+		t.Fatalf("bad token code = %v, want Unauthenticated (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil || !resumed.GetSuccess() {
+		t.Fatalf("valid token after bad-token attempt must still recover session: resp=%v err=%v", resumed, err)
+	}
+}
+
+func TestDetachedSessionExpiresAndReturnsNotFound(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 40 * time.Millisecond
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+
+	select {
+	case <-env.runs.disconnectNotify:
+	case <-time.After(2 * time.Second):
+		t.Fatal("session must expire after lease elapsed without resume")
+	}
+	clientB := env.dial(t)
+	_, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if rpcstatus.CodeOf(err) != rpcstatus.NotFound {
+		t.Fatalf("expired resume code = %v, want NotFound (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+}
+
+func TestUpsertEpochFencingAndBatchIdempotencySurviveResume(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.sessionLease = 5 * time.Minute
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	upsert := func(client *httpTestClient, epoch uint64, batchID string) error {
+		_, err := client.UpsertScalars(callCtx(t), &corev1.UpsertScalarsRequest{
+			SessionId:    sid,
+			SessionEpoch: epoch,
+			BatchId:      batchID,
+			Data:         []*datav1.ScalarRecord{{Key: "loss", Step: 2}},
+		})
+		return err
+	}
+
+	if err := upsert(clientA, start.GetEpoch(), "batch-1"); err != nil {
+		t.Fatalf("first upsert: %v", err)
+	}
+	if err := upsert(clientA, start.GetEpoch(), "batch-1"); err != nil {
+		t.Fatalf("duplicate upsert: %v", err)
+	}
+	env.runs.mu.Lock()
+	gotUpserts := len(env.runs.upserts)
+	env.runs.mu.Unlock()
+	if gotUpserts != 1 {
+		t.Fatalf("duplicate batch must be acknowledged without re-applying, upserts=%d", gotUpserts)
+	}
+
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+	clientB := env.dial(t)
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil {
+		t.Fatalf("ResumeRunSession: %v", err)
+	}
+
+	// 旧 epoch 即使携带合法 batch_id 也必须被拒绝为可重试 UNAVAILABLE，不能写入。
+	if err := upsert(clientB, start.GetEpoch(), "batch-2"); rpcstatus.CodeOf(err) != rpcstatus.Unavailable {
+		t.Fatalf("stale epoch code = %v, want Unavailable (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+	// 已在旧 epoch 成功提交的 batch_id，在 reattach 后重发必须仍命中去重。
+	if err := upsert(clientB, resumed.GetEpoch(), "batch-1"); err != nil {
+		t.Fatalf("replay committed batch after resume: %v", err)
+	}
+	if err := upsert(clientB, resumed.GetEpoch(), "batch-2"); err != nil {
+		t.Fatalf("new batch after resume: %v", err)
+	}
+
+	env.runs.mu.Lock()
+	gotUpserts = len(env.runs.upserts)
+	env.runs.mu.Unlock()
+	if gotUpserts != 2 {
+		t.Fatalf("upserts applied = %d, want 2 (batch-1 once + batch-2 once)", gotUpserts)
+	}
+}
+
+func TestConcurrentIdempotentUpsertLeaderCancelLetsWaiterExecute(t *testing.T) {
+	svc := &CoreService{sessions: make(map[string]*sessionBinding)}
+	binding := newSessionBinding(0, "token", true)
+	svc.sessions["sid"] = binding
+	waitForWaiter := func(key string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			svc.connMu.Lock()
+			inflight := binding.inflight[key]
+			waiters := 0
+			if inflight != nil {
+				waiters = inflight.waiters
+			}
+			svc.connMu.Unlock()
+			if waiters >= want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d inflight waiter(s)", want)
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderStarted := make(chan struct{})
+	leaderDone := make(chan error, 1)
+	go func() {
+		leaderDone <- svc.runIdempotentUpsert(leaderCtx, "sid", binding.epoch, "scalars", "idem-cancel", func() error {
+			close(leaderStarted)
+			<-leaderCtx.Done()
+			return leaderCtx.Err()
+		})
+	}()
+	<-leaderStarted
+
+	followerDone := make(chan error, 1)
+	go func() {
+		followerDone <- svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-cancel", func() error {
+			return nil
+		})
+	}()
+	// 明确等到 follower 已注册为 inflight waiter，再取消 leader，避免依赖调度时序。
+	waitForWaiter("scalars\x00idem-cancel", 1)
+	cancelLeader()
+
+	if err := <-leaderDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("leader error = %v, want context.Canceled", err)
+	}
+	select {
+	case err := <-followerDone:
+		if err != nil {
+			t.Fatalf("follower must re-elect and succeed, got %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("follower remained blocked after leader canceled")
+	}
+
+	svc.connMu.Lock()
+	defer svc.connMu.Unlock()
+	if _, ok := binding.completed["scalars\x00idem-cancel"]; !ok {
+		t.Fatal("follower successful execution must be recorded as completed")
+	}
+	if len(binding.inflight) != 0 {
+		t.Fatalf("inflight map not cleaned: %v", binding.inflight)
+	}
+}
+
+func TestConcurrentIdempotentUpsertLeaderPanicUnblocksWaiter(t *testing.T) {
+	svc := &CoreService{sessions: make(map[string]*sessionBinding)}
+	binding := newSessionBinding(0, "token", true)
+	svc.sessions["sid"] = binding
+	waitForWaiter := func(key string, want int) {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for time.Now().Before(deadline) {
+			svc.connMu.Lock()
+			inflight := binding.inflight[key]
+			waiters := 0
+			if inflight != nil {
+				waiters = inflight.waiters
+			}
+			svc.connMu.Unlock()
+			if waiters >= want {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %d inflight waiter(s)", want)
+	}
+
+	leaderStarted := make(chan struct{})
+	allowLeaderPanic := make(chan struct{})
+	leaderDone := make(chan any, 1)
+	go func() {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				leaderDone <- recovered
+			}
+		}()
+		_ = svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-panic", func() error {
+			close(leaderStarted)
+			<-allowLeaderPanic
+			panic("leader boom")
+		})
+	}()
+	<-leaderStarted
+
+	followerDone := make(chan error, 1)
+	go func() {
+		followerDone <- svc.runIdempotentUpsert(context.Background(), "sid", binding.epoch, "scalars", "idem-panic", func() error {
+			return nil
+		})
+	}()
+	waitForWaiter("scalars\x00idem-panic", 1)
+	close(allowLeaderPanic)
+
+	select {
+	case recovered := <-leaderDone:
+		if recovered != "leader boom" {
+			t.Fatalf("leader recovered = %v, want leader boom", recovered)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("leader goroutine did not panic")
+	}
+	select {
+	case err := <-followerDone:
+		if rpcstatus.CodeOf(err) != rpcstatus.Internal {
+			t.Fatalf("follower code = %v, want Internal (err=%v)", rpcstatus.CodeOf(err), err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("follower blocked forever after leader panic")
+	}
+}
+
+func TestLeaseHoldCallbackBlocksResumeUntilPaired(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.SetSessionLease(5 * time.Minute)
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+
+	holdEntered := make(chan struct{}, 4)
+	allowHold := make(chan struct{})
+	released := make(chan struct{}, 4)
+	env.svc.SetLeaseHooks(
+		func() {
+			holdEntered <- struct{}{}
+			<-allowHold
+		},
+		func() { released <- struct{}{} },
+	)
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	select {
+	case <-holdEntered:
+	case <-time.After(time.Second):
+		t.Fatal("OnHold was not called after control disconnect")
+	}
+
+	clientB := env.dial(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resumeDone := make(chan error, 1)
+	go func() {
+		_, err := clientB.ResumeRunSession(ctx, &corev1.ResumeRunSessionRequest{
+			SessionId:   sid,
+			ResumeToken: start.GetResumeToken(),
+		})
+		resumeDone <- err
+	}()
+
+	// OnHold 持有 connMu，Resume 必须等待配对后才能继续，不能抢跑 OnRelease。
+	select {
+	case err := <-resumeDone:
+		t.Fatalf("ResumeRunSession bypassed OnHold ordering: err=%v", err)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(allowHold)
+	select {
+	case err := <-resumeDone:
+		if err != nil {
+			t.Fatalf("ResumeRunSession after OnHold returned: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("ResumeRunSession did not proceed after OnHold completed")
+	}
+	select {
+	case <-released:
+	case <-time.After(time.Second):
+		t.Fatal("OnRelease was not paired with OnHold")
+	}
+}
+
+func TestLifecycleRPCsRejectStaleEpoch(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.SetSessionLease(5 * time.Minute)
+
+	clientA := env.dial(t)
+	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	start := startTrackedRun(t, clientA)
+	sid := start.GetSessionId()
+	if err := clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
+	}
+	waitForCondition(t, "session detached", time.Second, func() bool { return env.sessionDetached(sid) })
+	clientB := env.dial(t)
+	resumed, err := clientB.ResumeRunSession(callCtx(t), &corev1.ResumeRunSessionRequest{
+		SessionId:   sid,
+		ResumeToken: start.GetResumeToken(),
+	})
+	if err != nil {
+		t.Fatalf("ResumeRunSession: %v", err)
+	}
+
+	finish := &runv1.FinishRecord{State: runv1.RunState_RUN_STATE_FINISHED}
+	if _, err = clientB.DeliverRunFinish(callCtx(t), &corev1.DeliverRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: start.GetEpoch(),
+		FinishRecord: finish,
+	}); rpcstatus.CodeOf(err) != rpcstatus.Unavailable {
+		t.Fatalf("stale finish code = %v, want Unavailable (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+	if _, err = clientB.DeliverRunFinish(callCtx(t), &corev1.DeliverRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: resumed.GetEpoch(),
+		FinishRecord: finish,
+	}); err != nil {
+		t.Fatalf("current-epoch finish: %v", err)
+	}
+
+	if _, err = clientB.ConfirmRunFinish(callCtx(t), &corev1.ConfirmRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: start.GetEpoch(),
+	}); rpcstatus.CodeOf(err) != rpcstatus.Unavailable {
+		t.Fatalf("stale confirm code = %v, want Unavailable (err=%v)", rpcstatus.CodeOf(err), err)
+	}
+	if _, err = clientB.ConfirmRunFinish(callCtx(t), &corev1.ConfirmRunFinishRequest{
+		SessionId:    sid,
+		SessionEpoch: resumed.GetEpoch(),
+	}); err != nil {
+		t.Fatalf("current-epoch confirm: %v", err)
+	}
+}
+
+func TestLegacyClientDisconnectCleansImmediatelyWithoutLease(t *testing.T) {
+	env := newTrackedTestEnv(t, 2*time.Second)
+	env.svc.SetSessionLease(5 * time.Minute)
+
+	client := env.dial(t)
+	if _, err := client.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
+		t.Fatalf("SpinupService: %v", err)
+	}
+	// 不设置 SupportsSessionResume，模拟不认识 reattach 协议的旧 SDK。
+	request := &corev1.DeliverRunStartRequest{
+		CoreSettings: validSettings(t),
+		StartRecord:  &runv1.StartRecord{Project: "legacy"},
+	}
+	start, err := client.DeliverRunStart(callCtx(t), request)
+	if err != nil {
+		t.Fatalf("DeliverRunStart: %v", err)
+	}
+	if request.GetSupportsSessionResume() {
+		t.Fatal("test request must not claim session resume capability")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("client.Close: %v", err)
+	}
+	select {
+	case sid := <-env.runs.disconnectNotify:
+		if sid != start.GetSessionId() {
+			t.Fatalf("disconnected session = %q, want %q", sid, start.GetSessionId())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("legacy client disconnect must clean immediately instead of waiting for lease")
+	}
+}
+
 type notifyRunManager struct {
 	*manager.Manager
 	disconnected chan string
@@ -1413,7 +1948,7 @@ func (n *notifyRunManager) DisconnectSession(ctx context.Context, sessionID stri
 	return err
 }
 
-func TestGRPCConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
+func TestHTTPConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 	mgr := manager.New(manager.Options{})
 	t.Cleanup(func() { _ = mgr.Close() })
 	runs := &notifyRunManager{
@@ -1422,21 +1957,28 @@ func TestGRPCConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 	}
 
 	tracker := server.NewConnTracker()
-	g := grpc.NewServer(grpc.StatsHandler(tracker))
-	ctrl := server.NewController(g, 2*time.Second)
+	srv := server.NewServer(server.Config{
+		ConnContext: tracker.ConnContext,
+		ConnState:   tracker.ConnState,
+	})
+	ctrl := server.NewController(srv, 2*time.Second)
 	svc := NewCoreService(ctrl, runs)
+	svc.sessionLease = 50 * time.Millisecond
 	tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	ctrl.SetOnShutdown(func(ctx context.Context) error {
 		_ = svc.WaitDisconnectCleanups(ctx)
 		return mgr.Shutdown(ctx)
 	})
-	svc.Register(g)
+	server.RegisterCoreService(srv, svc)
 
-	lis := bufconn.Listen(bufconnSize)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		_ = g.Serve(lis)
+		_ = srv.Serve(lis)
 	}()
 	t.Cleanup(func() {
 		ctrl.Shutdown("test-cleanup")
@@ -1445,11 +1987,11 @@ func TestGRPCConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 		<-serveDone
 	})
 
-	connA, clientA := dialBufconn(t, lis)
-	_, clientB := dialBufconn(t, lis)
+	clientA := newHTTPTestClient(t, lis.Addr().String())
+	clientB := newHTTPTestClient(t, lis.Addr().String())
 
-	if _, err := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); err != nil {
-		t.Fatalf("SpinupService: %v", err)
+	if _, spErr := clientA.SpinupService(callCtx(t), &corev1.SpinupServiceRequest{}); spErr != nil {
+		t.Fatalf("SpinupService: %v", spErr)
 	}
 	settings := validSettings(t)
 	settings.Mode = settingsv1.CoreMode_CORE_MODE_LOCAL
@@ -1469,8 +2011,8 @@ func TestGRPCConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("DeliverRunFinish: %v", err)
 	}
-	if err = connA.Close(); err != nil {
-		t.Fatalf("connA.Close: %v", err)
+	if err = clientA.Close(); err != nil {
+		t.Fatalf("clientA.Close: %v", err)
 	}
 
 	select {
@@ -1479,20 +2021,20 @@ func TestGRPCConfirmAfterDisconnectReturnsNotFound(t *testing.T) {
 			t.Fatalf("disconnected session = %q, want %q", sid, sessionID)
 		}
 	case <-time.After(callTimeout):
-		t.Fatal("timed out waiting for DisconnectSession after connA close")
+		t.Fatal("timed out waiting for DisconnectSession after clientA close")
 	}
 	if got := mgr.SessionCount(); got != 0 {
 		t.Fatalf("SessionCount after disconnect cleanup = %d, want 0", got)
 	}
 
-	// 重连后重发 ConfirmRunFinish 与 UpsertScalars 都必须明确失败（codes.NotFound），不得假成功。
-	if _, err = clientB.ConfirmRunFinish(callCtx(t), &corev1.ConfirmRunFinishRequest{SessionId: sessionID}); status.Code(err) != codes.NotFound {
-		t.Fatalf("ConfirmRunFinish after disconnect code = %v, want NotFound (err=%v)", status.Code(err), err)
+	// 重连后重发 ConfirmRunFinish 与 UpsertScalars 都必须明确失败（rpcstatus.NotFound），不得假成功。
+	if _, err = clientB.ConfirmRunFinish(callCtx(t), &corev1.ConfirmRunFinishRequest{SessionId: sessionID}); rpcstatus.CodeOf(err) != rpcstatus.NotFound {
+		t.Fatalf("ConfirmRunFinish after disconnect code = %v, want NotFound (err=%v)", rpcstatus.CodeOf(err), err)
 	}
 	if _, err = clientB.UpsertScalars(callCtx(t), &corev1.UpsertScalarsRequest{
 		SessionId: sessionID,
 		Data:      []*datav1.ScalarRecord{{Key: "loss"}},
-	}); status.Code(err) != codes.NotFound {
-		t.Fatalf("UpsertScalars after disconnect code = %v, want NotFound (err=%v)", status.Code(err), err)
+	}); rpcstatus.CodeOf(err) != rpcstatus.NotFound {
+		t.Fatalf("UpsertScalars after disconnect code = %v, want NotFound (err=%v)", rpcstatus.CodeOf(err), err)
 	}
 }

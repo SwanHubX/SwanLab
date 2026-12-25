@@ -5,9 +5,11 @@
 @description: CoreProtocol 的 Go core 适配层，负责进程拉起、RPC 转发与生命周期回收。
 """
 
+import threading
 from enum import Enum
 from pathlib import Path
-from typing import Callable, List, Optional, cast
+from typing import Any, Callable, List, Optional, cast
+from uuid import uuid4
 
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     ConfirmRunFinishResponse,
@@ -23,6 +25,7 @@ from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogRecord
 from swanlab.sdk.internal.core_go.base import CoreGoBase
 from swanlab.sdk.internal.core_go.config import (
+    CHANNEL_READY_TIMEOUT,
     DETACH_IDLE_TIMEOUT,
     CoreGoError,
     ReasonCode,
@@ -30,7 +33,8 @@ from swanlab.sdk.internal.core_go.config import (
     classify_start_error,
 )
 from swanlab.sdk.internal.core_go.launcher import CoreLauncher
-from swanlab.sdk.internal.core_go.rpc import CoreServiceRpc
+from swanlab.sdk.internal.core_go.rpc import Channel, CoreServiceRpc
+from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.protocol import CoreProtocol, NullCoreProtocol
 from swanlab.sdk.typings.run import ModeType
 
@@ -85,6 +89,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
     # deliver 失败时会话保留在 core 内等待重投，跳过 confirm。
     confirm_after_deliver_failure = False
     reports_runtime_stats = True
+    supports_idempotency_keys = True
 
     def __init__(
         self,
@@ -103,6 +108,10 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         self._log_dir = Path(log_dir) if log_dir is not None else None
         self._rpc: Optional[CoreServiceRpc] = None
         self._session_id: Optional[str] = None
+        self._resume_token: Optional[str] = None
+        self._session_epoch = 0
+        self._session_lost = False
+        self._recover_lock = threading.Lock()
 
     def _teardown_rpc_locked(self) -> Optional[CoreServiceRpc]:
         return self._rpc
@@ -110,6 +119,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
     def _clear_transport_locked(self) -> None:
         self._rpc = None
         self._session_id = None
+        self._resume_token = None
+        self._session_epoch = 0
 
     # ---------------------------------- 实验开始 ----------------------------------
 
@@ -128,12 +139,15 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
 
         try:
             rpc = self._connect_and_spinup(binary)
+            start_request.supports_session_resume = True
             response = rpc.deliver_run_start(start_request)
 
             with self._lock:
                 if self._state is not CoreState.STARTING:
                     raise CoreGoError(Stage.LIFECYCLE, ReasonCode.CLOSED, "core was closed during startup")
                 self._session_id = response.session_id
+                self._resume_token = response.resume_token or None
+                self._session_epoch = int(response.epoch)
                 self._state = CoreState.RUNNING
             return response
         except BaseException as exc:
@@ -177,7 +191,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                     self._detach
                     and not launcher.owns_process
                     and exc.stage is Stage.SPINUP
-                    and exc.reason in (ReasonCode.FAILED_PRECONDITION, ReasonCode.GRPC_UNAVAILABLE)
+                    and exc.reason in (ReasonCode.FAILED_PRECONDITION, ReasonCode.RPC_UNAVAILABLE)
                 )
                 if not retryable_shutdown or attempt == max_attempts - 1:
                     raise
@@ -199,30 +213,108 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
 
     # ---------------------------------- 数据上报 ----------------------------------
 
-    def _upsert_columns_when_enabled(self, columns: List[ColumnRecord]) -> None:
-        self._forward_upsert("columns", lambda rpc, session_id: rpc.upsert_columns(columns, session_id))
+    def upsert_batch(self, kind: str, records: List[Any], *, idempotency_key: str) -> None:
+        """BackgroundConsumer 专用的带 Idempotency-Key 批上报入口。
 
-    def _upsert_scalars_when_enabled(self, scalars: List[ScalarRecord]) -> None:
-        self._forward_upsert("scalars", lambda rpc, session_id: rpc.upsert_scalars(scalars, session_id))
+        公共 upsert_* API 仍由 CoreProtocol 按 mode 分派；启用模式下 consumer 才会调用本方法。
+        """
+        handlers = {
+            "columns": self._upsert_columns_when_enabled,
+            "scalars": self._upsert_scalars_when_enabled,
+            "media": self._upsert_media_when_enabled,
+            "histograms": self._upsert_histograms_when_enabled,
+            "logs": self._upsert_logs_when_enabled,
+            "saves": self._upsert_saves_when_enabled,
+        }
+        handler = handlers.get(kind)
+        if handler is None:
+            raise ValueError(f"unsupported upsert batch kind: {kind!r}")
+        handler(records, batch_id=idempotency_key)
 
-    def _upsert_media_when_enabled(self, media: List[MediaRecord]) -> None:
-        self._forward_upsert("media", lambda rpc, session_id: rpc.upsert_media(media, session_id))
+    def _upsert_columns_when_enabled(self, columns: List[ColumnRecord], *, batch_id: Optional[str] = None) -> None:
+        self._forward_upsert(
+            "columns",
+            batch_id,
+            lambda rpc, session_id, epoch, key: (
+                rpc.upsert_columns(columns, session_id, epoch=epoch, batch_id=key)
+                if epoch > 0
+                else rpc.upsert_columns(columns, session_id)
+            ),
+        )
+
+    def _upsert_scalars_when_enabled(self, scalars: List[ScalarRecord], *, batch_id: Optional[str] = None) -> None:
+        self._forward_upsert(
+            "scalars",
+            batch_id,
+            lambda rpc, session_id, epoch, key: (
+                rpc.upsert_scalars(scalars, session_id, epoch=epoch, batch_id=key)
+                if epoch > 0
+                else rpc.upsert_scalars(scalars, session_id)
+            ),
+        )
+
+    def _upsert_media_when_enabled(self, media: List[MediaRecord], *, batch_id: Optional[str] = None) -> None:
+        self._forward_upsert(
+            "media",
+            batch_id,
+            lambda rpc, session_id, epoch, key: (
+                rpc.upsert_media(media, session_id, epoch=epoch, batch_id=key)
+                if epoch > 0
+                else rpc.upsert_media(media, session_id)
+            ),
+        )
 
     # 直方图与标量走同一 upsert 路由，失败同样由 consumer 分类重试或终结。
-    def _upsert_histograms_when_enabled(self, histograms: List[HistogramRecord]) -> None:
-        self._forward_upsert("histograms", lambda rpc, session_id: rpc.upsert_histograms(histograms, session_id))
+    def _upsert_histograms_when_enabled(
+        self, histograms: List[HistogramRecord], *, batch_id: Optional[str] = None
+    ) -> None:
+        self._forward_upsert(
+            "histograms",
+            batch_id,
+            lambda rpc, session_id, epoch, key: (
+                rpc.upsert_histograms(histograms, session_id, epoch=epoch, batch_id=key)
+                if epoch > 0
+                else rpc.upsert_histograms(histograms, session_id)
+            ),
+        )
 
-    def _upsert_logs_when_enabled(self, logs: List[LogRecord]) -> None:
-        self._forward_upsert("logs", lambda rpc, session_id: rpc.upsert_logs(logs, session_id))
+    def _upsert_logs_when_enabled(self, logs: List[LogRecord], *, batch_id: Optional[str] = None) -> None:
+        self._forward_upsert(
+            "logs",
+            batch_id,
+            lambda rpc, session_id, epoch, key: (
+                rpc.upsert_logs(logs, session_id, epoch=epoch, batch_id=key)
+                if epoch > 0
+                else rpc.upsert_logs(logs, session_id)
+            ),
+        )
 
-    def _upsert_saves_when_enabled(self, saves: List[SaveRecord]) -> None:
-        self._forward_upsert("saves", lambda rpc, session_id: rpc.upsert_saves(saves, session_id))
+    def _upsert_saves_when_enabled(self, saves: List[SaveRecord], *, batch_id: Optional[str] = None) -> None:
+        self._forward_upsert(
+            "saves",
+            batch_id,
+            lambda rpc, session_id, epoch, key: (
+                rpc.upsert_saves(saves, session_id, epoch=epoch, batch_id=key)
+                if epoch > 0
+                else rpc.upsert_saves(saves, session_id)
+            ),
+        )
 
-    def _forward_upsert(self, name: str, call: Callable[[CoreServiceRpc, str], None]) -> None:
-        """转发一次 upsert；失败抛 CoreGoError，由 consumer 按 retryable 分类。"""
+    def _forward_upsert(
+        self,
+        name: str,
+        batch_id: Optional[str],
+        call: Callable[[CoreServiceRpc, str, int, str], None],
+    ) -> None:
+        """转发一次 upsert；只恢复连接/session，业务重试由 consumer 使用同一 Idempotency-Key 驱动。"""
+        idempotency_key = batch_id or uuid4().hex
         rpc: Optional[CoreServiceRpc] = None
         session_id: Optional[str] = None
+        epoch = 0
+        recoverable = False
         with self._lock:
+            if self._session_lost:
+                return
             if self._state is CoreState.CLOSED:
                 error: Optional[CoreGoError] = CoreGoError(
                     Stage.LIFECYCLE, ReasonCode.CLOSED, f"core is closed; refusing to upsert {name}"
@@ -235,6 +327,8 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 error = None
                 rpc = self._rpc
                 session_id = self._session_id
+                epoch = self._session_epoch
+                recoverable = bool(self._resume_token)
             if error is not None:
                 self._last_error = error
 
@@ -243,8 +337,21 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
 
         assert rpc is not None
         assert session_id is not None
+
+        # 本地已知控制连接已损坏时先恢复，再用新 epoch 发数据，避免必然被 detached 拒绝。
+        if recoverable and getattr(getattr(rpc, "_channel", None), "_control_conn", None) is None:
+            try:
+                recovered = self._recover_session(epoch)
+            except CoreGoError as recover_error:
+                if not recover_error.retryable:
+                    self._mark_session_lost(recover_error)
+                    return
+                raise
+            if recovered:
+                rpc, session_id, epoch = self._session_snapshot()
+
         try:
-            call(rpc, session_id)
+            call(rpc, session_id, epoch, idempotency_key)
         except Exception as exc:
             failure = self._as_core_error(exc, Stage.RPC)
             if failure.retryable and self._owner_process_exited():
@@ -252,15 +359,158 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                     failure.stage,
                     failure.reason,
                     f"{failure.message}; owned core process exited",
-                    grpc_name=failure.grpc_name,
-                    grpc_code=failure.grpc_code,
+                    status_name=failure.status_name,
+                    status_code=failure.status_code,
                     detail=failure.detail,
                     cause=failure,
                     retryable=False,
                 )
+            elif recoverable and failure.reason in (ReasonCode.RPC_UNAVAILABLE, ReasonCode.SESSION_NOT_FOUND):
+                # 只恢复连接/session，不在这里隐式重发业务请求；成功后用新 epoch 重试当前批一次。
+                try:
+                    recovered = self._recover_session(epoch)
+                except CoreGoError as recover_error:
+                    if not recover_error.retryable:
+                        self._mark_session_lost(recover_error)
+                        return
+                    with self._lock:
+                        if not self._session_lost:
+                            self._last_error = recover_error
+                    raise recover_error from exc
+                if recovered:
+                    rpc, session_id, epoch = self._session_snapshot()
+                    try:
+                        call(rpc, session_id, epoch, idempotency_key)
+                    except Exception as retry_exc:
+                        retry_failure = self._as_core_error(retry_exc, Stage.RPC)
+                        if retry_failure.reason is ReasonCode.SESSION_NOT_FOUND:
+                            self._mark_session_lost(retry_failure)
+                            return
+                        with self._lock:
+                            if not self._session_lost:
+                                self._last_error = retry_failure
+                        raise retry_failure from retry_exc
+                    with self._lock:
+                        if not self._session_lost:
+                            self._last_error = None
+                    return
+                if failure.reason is ReasonCode.SESSION_NOT_FOUND:
+                    self._mark_session_lost(failure)
+                    return
+            if failure.reason is ReasonCode.SESSION_NOT_FOUND:
+                self._mark_session_lost(failure)
+                return
             with self._lock:
-                self._last_error = failure
+                if not self._session_lost:
+                    self._last_error = failure
             raise failure from exc
+
+        with self._lock:
+            if not self._session_lost:
+                self._last_error = None
+
+    def _mark_session_lost(self, error: CoreGoError) -> None:
+        """Core 会话已释放或过期：记录错误并在本层终止后续 upsert，不再向 Run/consumer 抛错。"""
+        with self._lock:
+            first = not self._session_lost
+            self._session_lost = True
+            self._last_error = error
+        if first:
+            with console.skip_capture():
+                console.warning(f"Core session lost; ignoring further records: {error}")
+
+    def _session_snapshot(self) -> tuple[CoreServiceRpc, str, int]:
+        with self._lock:
+            if self._state is not CoreState.RUNNING or self._rpc is None or self._session_id is None:
+                raise CoreGoError(Stage.LIFECYCLE, ReasonCode.CLOSED, "run session is not available")
+            return self._rpc, self._session_id, self._session_epoch
+
+    def _recover_session(self, failed_epoch: int, *, allow_released: bool = False) -> bool:
+        """重建控制连接并在同一 core 上重新附着 session。
+
+        成功返回 True；旧请求已由其他线程完成恢复时也返回 True。
+        allow_released=True 时允许 FINISHED 状态恢复，并把 NOT_FOUND 视为 session 已释放返回 False，
+        由调用方回退到幂等 Confirm；其他不可恢复错误仍抛 terminal CoreGoError。
+        """
+        with self._recover_lock:
+            with self._lock:
+                allowed_states = (CoreState.RUNNING, CoreState.FINISHED) if allow_released else (CoreState.RUNNING,)
+                if self._state not in allowed_states or self._session_id is None or self._rpc is None:
+                    return False
+                if self._session_epoch != failed_epoch and self._session_epoch > 0:
+                    return True
+                session_id = self._session_id
+                resume_token = self._resume_token
+                old_rpc = self._rpc
+                old_channel = cast(Channel, old_rpc._channel)
+
+            if not resume_token:
+                return False
+
+            new_channel: Optional[Channel] = None
+            try:
+                new_channel = Channel.open(old_channel._endpoint, timeout=CHANNEL_READY_TIMEOUT)
+                new_rpc = CoreServiceRpc(new_channel)
+                response = new_rpc.resume_run_session(session_id, resume_token)
+            except Exception as exc:
+                if new_channel is not None:
+                    new_channel.close()
+                error = self._as_core_error(exc, Stage.RPC)
+                if allow_released and error.reason is ReasonCode.SESSION_NOT_FOUND:
+                    return False
+                with self._lock:
+                    self._last_error = error
+                raise error from exc
+
+            with self._lock:
+                allowed_states = (CoreState.RUNNING, CoreState.FINISHED) if allow_released else (CoreState.RUNNING,)
+                if self._state not in allowed_states or self._session_id != session_id or self._rpc is not old_rpc:
+                    new_channel.close()
+                    return True
+                self._rpc = new_rpc
+                self._session_epoch = int(response.epoch) or failed_epoch + 1
+                self._last_error = None
+
+            old_channel.close()
+            return True
+
+    def _reopen_control_channel(self) -> CoreServiceRpc:
+        """仅重建控制传输并替换 RPC 句柄，不调用 ResumeRunSession。
+
+        用于 FINISHED 后的 Confirm 重试：session 可能已成功释放，重复 confirm 由 Go 的
+        released 缓存保证幂等；此时不能要求服务端仍保留一个可恢复的活跃 session。
+        """
+        with self._recover_lock:
+            with self._lock:
+                if self._state in (CoreState.CLOSED, CoreState.CLOSING, CoreState.ABORTING) or self._rpc is None:
+                    raise CoreGoError(
+                        Stage.LIFECYCLE, ReasonCode.CLOSED, "core is closed; cannot reopen control channel"
+                    )
+                old_rpc = self._rpc
+                old_channel = cast(Channel, old_rpc._channel)
+
+            new_channel: Optional[Channel] = None
+            try:
+                new_channel = Channel.open(old_channel._endpoint, timeout=CHANNEL_READY_TIMEOUT)
+                new_rpc = CoreServiceRpc(new_channel)
+            except Exception as exc:
+                if new_channel is not None:
+                    new_channel.close()
+                error = self._as_core_error(exc, Stage.RPC)
+                with self._lock:
+                    self._last_error = error
+                raise error from exc
+
+            with self._lock:
+                if self._rpc is not old_rpc or self._state in (CoreState.CLOSED, CoreState.CLOSING, CoreState.ABORTING):
+                    new_channel.close()
+                    raise CoreGoError(
+                        Stage.LIFECYCLE, ReasonCode.CLOSED, "core changed while reopening control channel"
+                    )
+                self._rpc = new_rpc
+
+            old_channel.close()
+            return new_rpc
 
     def _owner_process_exited(self) -> bool:
         with self._lock:
@@ -277,10 +527,19 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 return DeliverRunFinishResponse(success=False, message=str(error))
             rpc = self._rpc
             session_id = self._session_id
+            epoch = self._session_epoch
+            recoverable = bool(self._resume_token)
 
         assert rpc is not None
         try:
-            response = rpc.deliver_run_finish(finish_request, session_id)
+            if recoverable and getattr(getattr(rpc, "_channel", None), "_control_conn", None) is None:
+                self._recover_session(epoch)
+                rpc, session_id, epoch = self._session_snapshot()
+            response = (
+                rpc.deliver_run_finish(finish_request, session_id, epoch=epoch)
+                if epoch > 0
+                else rpc.deliver_run_finish(finish_request, session_id)
+            )
         except Exception as exc:
             error = self._as_core_error(exc, Stage.RPC)
             with self._lock:
@@ -290,6 +549,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         with self._lock:
             if self._state is CoreState.RUNNING and self._session_id == session_id:
                 self._state = CoreState.FINISHED
+            self._last_error = None
         return response
 
     # ---------------------------------- 进度查询 ----------------------------------
@@ -326,10 +586,26 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
                 return ConfirmRunFinishResponse(success=False, message=str(error))
             rpc = self._rpc
             session_id = self._session_id
+            epoch = self._session_epoch
 
         assert rpc is not None
         try:
-            response = rpc.confirm_run_finish(session_id)
+            channel = getattr(rpc, "_channel", None)
+            if channel is not None and getattr(channel, "_control_conn", None) is None:
+                resumed = self._recover_session(epoch, allow_released=True) if self._resume_token else False
+                if resumed:
+                    with self._lock:
+                        rpc = self._rpc
+                        session_id = self._session_id
+                        epoch = self._session_epoch
+                    assert rpc is not None and session_id is not None
+                else:
+                    # Resume 返回 NOT_FOUND 说明 session 已经释放；此时只需重开传输，
+                    # Confirm 将命中 Go 的 released 缓存并幂等返回。
+                    rpc = self._reopen_control_channel()
+            response = (
+                rpc.confirm_run_finish(session_id, epoch=epoch) if epoch > 0 else rpc.confirm_run_finish(session_id)
+            )
         except Exception as exc:
             error = self._as_core_error(exc, Stage.RPC)
             with self._lock:
@@ -339,6 +615,7 @@ class CoreGo(CoreGoBase[CoreState], CoreProtocol):
         with self._lock:
             if self._session_id == session_id:
                 self._session_id = None
+            self._last_error = None
         return response
 
     # ---------------------------------- 进程 fork ----------------------------------

@@ -8,9 +8,9 @@ import (
 	"io"
 	"os"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/semaphore"
-	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
@@ -18,8 +18,14 @@ import (
 	recordv1 "github.com/swanhubx/swanlab/core/proto/swanlab/record/v1"
 )
 
-// md5Chunk 是计算 MD5 时的分块大小。
-const md5Chunk = 8 << 20
+// Timestamp 的合法秒范围是 0001-01-01T00:00:00Z ~ 9999-12-31T23:59:59Z，
+// 纳秒字段取 [0, 1e9)；与 protobuf 自身的校验保持一致。
+const (
+	minTimestampSeconds = -62135596800
+	maxTimestampSeconds = 253402300799
+	nanoPerSecond       = 1_000_000_000
+	timestampLayout     = "2006-01-02T15:04:05"
+)
 
 // isRetryable 判断错误是否归 Remaining；父 ctx 取消时由 worker 停止调度。
 func isRetryable(err error) bool {
@@ -94,7 +100,8 @@ func fileMD5(path string) (string, error) {
 	defer func() { _ = file.Close() }()
 
 	hash := md5.New()
-	if _, err := io.CopyBuffer(hash, file, make([]byte, md5Chunk)); err != nil {
+	// io.Copy 会优先使用 *os.File 的 WriteTo（内部 32 KiB 缓冲），不必自备读取缓冲。
+	if _, err := io.Copy(hash, file); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil
@@ -120,13 +127,42 @@ func isRegularFile(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
-// encodeTimestamp 复用 protojson 的 0/3/6/9 位小数排版，去掉外层引号。
+// encodeTimestamp 按 protojson 的 0/3/6/9 位小数规则排版时间戳，结果是去掉外层引号的
+// RFC 3339 字符串；nil 或越界值返回 false。
 func encodeTimestamp(ts *timestamppb.Timestamp) (string, bool) {
-	raw, err := protojson.Marshal(ts)
-	if err != nil || len(raw) < 2 || raw[0] != '"' {
+	if ts == nil {
 		return "", false
 	}
-	return string(raw[1 : len(raw)-1]), true
+	seconds, nanos := ts.GetSeconds(), int64(ts.GetNanos())
+	if seconds < minTimestampSeconds || seconds > maxTimestampSeconds ||
+		nanos < 0 || nanos >= nanoPerSecond {
+		return "", false
+	}
+	// 最长输出为 9999-12-31T23:59:59.999999999Z，固定 30 字节，排版全程在栈上完成。
+	var raw [30]byte
+	buf := time.Unix(seconds, 0).UTC().AppendFormat(raw[:0], timestampLayout)
+	switch {
+	case nanos == 0:
+	case nanos%1_000_000 == 0:
+		buf = append(buf, '.')
+		buf = appendFraction3(buf, nanos/1_000_000)
+	case nanos%1_000 == 0:
+		buf = append(buf, '.')
+		buf = appendFraction3(buf, nanos/1_000_000)
+		buf = appendFraction3(buf, (nanos/1_000)%1_000)
+	default:
+		buf = append(buf, '.')
+		buf = appendFraction3(buf, nanos/1_000_000)
+		buf = appendFraction3(buf, (nanos/1_000)%1_000)
+		buf = appendFraction3(buf, nanos%1_000)
+	}
+	buf = append(buf, 'Z')
+	return string(buf), true
+}
+
+// appendFraction3 追加三位补零的小数分组。
+func appendFraction3(buf []byte, v int64) []byte {
+	return append(buf, byte('0'+v/100), byte('0'+(v/10)%10), byte('0'+v%10))
 }
 
 // trackFile 注册文件进度行；nil tracker 与 size<=0 都忽略。

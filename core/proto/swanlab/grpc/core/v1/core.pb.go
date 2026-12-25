@@ -232,11 +232,12 @@ func (*TeardownServiceResponse) Descriptor() ([]byte, []int) {
 
 // DeliverRunStart 请求，生命周期函数，运行正式开始
 type DeliverRunStartRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	CoreSettings  *v1.CoreSettings       `protobuf:"bytes,1,opt,name=core_settings,json=coreSettings,proto3" json:"core_settings,omitempty"` // Run 服务配置
-	StartRecord   *v11.StartRecord       `protobuf:"bytes,2,opt,name=start_record,json=startRecord,proto3" json:"start_record,omitempty"`    // Run 创建记录
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                 protoimpl.MessageState `protogen:"open.v1"`
+	CoreSettings          *v1.CoreSettings       `protobuf:"bytes,1,opt,name=core_settings,json=coreSettings,proto3" json:"core_settings,omitempty"`                               // Run 服务配置
+	StartRecord           *v11.StartRecord       `protobuf:"bytes,2,opt,name=start_record,json=startRecord,proto3" json:"start_record,omitempty"`                                  // Run 创建记录
+	SupportsSessionResume bool                   `protobuf:"varint,3,opt,name=supports_session_resume,json=supportsSessionResume,proto3" json:"supports_session_resume,omitempty"` // 客户端支持控制连接断开后的 session 恢复与 reattach
+	unknownFields         protoimpl.UnknownFields
+	sizeCache             protoimpl.SizeCache
 }
 
 func (x *DeliverRunStartRequest) Reset() {
@@ -283,6 +284,13 @@ func (x *DeliverRunStartRequest) GetStartRecord() *v11.StartRecord {
 	return nil
 }
 
+func (x *DeliverRunStartRequest) GetSupportsSessionResume() bool {
+	if x != nil {
+		return x.SupportsSessionResume
+	}
+	return false
+}
+
 // DeliverRunStart 响应
 type DeliverRunStartResponse struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
@@ -296,6 +304,8 @@ type DeliverRunStartResponse struct {
 	NewExperiment    bool                   `protobuf:"varint,8,opt,name=new_experiment,json=newExperiment,proto3" json:"new_experiment,omitempty"`                              // 是否是新实验
 	SessionId        string                 `protobuf:"bytes,9,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`                                           // 服务端生成的 opaque 会话标识，后续所有 run 级 RPC 必须携带
 	ErrorKind        CoreErrorKind          `protobuf:"varint,10,opt,name=error_kind,json=errorKind,proto3,enum=swanlab.grpc.core.v1.CoreErrorKind" json:"error_kind,omitempty"` // 启动失败时的错误分类
+	ResumeToken      string                 `protobuf:"bytes,11,opt,name=resume_token,json=resumeToken,proto3" json:"resume_token,omitempty"`                                    // 重新附着 session 的高熵恢复凭证
+	Epoch            uint64                 `protobuf:"varint,12,opt,name=epoch,proto3" json:"epoch,omitempty"`                                                                  // 当前会话 epoch；重连成功后递增，用于 fencing 旧连接
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -400,11 +410,27 @@ func (x *DeliverRunStartResponse) GetErrorKind() CoreErrorKind {
 	return CoreErrorKind_CORE_ERROR_KIND_UNSPECIFIED
 }
 
+func (x *DeliverRunStartResponse) GetResumeToken() string {
+	if x != nil {
+		return x.ResumeToken
+	}
+	return ""
+}
+
+func (x *DeliverRunStartResponse) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
 // UpsertColumns 请求，异步插入一批列定义
 type UpsertColumnsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Columns       []*v12.ColumnRecord    `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"`                      // 列定义列表
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	Columns       []*v12.ColumnRecord    `protobuf:"bytes,1,rep,name=columns,proto3" json:"columns,omitempty"`                                // 列定义列表
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	BatchId       string                 `protobuf:"bytes,3,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`                 // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+	SessionEpoch  uint64                 `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -453,11 +479,27 @@ func (x *UpsertColumnsRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *UpsertColumnsRequest) GetBatchId() string {
+	if x != nil {
+		return x.BatchId
+	}
+	return ""
+}
+
+func (x *UpsertColumnsRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // UpsertScalars 请求，异步插入一批标量数据
 type UpsertScalarsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          []*v13.ScalarRecord    `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`                            // 标量记录列表
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	Data          []*v13.ScalarRecord    `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`                                      // 标量记录列表
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	BatchId       string                 `protobuf:"bytes,3,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`                 // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+	SessionEpoch  uint64                 `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -506,11 +548,27 @@ func (x *UpsertScalarsRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *UpsertScalarsRequest) GetBatchId() string {
+	if x != nil {
+		return x.BatchId
+	}
+	return ""
+}
+
+func (x *UpsertScalarsRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // UpsertMedia 请求，异步插入一批媒体数据
 type UpsertMediaRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          []*v13.MediaRecord     `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`                            // 媒体记录列表
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	Data          []*v13.MediaRecord     `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`                                      // 媒体记录列表
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	BatchId       string                 `protobuf:"bytes,3,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`                 // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+	SessionEpoch  uint64                 `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -559,11 +617,27 @@ func (x *UpsertMediaRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *UpsertMediaRequest) GetBatchId() string {
+	if x != nil {
+		return x.BatchId
+	}
+	return ""
+}
+
+func (x *UpsertMediaRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // UpsertHistograms 请求，异步插入一批直方图数据
 type UpsertHistogramsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Data          []*v13.HistogramRecord `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`                            // 直方图记录列表
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	Data          []*v13.HistogramRecord `protobuf:"bytes,1,rep,name=data,proto3" json:"data,omitempty"`                                      // 直方图记录列表
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	BatchId       string                 `protobuf:"bytes,3,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`                 // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+	SessionEpoch  uint64                 `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -612,11 +686,27 @@ func (x *UpsertHistogramsRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *UpsertHistogramsRequest) GetBatchId() string {
+	if x != nil {
+		return x.BatchId
+	}
+	return ""
+}
+
+func (x *UpsertHistogramsRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // UpsertLogs 请求，异步插入一批终端输出
 type UpsertLogsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Logs          []*v14.LogRecord       `protobuf:"bytes,1,rep,name=logs,proto3" json:"logs,omitempty"`                            // 终端日志记录列表
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	Logs          []*v14.LogRecord       `protobuf:"bytes,1,rep,name=logs,proto3" json:"logs,omitempty"`                                      // 终端日志记录列表
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	BatchId       string                 `protobuf:"bytes,3,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`                 // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+	SessionEpoch  uint64                 `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -665,11 +755,27 @@ func (x *UpsertLogsRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *UpsertLogsRequest) GetBatchId() string {
+	if x != nil {
+		return x.BatchId
+	}
+	return ""
+}
+
+func (x *UpsertLogsRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // UpsertSaves 请求，异步插入一批文件保存记录
 type UpsertSavesRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	Saves         []*v15.SaveRecord      `protobuf:"bytes,1,rep,name=saves,proto3" json:"saves,omitempty"`                          // 保存记录列表
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	Saves         []*v15.SaveRecord      `protobuf:"bytes,1,rep,name=saves,proto3" json:"saves,omitempty"`                                    // 保存记录列表
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	BatchId       string                 `protobuf:"bytes,3,opt,name=batch_id,json=batchId,proto3" json:"batch_id,omitempty"`                 // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+	SessionEpoch  uint64                 `protobuf:"varint,4,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -718,11 +824,26 @@ func (x *UpsertSavesRequest) GetSessionId() string {
 	return ""
 }
 
+func (x *UpsertSavesRequest) GetBatchId() string {
+	if x != nil {
+		return x.BatchId
+	}
+	return ""
+}
+
+func (x *UpsertSavesRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
+}
+
 // DeliverRunFinish 请求，生命周期函数，运行结束
 type DeliverRunFinishRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	FinishRecord  *v11.FinishRecord      `protobuf:"bytes,1,opt,name=finish_record,json=finishRecord,proto3" json:"finish_record,omitempty"` // Run 结束记录
-	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`          // 目标会话标识
+	FinishRecord  *v11.FinishRecord      `protobuf:"bytes,1,opt,name=finish_record,json=finishRecord,proto3" json:"finish_record,omitempty"`  // Run 结束记录
+	SessionId     string                 `protobuf:"bytes,2,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	SessionEpoch  uint64                 `protobuf:"varint,3,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch，用于 fencing 旧连接
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -769,6 +890,13 @@ func (x *DeliverRunFinishRequest) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *DeliverRunFinishRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
 }
 
 // DeliverRunFinish 响应
@@ -933,7 +1061,8 @@ func (x *GetOperationStatsResponse) GetStats() *v16.OperationStats {
 // ConfirmRunFinish 请求。
 type ConfirmRunFinishRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"` // 目标会话标识
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`           // 目标会话标识
+	SessionEpoch  uint64                 `protobuf:"varint,2,opt,name=session_epoch,json=sessionEpoch,proto3" json:"session_epoch,omitempty"` // 客户端当前持有的会话 epoch；0 兼容旧客户端
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -973,6 +1102,13 @@ func (x *ConfirmRunFinishRequest) GetSessionId() string {
 		return x.SessionId
 	}
 	return ""
+}
+
+func (x *ConfirmRunFinishRequest) GetSessionEpoch() uint64 {
+	if x != nil {
+		return x.SessionEpoch
+	}
+	return 0
 }
 
 // ConfirmRunFinish 响应
@@ -1028,6 +1164,128 @@ func (x *ConfirmRunFinishResponse) GetMessage() string {
 	return ""
 }
 
+// ResumeRunSession 请求。
+type ResumeRunSessionRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	SessionId     string                 `protobuf:"bytes,1,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`       // 待恢复的会话标识
+	ResumeToken   string                 `protobuf:"bytes,2,opt,name=resume_token,json=resumeToken,proto3" json:"resume_token,omitempty"` // DeliverRunStart 返回的恢复凭证
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeRunSessionRequest) Reset() {
+	*x = ResumeRunSessionRequest{}
+	mi := &file_swanlab_grpc_core_v1_core_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeRunSessionRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeRunSessionRequest) ProtoMessage() {}
+
+func (x *ResumeRunSessionRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_swanlab_grpc_core_v1_core_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeRunSessionRequest.ProtoReflect.Descriptor instead.
+func (*ResumeRunSessionRequest) Descriptor() ([]byte, []int) {
+	return file_swanlab_grpc_core_v1_core_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *ResumeRunSessionRequest) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
+}
+
+func (x *ResumeRunSessionRequest) GetResumeToken() string {
+	if x != nil {
+		return x.ResumeToken
+	}
+	return ""
+}
+
+// ResumeRunSession 响应。
+type ResumeRunSessionResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Success       bool                   `protobuf:"varint,1,opt,name=success,proto3" json:"success,omitempty"`                           // 是否恢复成功
+	Message       string                 `protobuf:"bytes,2,opt,name=message,proto3" json:"message,omitempty"`                            // 失败说明
+	Epoch         uint64                 `protobuf:"varint,3,opt,name=epoch,proto3" json:"epoch,omitempty"`                               // 重新附着后的新 epoch
+	LeaseTtlMs    uint64                 `protobuf:"varint,4,opt,name=lease_ttl_ms,json=leaseTtlMs,proto3" json:"lease_ttl_ms,omitempty"` // 当前 detached 租约时长，供客户端退避参考
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeRunSessionResponse) Reset() {
+	*x = ResumeRunSessionResponse{}
+	mi := &file_swanlab_grpc_core_v1_core_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeRunSessionResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeRunSessionResponse) ProtoMessage() {}
+
+func (x *ResumeRunSessionResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_swanlab_grpc_core_v1_core_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeRunSessionResponse.ProtoReflect.Descriptor instead.
+func (*ResumeRunSessionResponse) Descriptor() ([]byte, []int) {
+	return file_swanlab_grpc_core_v1_core_proto_rawDescGZIP(), []int{19}
+}
+
+func (x *ResumeRunSessionResponse) GetSuccess() bool {
+	if x != nil {
+		return x.Success
+	}
+	return false
+}
+
+func (x *ResumeRunSessionResponse) GetMessage() string {
+	if x != nil {
+		return x.Message
+	}
+	return ""
+}
+
+func (x *ResumeRunSessionResponse) GetEpoch() uint64 {
+	if x != nil {
+		return x.Epoch
+	}
+	return 0
+}
+
+func (x *ResumeRunSessionResponse) GetLeaseTtlMs() uint64 {
+	if x != nil {
+		return x.LeaseTtlMs
+	}
+	return 0
+}
+
 var File_swanlab_grpc_core_v1_core_proto protoreflect.FileDescriptor
 
 const file_swanlab_grpc_core_v1_core_proto_rawDesc = "" +
@@ -1036,10 +1294,11 @@ const file_swanlab_grpc_core_v1_core_proto_rawDesc = "" +
 	"\x14SpinupServiceRequest\"\x17\n" +
 	"\x15SpinupServiceResponse\"\x18\n" +
 	"\x16TeardownServiceRequest\"\x19\n" +
-	"\x17TeardownServiceResponse\"\xa5\x01\n" +
+	"\x17TeardownServiceResponse\"\xdd\x01\n" +
 	"\x16DeliverRunStartRequest\x12K\n" +
 	"\rcore_settings\x18\x01 \x01(\v2&.swanlab.settings.core.v1.CoreSettingsR\fcoreSettings\x12>\n" +
-	"\fstart_record\x18\x02 \x01(\v2\x1b.swanlab.run.v1.StartRecordR\vstartRecord\"\xfd\x02\n" +
+	"\fstart_record\x18\x02 \x01(\v2\x1b.swanlab.run.v1.StartRecordR\vstartRecord\x126\n" +
+	"\x17supports_session_resume\x18\x03 \x01(\bR\x15supportsSessionResume\"\xb6\x03\n" +
 	"\x17DeliverRunStartResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12-\n" +
@@ -1054,35 +1313,50 @@ const file_swanlab_grpc_core_v1_core_proto_rawDesc = "" +
 	"session_id\x18\t \x01(\tR\tsessionId\x12B\n" +
 	"\n" +
 	"error_kind\x18\n" +
-	" \x01(\x0e2#.swanlab.grpc.core.v1.CoreErrorKindR\terrorKind\"w\n" +
+	" \x01(\x0e2#.swanlab.grpc.core.v1.CoreErrorKindR\terrorKind\x12!\n" +
+	"\fresume_token\x18\v \x01(\tR\vresumeToken\x12\x14\n" +
+	"\x05epoch\x18\f \x01(\x04R\x05epoch\"\xb7\x01\n" +
 	"\x14UpsertColumnsRequest\x12@\n" +
 	"\acolumns\x18\x01 \x03(\v2&.swanlab.metric.column.v1.ColumnRecordR\acolumns\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"o\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bbatch_id\x18\x03 \x01(\tR\abatchId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\"\xaf\x01\n" +
 	"\x14UpsertScalarsRequest\x128\n" +
 	"\x04data\x18\x01 \x03(\v2$.swanlab.metric.data.v1.ScalarRecordR\x04data\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"l\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bbatch_id\x18\x03 \x01(\tR\abatchId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\"\xac\x01\n" +
 	"\x12UpsertMediaRequest\x127\n" +
 	"\x04data\x18\x01 \x03(\v2#.swanlab.metric.data.v1.MediaRecordR\x04data\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"u\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bbatch_id\x18\x03 \x01(\tR\abatchId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\"\xb5\x01\n" +
 	"\x17UpsertHistogramsRequest\x12;\n" +
 	"\x04data\x18\x01 \x03(\v2'.swanlab.metric.data.v1.HistogramRecordR\x04data\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"f\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bbatch_id\x18\x03 \x01(\tR\abatchId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\"\xa6\x01\n" +
 	"\x11UpsertLogsRequest\x122\n" +
 	"\x04logs\x18\x01 \x03(\v2\x1e.swanlab.terminal.v1.LogRecordR\x04logs\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"f\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bbatch_id\x18\x03 \x01(\tR\abatchId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\"\xa6\x01\n" +
 	"\x12UpsertSavesRequest\x121\n" +
 	"\x05saves\x18\x01 \x03(\v2\x1b.swanlab.save.v1.SaveRecordR\x05saves\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"{\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12\x19\n" +
+	"\bbatch_id\x18\x03 \x01(\tR\abatchId\x12#\n" +
+	"\rsession_epoch\x18\x04 \x01(\x04R\fsessionEpoch\"\xa0\x01\n" +
 	"\x17DeliverRunFinishRequest\x12A\n" +
 	"\rfinish_record\x18\x01 \x01(\v2\x1c.swanlab.run.v1.FinishRecordR\ffinishRecord\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x02 \x01(\tR\tsessionId\"N\n" +
+	"session_id\x18\x02 \x01(\tR\tsessionId\x12#\n" +
+	"\rsession_epoch\x18\x03 \x01(\x04R\fsessionEpoch\"N\n" +
 	"\x18DeliverRunFinishResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\"9\n" +
@@ -1092,18 +1366,30 @@ const file_swanlab_grpc_core_v1_core_proto_rawDesc = "" +
 	"\x19GetOperationStatsResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
 	"\amessage\x18\x02 \x01(\tR\amessage\x12:\n" +
-	"\x05stats\x18\x03 \x01(\v2$.swanlab.operation.v1.OperationStatsR\x05stats\"8\n" +
+	"\x05stats\x18\x03 \x01(\v2$.swanlab.operation.v1.OperationStatsR\x05stats\"]\n" +
 	"\x17ConfirmRunFinishRequest\x12\x1d\n" +
 	"\n" +
-	"session_id\x18\x01 \x01(\tR\tsessionId\"N\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12#\n" +
+	"\rsession_epoch\x18\x02 \x01(\x04R\fsessionEpoch\"N\n" +
 	"\x18ConfirmRunFinishResponse\x12\x18\n" +
 	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
-	"\amessage\x18\x02 \x01(\tR\amessage*\x84\x01\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\"[\n" +
+	"\x17ResumeRunSessionRequest\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x01 \x01(\tR\tsessionId\x12!\n" +
+	"\fresume_token\x18\x02 \x01(\tR\vresumeToken\"\x86\x01\n" +
+	"\x18ResumeRunSessionResponse\x12\x18\n" +
+	"\asuccess\x18\x01 \x01(\bR\asuccess\x12\x18\n" +
+	"\amessage\x18\x02 \x01(\tR\amessage\x12\x14\n" +
+	"\x05epoch\x18\x03 \x01(\x04R\x05epoch\x12 \n" +
+	"\flease_ttl_ms\x18\x04 \x01(\x04R\n" +
+	"leaseTtlMs*\x84\x01\n" +
 	"\rCoreErrorKind\x12\x1f\n" +
 	"\x1bCORE_ERROR_KIND_UNSPECIFIED\x10\x00\x12\x18\n" +
 	"\x14CORE_ERROR_KIND_AUTH\x10\x01\x12\x1d\n" +
 	"\x19CORE_ERROR_KIND_TRANSIENT\x10\x02\x12\x19\n" +
-	"\x15CORE_ERROR_KIND_OTHER\x10\x032\xa9\t\n" +
+	"\x15CORE_ERROR_KIND_OTHER\x10\x032\x9c\n" +
+	"\n" +
 	"\vCoreService\x12h\n" +
 	"\rSpinupService\x12*.swanlab.grpc.core.v1.SpinupServiceRequest\x1a+.swanlab.grpc.core.v1.SpinupServiceResponse\x12n\n" +
 	"\x0fTeardownService\x12,.swanlab.grpc.core.v1.TeardownServiceRequest\x1a-.swanlab.grpc.core.v1.TeardownServiceResponse\x12n\n" +
@@ -1117,7 +1403,8 @@ const file_swanlab_grpc_core_v1_core_proto_rawDesc = "" +
 	"\vUpsertSaves\x12(.swanlab.grpc.core.v1.UpsertSavesRequest\x1a\x16.google.protobuf.Empty\x12q\n" +
 	"\x10DeliverRunFinish\x12-.swanlab.grpc.core.v1.DeliverRunFinishRequest\x1a..swanlab.grpc.core.v1.DeliverRunFinishResponse\x12t\n" +
 	"\x11GetOperationStats\x12..swanlab.grpc.core.v1.GetOperationStatsRequest\x1a/.swanlab.grpc.core.v1.GetOperationStatsResponse\x12q\n" +
-	"\x10ConfirmRunFinish\x12-.swanlab.grpc.core.v1.ConfirmRunFinishRequest\x1a..swanlab.grpc.core.v1.ConfirmRunFinishResponseBDZBgithub.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1;corev1b\x06proto3"
+	"\x10ConfirmRunFinish\x12-.swanlab.grpc.core.v1.ConfirmRunFinishRequest\x1a..swanlab.grpc.core.v1.ConfirmRunFinishResponse\x12q\n" +
+	"\x10ResumeRunSession\x12-.swanlab.grpc.core.v1.ResumeRunSessionRequest\x1a..swanlab.grpc.core.v1.ResumeRunSessionResponseBDZBgithub.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1;corev1b\x06proto3"
 
 var (
 	file_swanlab_grpc_core_v1_core_proto_rawDescOnce sync.Once
@@ -1132,7 +1419,7 @@ func file_swanlab_grpc_core_v1_core_proto_rawDescGZIP() []byte {
 }
 
 var file_swanlab_grpc_core_v1_core_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_swanlab_grpc_core_v1_core_proto_msgTypes = make([]protoimpl.MessageInfo, 18)
+var file_swanlab_grpc_core_v1_core_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_swanlab_grpc_core_v1_core_proto_goTypes = []any{
 	(CoreErrorKind)(0),                // 0: swanlab.grpc.core.v1.CoreErrorKind
 	(*SpinupServiceRequest)(nil),      // 1: swanlab.grpc.core.v1.SpinupServiceRequest
@@ -1153,31 +1440,33 @@ var file_swanlab_grpc_core_v1_core_proto_goTypes = []any{
 	(*GetOperationStatsResponse)(nil), // 16: swanlab.grpc.core.v1.GetOperationStatsResponse
 	(*ConfirmRunFinishRequest)(nil),   // 17: swanlab.grpc.core.v1.ConfirmRunFinishRequest
 	(*ConfirmRunFinishResponse)(nil),  // 18: swanlab.grpc.core.v1.ConfirmRunFinishResponse
-	(*v1.CoreSettings)(nil),           // 19: swanlab.settings.core.v1.CoreSettings
-	(*v11.StartRecord)(nil),           // 20: swanlab.run.v1.StartRecord
-	(*v12.ColumnRecord)(nil),          // 21: swanlab.metric.column.v1.ColumnRecord
-	(*v13.ScalarRecord)(nil),          // 22: swanlab.metric.data.v1.ScalarRecord
-	(*v13.MediaRecord)(nil),           // 23: swanlab.metric.data.v1.MediaRecord
-	(*v13.HistogramRecord)(nil),       // 24: swanlab.metric.data.v1.HistogramRecord
-	(*v14.LogRecord)(nil),             // 25: swanlab.terminal.v1.LogRecord
-	(*v15.SaveRecord)(nil),            // 26: swanlab.save.v1.SaveRecord
-	(*v11.FinishRecord)(nil),          // 27: swanlab.run.v1.FinishRecord
-	(*v16.OperationStats)(nil),        // 28: swanlab.operation.v1.OperationStats
-	(*emptypb.Empty)(nil),             // 29: google.protobuf.Empty
+	(*ResumeRunSessionRequest)(nil),   // 19: swanlab.grpc.core.v1.ResumeRunSessionRequest
+	(*ResumeRunSessionResponse)(nil),  // 20: swanlab.grpc.core.v1.ResumeRunSessionResponse
+	(*v1.CoreSettings)(nil),           // 21: swanlab.settings.core.v1.CoreSettings
+	(*v11.StartRecord)(nil),           // 22: swanlab.run.v1.StartRecord
+	(*v12.ColumnRecord)(nil),          // 23: swanlab.metric.column.v1.ColumnRecord
+	(*v13.ScalarRecord)(nil),          // 24: swanlab.metric.data.v1.ScalarRecord
+	(*v13.MediaRecord)(nil),           // 25: swanlab.metric.data.v1.MediaRecord
+	(*v13.HistogramRecord)(nil),       // 26: swanlab.metric.data.v1.HistogramRecord
+	(*v14.LogRecord)(nil),             // 27: swanlab.terminal.v1.LogRecord
+	(*v15.SaveRecord)(nil),            // 28: swanlab.save.v1.SaveRecord
+	(*v11.FinishRecord)(nil),          // 29: swanlab.run.v1.FinishRecord
+	(*v16.OperationStats)(nil),        // 30: swanlab.operation.v1.OperationStats
+	(*emptypb.Empty)(nil),             // 31: google.protobuf.Empty
 }
 var file_swanlab_grpc_core_v1_core_proto_depIdxs = []int32{
-	19, // 0: swanlab.grpc.core.v1.DeliverRunStartRequest.core_settings:type_name -> swanlab.settings.core.v1.CoreSettings
-	20, // 1: swanlab.grpc.core.v1.DeliverRunStartRequest.start_record:type_name -> swanlab.run.v1.StartRecord
-	20, // 2: swanlab.grpc.core.v1.DeliverRunStartResponse.run:type_name -> swanlab.run.v1.StartRecord
+	21, // 0: swanlab.grpc.core.v1.DeliverRunStartRequest.core_settings:type_name -> swanlab.settings.core.v1.CoreSettings
+	22, // 1: swanlab.grpc.core.v1.DeliverRunStartRequest.start_record:type_name -> swanlab.run.v1.StartRecord
+	22, // 2: swanlab.grpc.core.v1.DeliverRunStartResponse.run:type_name -> swanlab.run.v1.StartRecord
 	0,  // 3: swanlab.grpc.core.v1.DeliverRunStartResponse.error_kind:type_name -> swanlab.grpc.core.v1.CoreErrorKind
-	21, // 4: swanlab.grpc.core.v1.UpsertColumnsRequest.columns:type_name -> swanlab.metric.column.v1.ColumnRecord
-	22, // 5: swanlab.grpc.core.v1.UpsertScalarsRequest.data:type_name -> swanlab.metric.data.v1.ScalarRecord
-	23, // 6: swanlab.grpc.core.v1.UpsertMediaRequest.data:type_name -> swanlab.metric.data.v1.MediaRecord
-	24, // 7: swanlab.grpc.core.v1.UpsertHistogramsRequest.data:type_name -> swanlab.metric.data.v1.HistogramRecord
-	25, // 8: swanlab.grpc.core.v1.UpsertLogsRequest.logs:type_name -> swanlab.terminal.v1.LogRecord
-	26, // 9: swanlab.grpc.core.v1.UpsertSavesRequest.saves:type_name -> swanlab.save.v1.SaveRecord
-	27, // 10: swanlab.grpc.core.v1.DeliverRunFinishRequest.finish_record:type_name -> swanlab.run.v1.FinishRecord
-	28, // 11: swanlab.grpc.core.v1.GetOperationStatsResponse.stats:type_name -> swanlab.operation.v1.OperationStats
+	23, // 4: swanlab.grpc.core.v1.UpsertColumnsRequest.columns:type_name -> swanlab.metric.column.v1.ColumnRecord
+	24, // 5: swanlab.grpc.core.v1.UpsertScalarsRequest.data:type_name -> swanlab.metric.data.v1.ScalarRecord
+	25, // 6: swanlab.grpc.core.v1.UpsertMediaRequest.data:type_name -> swanlab.metric.data.v1.MediaRecord
+	26, // 7: swanlab.grpc.core.v1.UpsertHistogramsRequest.data:type_name -> swanlab.metric.data.v1.HistogramRecord
+	27, // 8: swanlab.grpc.core.v1.UpsertLogsRequest.logs:type_name -> swanlab.terminal.v1.LogRecord
+	28, // 9: swanlab.grpc.core.v1.UpsertSavesRequest.saves:type_name -> swanlab.save.v1.SaveRecord
+	29, // 10: swanlab.grpc.core.v1.DeliverRunFinishRequest.finish_record:type_name -> swanlab.run.v1.FinishRecord
+	30, // 11: swanlab.grpc.core.v1.GetOperationStatsResponse.stats:type_name -> swanlab.operation.v1.OperationStats
 	1,  // 12: swanlab.grpc.core.v1.CoreService.SpinupService:input_type -> swanlab.grpc.core.v1.SpinupServiceRequest
 	3,  // 13: swanlab.grpc.core.v1.CoreService.TeardownService:input_type -> swanlab.grpc.core.v1.TeardownServiceRequest
 	5,  // 14: swanlab.grpc.core.v1.CoreService.DeliverRunStart:input_type -> swanlab.grpc.core.v1.DeliverRunStartRequest
@@ -1190,20 +1479,22 @@ var file_swanlab_grpc_core_v1_core_proto_depIdxs = []int32{
 	13, // 21: swanlab.grpc.core.v1.CoreService.DeliverRunFinish:input_type -> swanlab.grpc.core.v1.DeliverRunFinishRequest
 	15, // 22: swanlab.grpc.core.v1.CoreService.GetOperationStats:input_type -> swanlab.grpc.core.v1.GetOperationStatsRequest
 	17, // 23: swanlab.grpc.core.v1.CoreService.ConfirmRunFinish:input_type -> swanlab.grpc.core.v1.ConfirmRunFinishRequest
-	2,  // 24: swanlab.grpc.core.v1.CoreService.SpinupService:output_type -> swanlab.grpc.core.v1.SpinupServiceResponse
-	4,  // 25: swanlab.grpc.core.v1.CoreService.TeardownService:output_type -> swanlab.grpc.core.v1.TeardownServiceResponse
-	6,  // 26: swanlab.grpc.core.v1.CoreService.DeliverRunStart:output_type -> swanlab.grpc.core.v1.DeliverRunStartResponse
-	29, // 27: swanlab.grpc.core.v1.CoreService.UpsertColumns:output_type -> google.protobuf.Empty
-	29, // 28: swanlab.grpc.core.v1.CoreService.UpsertScalars:output_type -> google.protobuf.Empty
-	29, // 29: swanlab.grpc.core.v1.CoreService.UpsertMedia:output_type -> google.protobuf.Empty
-	29, // 30: swanlab.grpc.core.v1.CoreService.UpsertHistograms:output_type -> google.protobuf.Empty
-	29, // 31: swanlab.grpc.core.v1.CoreService.UpsertLogs:output_type -> google.protobuf.Empty
-	29, // 32: swanlab.grpc.core.v1.CoreService.UpsertSaves:output_type -> google.protobuf.Empty
-	14, // 33: swanlab.grpc.core.v1.CoreService.DeliverRunFinish:output_type -> swanlab.grpc.core.v1.DeliverRunFinishResponse
-	16, // 34: swanlab.grpc.core.v1.CoreService.GetOperationStats:output_type -> swanlab.grpc.core.v1.GetOperationStatsResponse
-	18, // 35: swanlab.grpc.core.v1.CoreService.ConfirmRunFinish:output_type -> swanlab.grpc.core.v1.ConfirmRunFinishResponse
-	24, // [24:36] is the sub-list for method output_type
-	12, // [12:24] is the sub-list for method input_type
+	19, // 24: swanlab.grpc.core.v1.CoreService.ResumeRunSession:input_type -> swanlab.grpc.core.v1.ResumeRunSessionRequest
+	2,  // 25: swanlab.grpc.core.v1.CoreService.SpinupService:output_type -> swanlab.grpc.core.v1.SpinupServiceResponse
+	4,  // 26: swanlab.grpc.core.v1.CoreService.TeardownService:output_type -> swanlab.grpc.core.v1.TeardownServiceResponse
+	6,  // 27: swanlab.grpc.core.v1.CoreService.DeliverRunStart:output_type -> swanlab.grpc.core.v1.DeliverRunStartResponse
+	31, // 28: swanlab.grpc.core.v1.CoreService.UpsertColumns:output_type -> google.protobuf.Empty
+	31, // 29: swanlab.grpc.core.v1.CoreService.UpsertScalars:output_type -> google.protobuf.Empty
+	31, // 30: swanlab.grpc.core.v1.CoreService.UpsertMedia:output_type -> google.protobuf.Empty
+	31, // 31: swanlab.grpc.core.v1.CoreService.UpsertHistograms:output_type -> google.protobuf.Empty
+	31, // 32: swanlab.grpc.core.v1.CoreService.UpsertLogs:output_type -> google.protobuf.Empty
+	31, // 33: swanlab.grpc.core.v1.CoreService.UpsertSaves:output_type -> google.protobuf.Empty
+	14, // 34: swanlab.grpc.core.v1.CoreService.DeliverRunFinish:output_type -> swanlab.grpc.core.v1.DeliverRunFinishResponse
+	16, // 35: swanlab.grpc.core.v1.CoreService.GetOperationStats:output_type -> swanlab.grpc.core.v1.GetOperationStatsResponse
+	18, // 36: swanlab.grpc.core.v1.CoreService.ConfirmRunFinish:output_type -> swanlab.grpc.core.v1.ConfirmRunFinishResponse
+	20, // 37: swanlab.grpc.core.v1.CoreService.ResumeRunSession:output_type -> swanlab.grpc.core.v1.ResumeRunSessionResponse
+	25, // [25:38] is the sub-list for method output_type
+	12, // [12:25] is the sub-list for method input_type
 	12, // [12:12] is the sub-list for extension type_name
 	12, // [12:12] is the sub-list for extension extendee
 	0,  // [0:12] is the sub-list for field type_name
@@ -1220,7 +1511,7 @@ func file_swanlab_grpc_core_v1_core_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_swanlab_grpc_core_v1_core_proto_rawDesc), len(file_swanlab_grpc_core_v1_core_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   18,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

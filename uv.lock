@@ -5694,7 +5694,6 @@ source = { editable = "." }
 dependencies = [
     { name = "click", version = "8.1.8", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "click", version = "8.3.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
-    { name = "grpcio" },
     { name = "nvidia-ml-py" },
     { name = "orjson", version = "3.11.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.10'" },
     { name = "orjson", version = "3.11.8", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.10'" },
@@ -5784,7 +5783,6 @@ dev = [
 requires-dist = [
     { name = "boto3", marker = "extra == 's3'", specifier = ">=1.35.49" },
     { name = "click" },
-    { name = "grpcio", specifier = ">=1.78.0,<2" },
     { name = "imageio", extras = ["ffmpeg"], marker = "extra == 'media'" },
     { name = "matplotlib", marker = "extra == 'media'" },
     { name = "moviepy", marker = "extra == 'media'" },
