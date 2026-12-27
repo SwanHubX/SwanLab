@@ -233,11 +233,10 @@ class TestPostBind:
         cfg["checkpoint"] = None
         cfg.update({"scheduler": None}, warmup=None)
 
-        assert cfg["checkpoint"] is None
-        assert cfg["scheduler"] is None
-        assert cfg["warmup"] is None
         data = yaml.safe_load(config_file.read_text())
-        assert data["checkpoint"]["value"] is None
+        for key in ("checkpoint", "scheduler", "warmup"):
+            assert cfg[key] is None
+            assert data[key]["value"] is None
 
     def test_update_emits_single_patch(self, tmp_path):
         """update() 批量写应只触发一次 flush"""
