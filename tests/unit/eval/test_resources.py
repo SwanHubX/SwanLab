@@ -85,6 +85,7 @@ def test_argument_binding_and_diagnostics(monkeypatch, caplog):
         {"record": "invalid"},
         {"aggregation": "sum"},
         {"step": -1},
+        {"step": 0},
     ],
 )
 def test_invalid_options_return_failed_evaluation(options):

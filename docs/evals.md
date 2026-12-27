@@ -1,6 +1,6 @@
 # 用 Python 记录评测和训练关系
 
-`swanlab.init()` 启动训练实验。`swanlab.eval.init()` 单独记录一次评测。两者可以同时运行，分别结束。训练、推理、保存模型和计算分数由你的代码完成。
+`swanlab.eval.init()` 可以直接在项目中记录评测，无需调用 `swanlab.init()` 启动训练实验。也可以在训练期间评测，分别结束训练和评测。训练、推理、保存模型和计算分数由你的代码完成。
 
 ## 先在本地试一次
 
@@ -28,9 +28,45 @@ print(ev.status, ev.dropped, ev.error or ev.last_warning)
 
 正常退出 `with` 会自动结束评测。再次调用 `finish()` 只返回原来的结果。使用 `mode="local"` 时，SDK 不登录、不发送评测数据，也不创建本地评测文件。
 
+## 在已有项目中独立评测
+
+在支持独立评测的服务上选择一个有写入权限的项目。下面直接记录两道题的结果。请先设置工作空间、项目名、服务地址和密钥的环境变量。
+
+```python
+import os
+import swanlab
+
+connection = dict(
+    workspace=os.environ["DEMO_WORKSPACE"],
+    project=os.environ["DEMO_PROJECT"],
+    host=os.environ["SWANLAB_API_HOST"],
+    api_key=os.environ["SWANLAB_API_KEY"],
+)
+test = swanlab.Dataset("addition-test", "v1", rows=[
+    {"id": "q1", "input": "2 + 2", "target": 4},
+    {"id": "q2", "input": "3 + 4", "target": 7},
+])
+with swanlab.eval.init(
+    **connection, dataset=test, rule="exact@v1", metrics=["accuracy"]
+) as ev:
+    ev.log("q1", scores={"accuracy": True}, output=4)
+    ev.log("q2", scores={"accuracy": False}, output=8)
+
+print(ev.eval_id, ev.status, ev.error)
+if ev.finish():
+    with swanlab.eval.Client(**connection) as api:
+        saved = api.evaluation(ev.eval_id)
+        print(saved.summary()["accuracy"].value)
+        print(api.evaluations(standalone=True).total)
+```
+
+在线评测需要数据集版本、评分规则和指标。省略实验、权重和步数时，即使当前进程正在训练，评测也只关联项目和数据集。此时 `run_id`、`run_name`、`step` 和 `checkpoint_id` 均为 `None`。项目查询 `api.evaluations()` 包括全部评测，传 `standalone=True` 只查独立评测，传 `run_id` 则只查对应实验，两种筛选条件互斥。
+
+`Dataset` 和 `Checkpoint` 的构造函数只在内存中描述资源。服务端在训练上报或创建评测时登记相关资源。新权重须指定产出它的实验，单独的 `step` 也需要实验或已登记权重。
+
 ## 训练期间评测
 
-在线评测需要服务端支持评测接口。先配置训练所需的账号和服务地址。下面沿用上面的 `rows` 和 `test`，在测试项目中创建一个训练实验并比较两个步数。示例值可以替换成模型实际输出。
+在线评测需要服务端支持评测接口。先配置训练所需的账号和服务地址。下面沿用本地示例中的 `rows` 和 `test`，在测试项目中创建一个训练实验并比较两个步数。示例值可以替换成模型实际输出。
 
 ```python
 train = swanlab.Dataset("addition-train", "v1", rows=[
@@ -62,7 +98,7 @@ with swanlab.init(project="addition-demo", config={"lr": 0.01}) as run:
 - 同一资源可以重复上报。服务端复用已有关系，拒绝冲突的版本摘要、同一步数的不同权重或对已有初始权重的覆盖。一次调用中的部分资源可能已经登记成功。网络中断后可用相同参数重试，遇到冲突请先查询已有关系。
 - 服务端不支持训练血缘接口、权限不足或上报失败时，`link` 返回 `False` 并给出提示。示例在登记权重失败后仍按实验和步数评测，已登记的权重也可以直接用于评测。
 
-如果只需关联实验和步数，可直接传 `run=run, step=20`，省略 `checkpoint` 和 `link`。也可传 `run_id` 指定已结束的实验。这里需要服务端实验 CUID。内置 Python Core 完成在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 取得它。`run.id` 是显示用 ID。其他 Core 若未暴露服务端身份，请用已有的实验 CUID 或已登记的权重 ID。
+只关联实验时，传 `run=run` 即可。需要指出训练步数时再传 `step=20`。也可传 `run_id` 指定已结束的实验。这里需要服务端实验 CUID。内置 Python Core 完成在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 取得它。`run.id` 是显示用 ID。其他 Core 若未暴露服务端身份，请用已有的实验 CUID 或已登记的权重 ID。
 
 ## 在另一个进程中复评
 
@@ -98,7 +134,7 @@ print(ev.eval_id, ev.status, ev.error)
 
 `client` 和 `api_key` 二选一。两者都省略时优先使用当前训练客户端，再尝试环境变量。`SWANLAB_API_KEY` 只能用于 `SWANLAB_API_HOST` 指定的服务，未设置服务地址时仅用于默认公共云。需要连接其他服务时，请同时显式传入 `host` 和 `api_key`。使用训练客户端的密钥时，SDK 在相同地址创建独立内存会话，训练先结束也能继续上报。权重所属服务、选用的客户端和凭据目标地址发生冲突时，SDK 会停止上报。
 
-已登记权重的来源实验和权重步数由服务端查询确定。若同时提供 `run_id`，它须与来源实验一致。可另传 `step` 指定这次评测发生的步数。
+仅传已登记的权重 ID 时，服务端会补全来源实验和权重步数。若同时提供 `run_id` 或 `step`，须与权重的来源实验或步数一致。
 
 ## 选择记录方式
 
@@ -117,9 +153,9 @@ print(ev.eval_id, ev.status, ev.error)
 
 ## 判断上报结果
 
-`log()` 返回 `True` 表示已接收，部分记录可能仍在内存。逐题数据每批最多 100 个样本与指标组合，约 512 KiB。包含媒体的记录立即发送。`flush()` 仅发送逐题数据。`finish()` 确认逐题和全部指标汇总写入后才请求完成。网络操作同步执行，连接异常时会短暂停顿。
+`log()` 返回 `True` 表示已接收，部分记录可能仍在内存。逐题数据每批最多 100 个样本与指标组合，约 512 KiB。包含媒体的记录立即发送。`flush()` 仅发送逐题数据。`finish()` 确认逐题和全部指标汇总写入后才请求完成。
 
-资源声明失败可查看对象的 `.error`。初始化失败仍可进入 `with`，后续写入返回 `False`。无效的 `log` 或 `report` 调用会增加 `ev.dropped`，具体提示见 `ev.last_warning`。同一类提示每 60 秒最多打印一次。用户在 `with` 内抛出的业务异常和中断原样传出。
+`link`、评测初始化、批量发送和结束时的网络操作均同步执行，调用方会等待响应或超时。上报遇到常规参数错误或网络故障时，SDK 给出脱敏提示，不向调用方抛出这些异常，训练和推理代码可以继续执行。资源声明或评测初始化失败可查看对象的 `.error`。初始化失败仍可进入 `with`，后续写入返回 `False`。无效的 `log` 或 `report` 调用会增加 `ev.dropped`，具体提示见 `ev.last_warning`。同一类提示每 60 秒最多打印一次。用户在 `with` 内抛出的业务异常和中断原样传出。
 
 每次新的在线 `init` 生成新的评测 ID。同一请求的自动重试沿用原 ID 和数据。创建回包确认了本次评测的身份后，若权重详情请求超时或服务端已有的数据集大小与声明不符，SDK 会尝试将该评测标记为 `FAILED`。身份不符时不会改写状态。若完成请求的回执丢失，SDK 会回查状态。回查也失败时，本地显示 `FAILED`，远端可能已经是 `FINISHED`。SDK 不再向服务端发送相反的状态。请保留 `ev.eval_id`，按下面的方式回查，以服务端结果为准。评测没有本地持久化队列，退出进程后无法自动续传。
 
@@ -149,7 +185,7 @@ with swanlab.eval.Client(**connection) as api:
         print(edge.source.name, edge.target.name)
 ```
 
-`api.lineage()` 先读取最近的评测和相关资源。即使项目还没有评测，也可调用 `graph.load_training(page=1, size=20)` 分页加载训练关系。每页支持 1 至 100 条。翻页时请保持相同的 `size`，改变页大小或服务端关系总数变化时，SDK 会重新统计已加载的页。
+`api.lineage()` 先读取最近的评测和相关资源。即使项目还没有评测，也可调用 `graph.load_training(page=1, size=20)` 分页加载训练关系。每页支持 1 至 100 条。翻页时请保持相同的 `size`。页大小或服务端关系总数变化时，SDK 会清除先前加载的训练关系，`batch.next_page` 指向首个未加载页。若不同页包含相同主关系，查询会抛出 `ValueError`，请从第一页重新加载。
 
 `batch.loaded` 和 `batch.total` 按训练关系计数，包括训练集版本到实验（`train`）、初始权重到实验（`init`）和实验到产出权重（`produce`）。服务端还会返回数据集到版本、来源实验到初始权重等关联信息。SDK 按服务端 ID 合并重复的节点和边。评测结果被截断或训练关系尚未加载完时，`graph.coverage.complete` 为 `False`。
 

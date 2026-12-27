@@ -74,10 +74,11 @@ class Directory:
             data = self.graph
         elif path == "/projects/org/demo/lineage/training":
             page, size = options["params"]["page"], options["params"]["size"]
-            nodes, edges = [], []
+            nodes, edges, primary = [], [], []
             for n, e in self.pages[(page - 1) * size : page * size]:
                 nodes.extend(n)
                 edges.extend(e)
+                primary.append(next(row["id"] for row in e if row["type"] != "dataset_version"))
             total = len(self.pages)
             data = dict(
                 projectId="pid",
@@ -88,6 +89,7 @@ class Directory:
                 pages=(total + size - 1) // size,
                 nodes=nodes,
                 edges=edges,
+                primaryEdgeIds=primary,
             )
             data.update(self.page_override)
         elif path == "/projects/org/demo/lineage/entities":
@@ -208,3 +210,59 @@ def test_invalid_training_page_is_not_merged(service, override):
         with pytest.raises(ValueError):
             graph.load_training()
         assert not graph.edges and not graph.coverage.complete
+
+
+def test_graph_distinguishes_standalone_and_run_only_evaluations(service):
+    service.graph.update(
+        evalsTotal=2,
+        returnedEvals=2,
+        nodes=[
+            service.source,
+            service.version,
+            dict(id="eval:e", type="eval", runId=None, step=None),
+            dict(id="eval:r", type="eval", runId="alpha", step=None),
+        ],
+        edges=[
+            edge("dataset_version_eval", "dataset-version:v", "eval:e"),
+            edge("dataset_version_eval", "dataset-version:v", "eval:r"),
+            edge("run_eval", "run:alpha", "eval:r"),
+        ],
+    )
+    with client() as api:
+        graph = api.lineage()
+        assert not graph.neighbors("eval:e", role="evaluate").items
+        assert graph.neighbors("eval:e", role="test").items[0].source.id == "dataset-version:v"
+        assert graph.neighbors("eval:r", role="evaluate").items[0].source.id == "run:alpha"
+
+
+def test_page_total_change_returns_the_first_missing_page(service):
+    with client() as api:
+        graph = api.lineage()
+        assert graph.load_training(size=1).next_page == 2
+        service.pages.pop(0)
+        changed = graph.load_training(page=2, size=1)
+        assert changed.loaded == 1 and changed.next_page == 1 and not graph.coverage.complete
+        last = graph.load_training(page=changed.next_page, size=1)
+        assert last.next_page is None and last.loaded == 2 and graph.coverage.complete
+        assert not graph.neighbors("run:beta").items
+
+
+def test_same_total_cannot_hide_overlapping_primary_relationships(service):
+    with client() as api:
+        graph = api.lineage()
+        graph.load_training(size=1)
+        graph.load_training(page=2, size=1)
+        service.pages[2] = service.pages[1]
+        with pytest.raises(ValueError, match="overlap"):
+            graph.load_training(page=3, size=1)
+        assert graph.coverage.loaded_training == 0 and not graph.coverage.complete and not graph.edges
+
+
+def test_reloaded_page_with_new_ids_invalidates_previous_pages(service):
+    with client() as api:
+        graph = api.lineage()
+        assert graph.load_training(size=1).loaded == 1
+        assert graph.load_training(page=2, size=1).loaded == 2
+        service.pages.reverse()
+        page = graph.load_training(page=1, size=1)
+        assert page.loaded == 1 and page.next_page == 2 and not graph.coverage.complete

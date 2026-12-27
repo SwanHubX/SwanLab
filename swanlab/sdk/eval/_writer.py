@@ -7,11 +7,11 @@ from typing import Any
 
 from requests import RequestException
 
-from .._resources import check, identifier
+from .._resources import Invalid, check
 from ..checkpoint import Checkpoint
 from ..dataset import Dataset
 from . import _media
-from ._client import Client
+from ._client import Client, EvaluationRecord
 from ._scores import Aggregate, Score
 
 
@@ -35,14 +35,12 @@ class Writer:
         data: Dataset,
         metrics: tuple[str, ...],
         rule: str,
-        run_id: str,
-        step: int,
+        run_id: str | None,
+        step: int | None,
         checkpoint: Checkpoint | None,
-    ) -> tuple[str, str | None]:
+    ) -> EvaluationRecord:
         identity = dict(
             evalId=self.eval_id,
-            runId=run_id,
-            step=step,
             datasetName=data.name,
             datasetVersion=data.version,
             manifestDigest=data.digest,
@@ -50,6 +48,10 @@ class Writer:
             metrics=list(metrics),
         )
         body: dict[str, Any] = dict(identity)
+        if run_id is not None:
+            body["runId"] = run_id
+        if step is not None:
+            body["step"] = step
         if data.size is not None:
             body["targetSamples"] = data.size
         if checkpoint:
@@ -61,14 +63,26 @@ class Writer:
                     body["checkpoint"]["filePath"] = checkpoint.path
         row = self.client.ctx.request("POST", self.client.base + "/evals", payload=body)
         # A replay can return an older row. Check the full identity before the first write.
+        saved = EvaluationRecord(self.client, row)
         check(
-            row["status"] == "RUNNING" and type(row["step"]) is int and all(row[k] == v for k, v in identity.items()),
+            saved.status == "RUNNING" and all(row[k] == v for k, v in identity.items()),
             "The service returned a different evaluation.",
         )
-        version_id = identifier(row["datasetVersionCuid"])
-        weight_id = row["checkpointId"]
+        if checkpoint and checkpoint.id:
+            # Only a registered checkpoint can supply a missing run and step.
+            check(
+                saved.run_id is not None
+                and run_id in (None, saved.run_id)
+                and saved.step is not None
+                and step in (None, saved.step),
+                "Checkpoint source mismatch.",
+            )
+        else:
+            check((saved.run_id, saved.step) == (run_id, step), "Unexpected training run or step.")
+        weight_id = saved.checkpoint_id
         if checkpoint and not checkpoint.id:
-            weight_id = identifier(weight_id)
+            if weight_id is None:
+                raise Invalid("Missing checkpoint ID.")
             try:
                 weight = self.client.checkpoint(weight_id)
             except (RequestException, TimeoutError):
@@ -84,7 +98,7 @@ class Writer:
             check(weight_id == (checkpoint.id if checkpoint else None), "Unexpected checkpoint.")
         self.confirmed = True
         check(data.size is None or row.get("targetSamples") in (None, data.size), "Registered dataset size mismatch.")
-        return version_id, weight_id
+        return saved
 
     def _write(self, endpoint: str, field: str, rows: list):
         result = self.client.ctx.request(

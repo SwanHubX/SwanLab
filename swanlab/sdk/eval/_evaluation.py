@@ -48,6 +48,7 @@ class Evaluation:
         self.last_warning: str | None = None
         self.eval_id: str | None = None
         self.run_id: str | None = None
+        self.run_name: str | None = None
         self.step: int | None = None
         self.dataset_version_cuid: str | None = None
         self.checkpoint_id: str | None = None
@@ -208,7 +209,7 @@ def init(
     record: str = "outputs",
     mode: str = "online",
 ) -> Evaluation:
-    """Start a local calculation or an online evaluation attached to an existing experiment."""
+    """Start a local or project evaluation. Training runs and checkpoints are optional."""
     check(isinstance(dataset, Dataset) and not dataset.error, "Expected a valid Dataset.")
     check(checkpoint is None or isinstance(checkpoint, Checkpoint) and not checkpoint.error, "Invalid checkpoint.")
     check(mode in ("local", "online"), "Choose local or online mode.")
@@ -243,13 +244,11 @@ def init(
     ev.run_id = identifier(run_id) if run_id is not None else None
     ev.step = integer(step) if step is not None else checkpoint.step if checkpoint else None
     ev.checkpoint_id = checkpoint.id if checkpoint else None
+    check(step is None or run is not None or run_id or checkpoint, "A step requires a run or a checkpoint.")
     if mode == "local":
         ev.status = "RUNNING"
         return ev
-    check(
-        ev.checkpoint_id or (ev.run_id is not None and ev.step is not None),
-        "Provide a run and step, a linked checkpoint, or a registered checkpoint ID.",
-    )
+    check(checkpoint is None or ev.checkpoint_id or ev.run_id, "A new checkpoint requires its producing run.")
     for source in (owner, client if isinstance(client, Client) else None):
         if source:
             check(project in (None, source.project) and workspace in (None, source.workspace), "Project mismatch.")
@@ -267,12 +266,6 @@ def init(
             _expected_host=owner.host if owner else None,
         )
         check(not owner or api.project_id == owner.project_id, "Training project identity mismatch.")
-        if ev.checkpoint_id:
-            registered = api.checkpoint(ev.checkpoint_id)
-            check(ev.run_id in (None, registered.run_id), "Checkpoint belongs to another experiment.")
-            ev.run_id = registered.run_id
-            if ev.step is None:
-                ev.step = registered.step
         if dataset.digest is None:
             try:
                 existing = api.dataset(dataset.name, dataset.version).ref
@@ -287,15 +280,15 @@ def init(
                 digest=existing.digest,
                 size=existing.size if existing.size is not None else dataset.size,
             )
-        if ev.run_id is None or ev.step is None:
-            raise Invalid("The experiment and evaluation step could not be resolved.")
         ev.eval_id = uuid4().hex
         ev.url = f"{api.url}/evals/{ev.eval_id}"
         ev.lineage_url = api._focus(f"eval:{ev.eval_id}")
         ev._writer = Writer(api, ev.eval_id, dataset)
-        ev.dataset_version_cuid, ev.checkpoint_id = ev._writer.create(
+        saved = ev._writer.create(
             data=dataset, metrics=ev._metrics, rule=rule, run_id=ev.run_id, step=ev.step, checkpoint=checkpoint
         )
+        ev.run_id, ev.run_name, ev.step = saved.run_id, saved.run_name, saved.step
+        ev.dataset_version_cuid, ev.checkpoint_id = saved.dataset_version_cuid, saved.checkpoint_id
         ev.status = "RUNNING"
     except Exception as exc:
         ev._fail("init", exc)

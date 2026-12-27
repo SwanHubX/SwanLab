@@ -7,7 +7,7 @@ from collections import defaultdict
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
@@ -76,13 +76,27 @@ class Service:
             if "checkpoint" in payload:
                 self.weights["w"] = dict(payload.pop("checkpoint"), checkpointId="w", runId=payload["runId"])
                 payload["checkpointId"] = "w"
+            elif "checkpointId" in payload:
+                weight = self.weights[payload["checkpointId"]]
+                payload.setdefault("runId", weight["runId"])
+                payload.setdefault("step", weight["step"])
+            payload.setdefault("runId", None)
+            payload.setdefault("step", None)
+            payload["runName"] = "training" if payload["runId"] else None
             payload.setdefault("checkpointId", None)
             code = 200 if uid in self.rows else 201
             self.rows.setdefault(uid, dict(payload, status="RUNNING", datasetVersionCuid="vid", datasetCuid="data"))
             row = dict(self.rows[uid], **self.override)
             self.versions[row["datasetVersion"]] = row
         elif endpoint == "evals":
-            row = dict(list=list(self.rows.values()), total=len(self.rows), size=20)
+            query = parse_qs(url.query)
+            rows = list(self.rows.values())
+            if query.get("standalone") == ["true"]:
+                assert query["scope"] == ["project"] and "runId" not in query
+                rows = [row for row in rows if row["runId"] is None]
+            if "runId" in query:
+                rows = [row for row in rows if row["runId"] == query["runId"][0]]
+            row = dict(list=rows, total=len(rows), size=20)
         elif endpoint == "status":
             row = self.rows[url.path.split("/")[-2]]
             row.update(payload)
@@ -166,6 +180,9 @@ def test_independent_evaluations_and_post_training_replay(service, run, tmp_path
             assert replay.step == 4 and replay.run_id == "experiment" and replay.eval_id != first.eval_id
             assert replay.report({"ok": 0.2})
         assert replay.finish() and replay.eval_id
+        replay_body = service.bodies("evals")[-1]
+        assert replay_body["checkpointId"] == "w" and "runId" not in replay_body and "step" not in replay_body
+        assert not service.requests["w"]
         saved = reader.evaluation(replay.eval_id)
         assert saved.status == "FINISHED" and saved.summary()["ok"].value == 0.2
         assert [item.sample_id for item in reader.evaluation(first.eval_id).samples().items] == ["q"]
@@ -448,3 +465,58 @@ def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(servi
         assert ev.log("q", scores={"ok": True})
     assert len(writes) == (2 if status == 503 else 1)
     assert ev.finish() and "SwanLab link failed" in caplog.text and "private" not in caplog.text
+
+
+def test_standalone_evaluation_and_run_without_step_are_distinct(service, run):
+    service.lose.add("evals")
+    with swanlab.eval.init(**PROJECT, **OPTIONS) as standalone:
+        assert standalone.log("q", scores={"ok": True}, output="ok")
+    assert standalone.finish() and standalone.eval_id
+    assert standalone.run_id is standalone.run_name is standalone.checkpoint_id is standalone.step is None
+    one, retry = service.bodies("evals")
+    assert one == retry and not ({"runId", "step", "checkpointId", "checkpoint"} & one.keys())
+    assert not service.requests["lineage"] and run.config == {"lr": 1}
+
+    with swanlab.eval.init(run=run, **OPTIONS) as linked:
+        assert linked.log("q", scores={"ok": False})
+    assert linked.finish() and linked.run_id == "experiment" and linked.step is None
+    assert "step" not in service.bodies("evals")[-1]
+
+    with swanlab.eval.Client(**ACCESS) as api:
+        assert api.evaluations().total == 2
+        selected = api.evaluations(standalone=True)
+        assert selected.total == 1 and selected.items[0].eval_id == standalone.eval_id
+        saved = api.evaluation(standalone.eval_id)
+        assert saved.status == "FINISHED" and saved.run_id is saved.run_name is saved.step is None
+        by_run = api.evaluations(run_id="experiment")
+        assert by_run.total == 1 and by_run.items[0].eval_id == linked.eval_id
+        with pytest.raises(ValueError):
+            api.evaluations(run_id="experiment", standalone=True)
+
+
+@pytest.mark.parametrize("args", [dict(step=0), dict(checkpoint=swanlab.Checkpoint("new", step=0))])
+def test_orphan_step_or_new_checkpoint_is_not_a_standalone_evaluation(service, args):
+    with swanlab.eval.init(**ACCESS, **OPTIONS, **args) as ev:
+        assert not ev.log("x", scores={"ok": True})
+    assert ev.error and not ev.finish() and not service.requests
+
+
+@pytest.mark.parametrize("override", [dict(runId="unexpected"), dict(step=0), dict(checkpointId="unexpected")])
+def test_standalone_ack_must_not_introduce_training_lineage(service, override):
+    service.override = override
+    ev = swanlab.eval.init(**ACCESS, **OPTIONS)
+    assert ev.error and not ev.finish()
+    assert not service.requests["samples"] and not service.requests["status"]
+
+
+def test_checkpoint_only_requires_resolved_source_and_step(service):
+    service.weights["w"] = dict(checkpointId="w", runId="experiment", step=0)
+    with swanlab.eval.init(**ACCESS, **OPTIONS, checkpoint=swanlab.Checkpoint(id="w")) as ev:
+        assert ev.run_id == "experiment" and ev.step == 0
+        assert ev.log("x", scores={"ok": True})
+    assert ev.finish() and not service.requests["w"]
+    for missing in ("runId", "step"):
+        service.override = {missing: None}
+        ev = swanlab.eval.init(**ACCESS, **OPTIONS, checkpoint=swanlab.Checkpoint(id="w"))
+        assert ev.error and not ev.finish()
+    assert len(service.requests["status"]) == 1

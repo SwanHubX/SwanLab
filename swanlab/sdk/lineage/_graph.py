@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
-from .._resources import check, identifier, integer
+from .._resources import Invalid, check, identifier, integer
 from ..eval._client import Client, DatasetVersion, Page, ProjectCheckpoint, paging
 
 _EDGE_ROLES = dict(
@@ -13,6 +13,7 @@ _EDGE_ROLES = dict(
     run_checkpoint="produce",
     run_run_step="produce",
     checkpoint_eval="evaluate",
+    run_eval="evaluate",
     run_step_eval="evaluate",
     dataset_version="version",
     dataset_version_eval="test",
@@ -76,12 +77,14 @@ class ProjectLineage:
         self._pages: dict[int, dict] = {}
         self._size = 0
         self._total: int | None = None
-        self._loaded = 0
+        self._primary_ids: set[str] = set()
+        self._next_page = 1
 
     @property
     def coverage(self) -> Coverage:
-        complete = self._loaded == self._total and not self._graph["truncated"]
-        return Coverage(self._graph["returnedEvals"], self._graph["evalsTotal"], self._loaded, self._total, complete)
+        loaded = len(self._primary_ids)
+        complete = loaded == self._total and not self._graph["truncated"]
+        return Coverage(self._graph["returnedEvals"], self._graph["evalsTotal"], loaded, self._total, complete)
 
     @property
     def nodes(self) -> dict[str, Node]:
@@ -110,6 +113,11 @@ class ProjectLineage:
         nodes = self.nodes
         return Page([nodes[item["id"]] for item in data["list"]], data["total"], page, data["size"])
 
+    def _reset_training(self):
+        self._pages.clear()
+        self._primary_ids.clear()
+        self._next_page = 1
+
     def load_training(self, *, page=1, size=20) -> TrainingPage:
         """Fetch one page of training relationships. Auxiliary edges do not count towards coverage."""
         data = self._api._get("lineage/training", **paging(page, size, any_size=True))
@@ -124,8 +132,15 @@ class ProjectLineage:
         )
         count = min(size, max(0, total - (page - 1) * size))
         ids = {row["id"] for row in data["nodes"]}
+        primary = set(data["primaryEdgeIds"])
         check(
-            len(data["edges"]) >= count
+            len(primary) == len(data["primaryEdgeIds"]) == count
+            and primary
+            <= {
+                edge["id"]
+                for edge in data["edges"]
+                if edge["type"] in ("dataset_version_run", "checkpoint_run", "run_checkpoint")
+            }
             and all(
                 edge["id"] and edge["source"] in ids and edge["target"] in ids and edge["type"] in _EDGE_ROLES
                 for edge in data["edges"]
@@ -133,12 +148,21 @@ class ProjectLineage:
             "Incomplete training lineage page.",
         )
         if self._size != size or self._total != total:
-            self._pages.clear()
-            self._size, self._total, self._loaded = size, total, 0
-        if page not in self._pages:
-            self._loaded += count
+            self._reset_training()
+            self._size, self._total = size, total
+        if page in self._pages and primary != set(self._pages[page]["primaryEdgeIds"]):
+            self._reset_training()
+        if page not in self._pages and not self._primary_ids.isdisjoint(primary):
+            # Relations may move between pages without changing the total.
+            self._reset_training()
+            raise Invalid("Training pages overlap. Reload training relationships from page 1.")
         self._pages[page] = data
-        return TrainingPage(self._loaded, total, page + 1 if page < data["pages"] else None)
+        self._primary_ids.update(primary)
+        while self._next_page in self._pages:
+            self._next_page += 1
+        return TrainingPage(
+            len(self._primary_ids), total, self._next_page if self._next_page <= data["pages"] else None
+        )
 
     def neighbors(self, obj, *, direction="both", role=None) -> Neighbors:
         check(direction in ("in", "out", "both"), "Invalid direction.")

@@ -118,11 +118,16 @@ class Client:
         check(row["cuid"] == cuid, "Provide the server-side experiment CUID.")
         return row
 
-    def evaluations(self, run_id=None, *, status=None, rule=None, q=None, page=1, size=20) -> Page[EvaluationRecord]:
+    def evaluations(
+        self, run_id=None, *, standalone=False, status=None, rule=None, q=None, page=1, size=20
+    ) -> Page[EvaluationRecord]:
+        """List all project evaluations or restrict to a run or to standalone evaluations."""
+        check(isinstance(standalone, bool) and not (standalone and run_id is not None), "Invalid evaluation scope.")
         rows = self._get(
             "evals",
             scope="run" if run_id else "project",
             runId=run_id,
+            standalone="true" if standalone else None,
             status=status,
             scoringRuleRef=rule,
             q=q,
@@ -130,6 +135,7 @@ class Client:
         )
         items = [EvaluationRecord(self, row) for row in rows["list"]]
         check(run_id is None or all(item.run_id == run_id for item in items), "Unexpected run in evaluation list.")
+        check(not standalone or all(item.run_id is None for item in items), "Unexpected linked evaluation.")
         return Page(items, rows["total"], page, rows["size"])
 
     def evaluation(self, eval_id: str) -> EvaluationRecord:
@@ -167,16 +173,16 @@ class EvaluationRecord:
         self.eval_id = identifier(row["evalId"])
         self.id = f"eval:{self.eval_id}"
         self._path = f"evals/{self.eval_id}"
-        self.run_id = identifier(row["runId"])
+        self.run_id = identifier(row["runId"]) if row["runId"] is not None else None
         self.run_name = row.get("runName")
-        self.step = row["step"]
+        self.step = integer(row["step"]) if row["step"] is not None else None
         self.metrics = tuple(row["metrics"])
         self.status = row["status"]
         self.rule = row["scoringRuleRef"]
-        self.checkpoint_id = row["checkpointId"]
+        self.checkpoint_id = identifier(row["checkpointId"]) if row["checkpointId"] is not None else None
         self.dataset_name = row["datasetName"]
         self.dataset_version = row["datasetVersion"]
-        self.dataset_version_cuid = row["datasetVersionCuid"]
+        self.dataset_version_cuid = identifier(row["datasetVersionCuid"])
         self.digest = row["manifestDigest"]
         self.target_samples = row.get("targetSamples")
         self.url = f"{api.url}/{self._path}"
