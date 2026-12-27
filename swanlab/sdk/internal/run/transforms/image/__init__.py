@@ -116,8 +116,15 @@ class Image(TransformMedia):
             t = data_or_path
             if hasattr(t, "requires_grad") and t.requires_grad:  # type: ignore[union-attr]
                 t = t.detach()  # type: ignore[union-attr]
-            t = vendor.torchvision.utils.make_grid(t, normalize=True)  # type: ignore[arg-type]
-            image_data = PILImage.fromarray(t.mul(255).clamp(0, 255).byte().permute(1, 2, 0).cpu().numpy(), mode=mode)
+            if str(t.dtype) == "torch.uint8":  # type: ignore[union-attr]
+                # uint8 已是 0-255 的像素值，直接使用；make_grid 的 normalize 也不支持整数类型
+                t = vendor.torchvision.utils.make_grid(t)  # type: ignore[arg-type]
+            else:
+                t = t if t.is_floating_point() else t.float()  # type: ignore[union-attr]
+                t = vendor.torchvision.utils.make_grid(t, normalize=True).mul(255).clamp(0, 255).byte()  # type: ignore[arg-type]
+            image_data = PILImage.fromarray(t.permute(1, 2, 0).cpu().numpy())
+            if mode is not None and image_data.mode != mode:
+                image_data = image_data.convert(mode)
         # 4. Matplotlib Figure
         elif hasattr(data_or_path, "savefig"):
             try:
