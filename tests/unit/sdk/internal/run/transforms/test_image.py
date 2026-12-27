@@ -5,9 +5,10 @@
 import numpy as np
 import PIL.Image
 import pytest
-import torch
 
 from swanlab.sdk.internal.run.transforms.image import Image
+
+torch = pytest.importorskip("torch")
 
 
 def _pixels(image: Image) -> np.ndarray:
