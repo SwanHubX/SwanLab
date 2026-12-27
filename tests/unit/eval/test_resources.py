@@ -166,3 +166,45 @@ def test_link_only_updates_the_training_config_when_the_declaration_changes():
     raw = run.config["swanlab_lineage_v1"] = json.dumps(doc)
     assert not swanlab.link(run, outputs=[swanlab.Checkpoint("late", 3)])
     assert run.config["swanlab_lineage_v1"] == raw
+
+
+def test_link_retries_config_event_before_binding_checkpoint(tmp_path):
+    from swanlab.sdk.internal.run.components.config import Config
+
+    config = Config()
+    config.update({"lr": 0.001})
+    emit = Mock()
+    config._bindctx(tmp_path / "config.yaml", emit, skip_store=True)
+    emit.reset_mock()
+    emit.side_effect = [OSError("transient"), OSError("still offline"), None]
+    run = SimpleNamespace(project="project", workspace="org", project_id="pid", experiment_id="eid", config=config)
+    weight = swanlab.Checkpoint("m", 10)
+    for _ in range(2):
+        assert not swanlab.link(run, outputs=[weight])
+        assert weight.run_id is None
+    assert swanlab.link(run, outputs=[weight]) and weight.run_id == "eid"
+    assert swanlab.link(run, outputs=[weight])
+    assert emit.call_count == 3
+    first, retry, accepted = [entry.args[0].content for entry in emit.call_args_list]
+    assert first == retry == accepted
+    assert config["lr"] == 0.001 and json.loads(config["swanlab_lineage_v1"])["revision"] == 1
+    assert not list(tmp_path.iterdir())
+
+
+def test_link_retries_on_a_mapping_without_weak_reference_support():
+    class Config(dict):
+        __slots__ = ()
+
+        def update(self, *args, **kwargs):
+            super().update(*args, **kwargs)
+            if self.get("offline"):
+                raise OSError("transient")
+
+    config = Config(offline=True)
+    run = SimpleNamespace(project="project", workspace="org", project_id="pid", experiment_id="eid", config=config)
+    weight = swanlab.Checkpoint("m", 10)
+    assert not swanlab.link(run, outputs=[weight])
+    assert weight.run_id is None and "swanlab_lineage_v1" not in config
+    config["offline"] = False
+    assert swanlab.link(run, outputs=[weight]) and weight.run_id == "eid"
+    assert json.loads(config["swanlab_lineage_v1"])["revision"] == 1

@@ -87,8 +87,11 @@ class Connection:
         else:
             if api_key is None:
                 api_key = os.getenv("SWANLAB_API_KEY")
-                if configured and host is not None:
-                    check(origin(configured) == origin(host), "The environment key belongs to another service.")
+                if api_key and host is not None:
+                    check(
+                        origin(configured or _DEFAULT) == origin(host),
+                        "The environment key belongs to another service. Specify api_key for this host.",
+                    )
             if host is None and not configured and active is not None:
                 check(_host(active) == _DEFAULT, "Specify the host for independent credentials.")
             target = origin(host if host is not None else configured or _DEFAULT)

@@ -9,6 +9,7 @@ from functools import wraps
 from threading import RLock
 from typing import Any, Callable, Iterable, TypeVar, cast
 from uuid import NAMESPACE_URL, uuid5
+from weakref import WeakValueDictionary
 
 from .._resources import Invalid, check, identifier, integer, label, origin, warn
 from ..checkpoint import Checkpoint
@@ -19,6 +20,9 @@ __all__ = ["link", "run_info", "RunInfo"]
 
 LINEAGE_KEY = "swanlab_lineage_v1"
 _lock = RLock()
+# Config is an unhashable mapping. Keep only a weak reference to failed updates,
+# never the Run, settings or a second copy of the training config.
+_pending: WeakValueDictionary[int, Any] = WeakValueDictionary()
 F = TypeVar("F", bound=Callable)
 
 
@@ -164,8 +168,9 @@ def link(run, *, inputs: Iterable[Dataset | Checkpoint] = (), outputs: Iterable[
     check(getattr(run, "alive", True), "Only active runs can update their training config.")
     owner = run_info(run)
     config = run.config
+    original = config.get(LINEAGE_KEY)
     doc = (
-        decode(config[LINEAGE_KEY], owner.project_id, owner.run_id)
+        decode(original, owner.project_id, owner.run_id)
         if LINEAGE_KEY in config
         else {
             "schema": 1,
@@ -221,7 +226,27 @@ def link(run, *, inputs: Iterable[Dataset | Checkpoint] = (), outputs: Iterable[
         doc["revision"] += 1
         encoded = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
         decode(encoded, owner.project_id, owner.run_id)
-        config.update({LINEAGE_KEY: encoded})
+    elif _pending.get(id(config)) is config:
+        encoded = original
+    else:
+        encoded = None
+    if encoded is not None:
+        try:
+            config.update({LINEAGE_KEY: encoded})
+        except Exception:
+            # Config.update mutates memory before emitting the event. Retry the
+            # current snapshot on the next link even if no entries are added.
+            if config.get(LINEAGE_KEY) == encoded:
+                try:
+                    _pending[id(config)] = config
+                except TypeError:
+                    # A custom mapping without weak references must be restored.
+                    if original is None:
+                        config.pop(LINEAGE_KEY)
+                    else:
+                        config[LINEAGE_KEY] = original
+            raise
+        _pending.pop(id(config), None)
     for weight, local_id in bindings.items():
         weight._bind(owner, local_id)
     return True

@@ -334,3 +334,76 @@ def test_login_error_categories_are_sanitized_and_limited_separately(monkeypatch
         assert offline.error and "network" in offline.error
         assert "private" not in rejected.error + offline.error + caplog.text
     assert caplog.text.count("SwanLab init failed") == 2
+
+
+def test_registered_checkpoint_detail_timeout_closes_only_the_created_evaluation(service):
+    service.offline.add("w")
+    ev = swanlab.eval.init(**START, checkpoint=swanlab.Checkpoint("model", 1))
+    assert ev.eval_id and ev.error and not ev.finish() and not ev.finish()
+    assert len(service.requests["w"]) == 2
+    assert service.rows[ev.eval_id]["status"] == "FAILED"
+    assert service.bodies("status") == [{"status": "FAILED"}]
+    assert not service.requests["aggregate"] and not service.requests["samples"]
+
+
+@pytest.mark.parametrize("checkpoint", [None, swanlab.Checkpoint("model", 1), swanlab.Checkpoint(id="w")])
+def test_create_count_conflict_after_identity_match_marks_failed(service, checkpoint):
+    service.weights["w"] = dict(checkpointId="w", runId="experiment", step=1)
+    service.override["targetSamples"] = 5
+    args = dict(START, dataset=swanlab.Dataset("demo", "v1", size=6, digest=DATA.digest))
+    ev = swanlab.eval.init(**args, checkpoint=checkpoint)
+    assert ev.error and "size" in ev.error and not ev.finish()
+    assert service.rows[ev.eval_id]["status"] == "FAILED"
+    assert service.bodies("status") == [{"status": "FAILED"}]
+
+
+@pytest.mark.parametrize(
+    "checkpoint, returned_id",
+    [
+        (None, "unrelated"),
+        (swanlab.Checkpoint(id="w"), "unrelated"),
+        (swanlab.Checkpoint(id="w"), None),
+        (swanlab.Checkpoint("model", 1), None),
+    ],
+)
+def test_size_conflict_never_overrides_checkpoint_identity_checks(service, checkpoint, returned_id):
+    service.weights["w"] = dict(checkpointId="w", runId="experiment", step=1)
+    service.override.update(checkpointId=returned_id, targetSamples=100)
+    args = dict(START, dataset=swanlab.Dataset("demo", "v1", size=6, digest=DATA.digest))
+    ev = swanlab.eval.init(**args, checkpoint=checkpoint)
+    assert not ev.finish() and ev.error
+    assert not service.requests["status"]
+
+
+def test_checkpoint_metadata_for_another_experiment_cannot_be_confirmed(service):
+    service.override.update(checkpointId="foreign")
+    service.weights["foreign"] = dict(checkpointId="foreign", runId="another", name="model", step=1)
+    ev = swanlab.eval.init(**START, checkpoint=swanlab.Checkpoint("model", 1))
+    assert not ev.finish() and ev.error and not service.requests["status"]
+
+
+def test_environment_key_without_host_stays_on_default_origin(monkeypatch, service):
+    monkeypatch.setenv("SWANLAB_API_KEY", "test-key")
+    args = dict(START, api_key=None)
+    rejected = swanlab.eval.init(**args)
+    assert rejected.error and not rejected.finish()
+    with pytest.raises(ValueError, match="environment key"):
+        swanlab.eval.Client(**PROJECT, host=HOST)
+    assert not service.requests["api_key"]
+
+    with swanlab.eval.init(**dict(args, host="https://api.swanlab.cn:443/api")) as public:
+        assert public.log("a", scores={"ok": True})
+    assert public.finish()
+    monkeypatch.setenv("SWANLAB_API_HOST", HOST + "/api/")
+    with swanlab.eval.init(**args) as private:
+        assert private.log("a", scores={"ok": True})
+    assert private.finish()
+    monkeypatch.delenv("SWANLAB_API_HOST")
+    with swanlab.eval.init(**START) as explicit:
+        assert explicit.log("a", scores={"ok": True})
+    assert explicit.finish()
+    assert [req.url for req in service.requests["api_key"]] == [
+        "https://api.swanlab.cn/api/login/api_key",
+        HOST + "/api/login/api_key",
+        HOST + "/api/login/api_key",
+    ]

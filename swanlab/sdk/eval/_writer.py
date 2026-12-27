@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from requests import RequestException
+
 from .._resources import check, identifier
 from ..checkpoint import Checkpoint
 from ..dataset import Dataset
@@ -63,11 +65,17 @@ class Writer:
             row["status"] == "RUNNING" and type(row["step"]) is int and all(row[k] == v for k, v in identity.items()),
             "The service returned a different evaluation.",
         )
-        check(data.size is None or row.get("targetSamples") in (None, data.size), "Registered dataset size mismatch.")
         version_id = identifier(row["datasetVersionCuid"])
         weight_id = row["checkpointId"]
         if checkpoint and not checkpoint.id:
-            weight = self.client.checkpoint(identifier(weight_id))
+            weight_id = identifier(weight_id)
+            try:
+                weight = self.client.checkpoint(weight_id)
+            except (RequestException, TimeoutError):
+                # The server assigned this ID to our new checkpoint. A lost metadata
+                # response must not strand the matching evaluation in RUNNING.
+                self.confirmed = True
+                raise
             check(
                 (weight.run_id, weight.step, weight.name) == (run_id, checkpoint.step, checkpoint.name),
                 "Registered checkpoint identity mismatch.",
@@ -75,6 +83,7 @@ class Writer:
         else:
             check(weight_id == (checkpoint.id if checkpoint else None), "Unexpected checkpoint.")
         self.confirmed = True
+        check(data.size is None or row.get("targetSamples") in (None, data.size), "Registered dataset size mismatch.")
         return version_id, weight_id
 
     def _write(self, endpoint: str, field: str, rows: list):
