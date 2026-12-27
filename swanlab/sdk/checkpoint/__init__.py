@@ -25,7 +25,6 @@ class Checkpoint:
     id: str | None = None
     error: str | None = None
     _owner: RunInfo | None = field(default=None, repr=False)
-    _local_id: str | None = field(default=None, repr=False)
 
     @declaration
     def __init__(
@@ -56,7 +55,9 @@ class Checkpoint:
     def run_id(self) -> str | None:
         return self._owner.run_id if self._owner else None
 
-    def _bind(self, owner: RunInfo, local_id: str | None = None) -> None:
+    def _bind(self, owner: RunInfo, checkpoint_id: str | None = None) -> None:
         check(self._owner in (None, owner), "Checkpoint belongs to another run.")
+        if checkpoint_id is not None:
+            check(self.id in (None, checkpoint_id), "Checkpoint ID mismatch.")
+            object.__setattr__(self, "id", checkpoint_id)
         object.__setattr__(self, "_owner", owner)
-        object.__setattr__(self, "_local_id", local_id)

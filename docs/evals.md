@@ -41,21 +41,28 @@ with swanlab.init(project="addition-demo", config={"lr": 0.01}) as run:
     for step, loss, answers in [(10, 0.8, [4, 8]), (20, 0.3, [4, 7])]:
         run.log({"train/loss": loss}, step=step)
         weight = swanlab.Checkpoint("adder", step=step, path=f"weights/{step}.bin")
-        if not swanlab.link(run, outputs=[weight]):
-            continue
+        if swanlab.link(run, outputs=[weight]):
+            print("已登记权重", weight.id)
+            target = {"checkpoint": weight}
+        else:
+            target = {"run": run, "step": step}
 
         with swanlab.eval.init(
-            checkpoint=weight, dataset=test, rule="exact@v1", metrics=["accuracy"]
+            **target, dataset=test, rule="exact@v1", metrics=["accuracy"]
         ) as ev:
             for row, answer in zip(rows, answers):
                 ev.log(row["id"], scores={"accuracy": answer == row["target"]}, output=answer)
         print(ev.status, ev.run_id, ev.checkpoint_id, ev.url, ev.error)
 ```
 
-- `link` 可多次调用，支持多个训练数据集、一个初始化权重和不同步数的输出权重。重复声明相同资源会复用已有关系。若配置同步报错，`link` 返回 `False`。此时内存中可能已包含该声明，可再次调用 `link` 重试。重试成功后，输出权重才会绑定到实验。只有显式调用 `link` 才会更新 `run.config`，继续沿用训练本身的保存和同步方式。
-- 权重路径是项目成员可见的元数据，SDK 不读取或上传权重文件。请使用不带凭据或签名参数的路径。服务端在创建评测时登记权重，`ev.checkpoint_id` 是登记后的 ID。再次登记同一实验、同一步数的权重可能更新名称和路径。
-- 如果只需关联实验和步数，可直接传 `run=run, step=20`，省略 `checkpoint` 和 `link`。也可传 `run_id` 指定已结束的实验。这里需要服务端实验 CUID。内置 Python Core 完成在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 取得它。`run.id` 是显示用 ID。其他 Core 若未暴露服务端身份，请用已有的实验 CUID 或已登记的权重 ID。
-- 训练关系保存在 `swanlab_lineage_v1` 配置字段中，按当前进程可见的声明合并。服务端按完整配置快照更新，请让一个进程负责更新同一实验。配置中的关系声明上限为 32 KiB。
+仅记录训练关系时，调用 `swanlab.link` 即可，无需启动评测。使用在线训练实验的创建者账号，并确保有项目写入权限。SDK 将训练集版本、初始权重和产出权重逐项上报给服务端，保留原有的 `run.config`。
+
+- 一个实验可以使用多个训练集版本、一个初始权重，产出多个不同步数的权重。给后续实验指定初始权重时，可用 `swanlab.link(child, inputs=[swanlab.Checkpoint(id=weight.id)])`。权重必须来自同一项目的其他实验。
+- 登记权重成功后即可读取 `weight.id` 和 `weight.run_id`。路径是项目成员可见的元数据，SDK 不读取或上传权重文件。请勿在路径中包含凭据或签名参数。
+- 同一资源可以重复上报。服务端复用已有关系，拒绝冲突的版本摘要、同一步数的不同权重或对已有初始权重的覆盖。一次调用中的部分资源可能已经登记成功。网络中断后可用相同参数重试，遇到冲突请先查询已有关系。
+- 服务端不支持训练血缘接口、权限不足或上报失败时，`link` 返回 `False` 并给出提示。示例在登记权重失败后仍按实验和步数评测，已登记的权重也可以直接用于评测。
+
+如果只需关联实验和步数，可直接传 `run=run, step=20`，省略 `checkpoint` 和 `link`。也可传 `run_id` 指定已结束的实验。这里需要服务端实验 CUID。内置 Python Core 完成在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 取得它。`run.id` 是显示用 ID。其他 Core 若未暴露服务端身份，请用已有的实验 CUID 或已登记的权重 ID。
 
 ## 在另一个进程中复评
 
@@ -134,10 +141,16 @@ with swanlab.eval.Client(**connection) as api:
     print(page.total, page.next_page)
 
     graph = api.lineage(limit=200)
-    scan = graph.scan_runs()
-    while scan.next_page is not None:
-        scan = graph.scan_runs(page=scan.next_page)
-    print(graph.coverage, graph.conflicts)
+    batch = graph.load_training()
+    while batch.next_page is not None:
+        batch = graph.load_training(page=batch.next_page)
+    print(graph.coverage)
+    for edge in graph.neighbors(api.checkpoint(weight), role="produce").items:
+        print(edge.source.name, edge.target.name)
 ```
 
-`api.lineage()` 先读取最近的评测及其关联资源。`scan_runs()` 按页补充训练声明。若评测窗口截断、部分声明无效或资源归属冲突，`graph.coverage.complete` 会是 `False`。上报对象提供本地属性 `ev.summary`，查询对象的 `saved.summary()` 每次从服务端读取。
+`api.lineage()` 先读取最近的评测和相关资源。即使项目还没有评测，也可调用 `graph.load_training(page=1, size=20)` 分页加载训练关系。每页支持 1 至 100 条。翻页时请保持相同的 `size`，改变页大小或服务端关系总数变化时，SDK 会重新统计已加载的页。
+
+`batch.loaded` 和 `batch.total` 按训练关系计数，包括训练集版本到实验（`train`）、初始权重到实验（`init`）和实验到产出权重（`produce`）。服务端还会返回数据集到版本、来源实验到初始权重等关联信息。SDK 按服务端 ID 合并重复的节点和边。评测结果被截断或训练关系尚未加载完时，`graph.coverage.complete` 为 `False`。
+
+`graph.entities("dataset_version", q="addition")` 和 `graph.entities("checkpoint")` 可分页查找项目中已登记的资源。上报对象的 `ev.summary` 保存在内存中，查询对象的 `saved.summary()` 每次从服务端读取。

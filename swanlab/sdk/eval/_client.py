@@ -30,9 +30,9 @@ class Page(Generic[T]):
         return self.page + 1 if self.page * self.size < self.total else None
 
 
-def paging(page, size, *, samples=False) -> dict:
+def paging(page, size, *, any_size=False) -> dict:
     check(integer(page) > 0 and 1 <= integer(size) <= 100, "Invalid page number or page size.")
-    check(samples or size in (10, 12, 15, 20, 24, 27, 50, 100), "Invalid project page size.")
+    check(any_size or size in (10, 12, 15, 20, 24, 27, 50, 100), "Invalid project page size.")
     return {"page": page, "size": size}
 
 
@@ -152,10 +152,11 @@ class Client:
         check((row["datasetName"], row["datasetVersion"]) == (name, version), "Dataset version mismatch.")
         return DatasetVersion(self, endpoint, row)
 
-    def lineage(self, *, limit=200, include_declared=True):
+    def lineage(self, *, limit=200):
+        """Read recent evaluations. Use graph.load_training() to include training relationships."""
         from ..lineage._graph import ProjectLineage
 
-        return ProjectLineage(self, limit, include_declared)
+        return ProjectLineage(self, limit)
 
 
 class EvaluationRecord:
@@ -186,7 +187,7 @@ class EvaluationRecord:
 
     def samples(self, metric=None, *, judged=None, q=None, page=1, size=20) -> Page[Sample]:
         data = self._api._get(
-            self._path + "/samples", metric=metric, judged=judged, q=q, **paging(page, size, samples=True)
+            self._path + "/samples", metric=metric, judged=judged, q=q, **paging(page, size, any_size=True)
         )
         check(data["evalId"] == self.eval_id, "Sample page belongs to another evaluation.")
         return Page([Sample.parse(row) for row in data["list"]], data["total"], page, data["size"])

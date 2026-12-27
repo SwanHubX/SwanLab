@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import sys
 from types import SimpleNamespace
 from typing import Any
@@ -141,70 +140,24 @@ def test_manual_values_are_atomic_and_complete():
     assert partial.error and not partial.finish()
 
 
-def test_link_only_updates_the_training_config_when_the_declaration_changes():
-    core = SimpleNamespace(
-        _run_ctx=SimpleNamespace(username="org", project="project", project_id="pid", experiment_id="eid")
-    )
-    run = SimpleNamespace(mode="online", id="display", _core=core, config={"lr": 0.1})
+def test_link_requires_a_live_online_run_with_server_identity(monkeypatch):
+    send = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(requests.Session, "request", send)
+    ctx = SimpleNamespace(username="org", project="project", project_id="pid", experiment_id="eid")
+    run = SimpleNamespace(mode="online", id="display", _core=SimpleNamespace(_run_ctx=ctx), config={"lr": 0.1})
     assert swanlab.eval.run_info(run).run_id == "eid"
-    data = swanlab.Dataset("train", "1", digest="f" * 64)
-    first = swanlab.Checkpoint("early", 0, path="no-read.bin")
-    assert swanlab.link(run, inputs=[data, data]) and swanlab.link(run, outputs=[first])
-    before = dict(run.config)
-    doc = json.loads(run.config["swanlab_lineage_v1"])
-    assert doc["revision"] == 2 and len(doc["inputs"]) == len(doc["outputs"]) == 1
-    assert swanlab.link(run, inputs=[data], outputs=[first])
-    assert not swanlab.link(run, outputs=[swanlab.Checkpoint("late", 0)])
-    assert not swanlab.link(run, inputs=[swanlab.Dataset("train", "1")])
-    assert not swanlab.link(run, inputs=[swanlab.Dataset("train", "1", digest="0" * 64)])
-    assert first.run_id == "eid" and run.config == before and run.config["lr"] == 0.1
-    child = SimpleNamespace(project="project", workspace="org", project_id="pid", experiment_id="child", config={})
-    assert swanlab.link(child, inputs=[first]) and not swanlab.link(child, outputs=[first])
-    initial = json.loads(child.config["swanlab_lineage_v1"])["inputs"][0]
-    assert initial["ownerRunId"] == "eid" and initial["localId"] == doc["outputs"][0]["localId"]
-    doc["outputs"][0]["extension"] = "future"
-    raw = run.config["swanlab_lineage_v1"] = json.dumps(doc)
-    assert not swanlab.link(run, outputs=[swanlab.Checkpoint("late", 3)])
-    assert run.config["swanlab_lineage_v1"] == raw
-
-
-def test_link_retries_config_event_before_binding_checkpoint(tmp_path):
-    from swanlab.sdk.internal.run.components.config import Config
-
-    config = Config()
-    config.update({"lr": 0.001})
-    emit = Mock()
-    config._bindctx(tmp_path / "config.yaml", emit, skip_store=True)
-    emit.reset_mock()
-    emit.side_effect = [OSError("transient"), OSError("still offline"), None]
-    run = SimpleNamespace(project="project", workspace="org", project_id="pid", experiment_id="eid", config=config)
-    weight = swanlab.Checkpoint("m", 10)
-    for _ in range(2):
-        assert not swanlab.link(run, outputs=[weight])
-        assert weight.run_id is None
-    assert swanlab.link(run, outputs=[weight]) and weight.run_id == "eid"
-    assert swanlab.link(run, outputs=[weight])
-    assert emit.call_count == 3
-    first, retry, accepted = [entry.args[0].content for entry in emit.call_args_list]
-    assert first == retry == accepted
-    assert config["lr"] == 0.001 and json.loads(config["swanlab_lineage_v1"])["revision"] == 1
-    assert not list(tmp_path.iterdir())
-
-
-def test_link_retries_on_a_mapping_without_weak_reference_support():
-    class Config(dict):
-        __slots__ = ()
-
-        def update(self, *args, **kwargs):
-            super().update(*args, **kwargs)
-            if self.get("offline"):
-                raise OSError("transient")
-
-    config = Config(offline=True)
-    run = SimpleNamespace(project="project", workspace="org", project_id="pid", experiment_id="eid", config=config)
-    weight = swanlab.Checkpoint("m", 10)
+    weight = swanlab.Checkpoint("model", 1)
+    assert not swanlab.link(run)
+    assert not swanlab.link(run, inputs=[weight])
+    assert not swanlab.link(run, outputs=[swanlab.Checkpoint(id="unrelated")])
+    assert not swanlab.link(run, inputs=[swanlab.Dataset("train", "")], outputs=[weight])
+    run.alive = False
     assert not swanlab.link(run, outputs=[weight])
-    assert weight.run_id is None and "swanlab_lineage_v1" not in config
-    config["offline"] = False
-    assert swanlab.link(run, outputs=[weight]) and weight.run_id == "eid"
-    assert json.loads(config["swanlab_lineage_v1"])["revision"] == 1
+    run.alive = True
+    run.mode = "local"
+    assert not swanlab.link(run, outputs=[weight])
+    run.mode = "online"
+    ctx.experiment_id = None
+    assert not swanlab.link(run, outputs=[weight])
+    assert run.config == {"lr": 0.1} and not weight.run_id and not weight.id
+    send.assert_not_called()

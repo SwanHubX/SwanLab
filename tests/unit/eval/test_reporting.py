@@ -66,6 +66,11 @@ class Service:
         code = 200
         if endpoint == "demo":
             row = {"cuid": "project"}
+        elif endpoint == "lineage" and req.method == "PATCH":
+            assert url.path == "/api/projects/org/demo/runs/experiment/lineage"
+            assert payload.pop("action") == "registerCheckpoint"
+            self.weights["w"] = dict(payload, checkpointId="w", runId="experiment")
+            row = dict(action="registerCheckpoint", runId="experiment", checkpointId="w")
         elif endpoint == "evals" and req.method == "POST":
             uid = payload["evalId"]
             if "checkpoint" in payload:
@@ -130,18 +135,22 @@ def run(monkeypatch):
 
 def test_independent_evaluations_and_post_training_replay(service, run, tmp_path):
     train = swanlab.Checkpoint("model", 4, path="weights/model.bin")
-    assert swanlab.link(run, outputs=[train])
     before = run.config.copy()
+    assert swanlab.link(run, outputs=[train])
+    assert train.id == "w" and train.run_id == "experiment"
+    assert service.requests["lineage"][0].headers["cookie"] == "sid=independent-1"
     first = swanlab.eval.init(checkpoint=train, **OPTIONS)
     second = swanlab.eval.init(run=run, step=5, **OPTIONS)
     assert first.run_id == second.run_id == "experiment"
     assert first.step == 4 and first.checkpoint_id == "w" and second.checkpoint_id is None
     assert first.eval_id != second.eval_id and run.config == before
+    body = service.bodies("evals")[0]
+    assert body["checkpointId"] == "w" and "checkpoint" not in body
     training.reset()
     assert first.log("q", scores={"ok": True}, output=7)
     assert second.log("q", scores={"ok": False}) and second.finish()
     assert first.status == "RUNNING" and first.finish()
-    assert {c.headers["cookie"] for c in service.requests["status"]} == {"sid=independent-1", "sid=independent-2"}
+    assert {c.headers["cookie"] for c in service.requests["status"]} == {"sid=independent-2", "sid=independent-3"}
     with swanlab.eval.Client(**ACCESS) as reader:
         assert reader.project_id == "project" and reader.evaluations().total == 2
         assert first.eval_id
@@ -313,7 +322,7 @@ def test_credentials_never_cross_hosts(service, run, monkeypatch):
     monkeypatch.setenv("SWANLAB_API_KEY", "other")
     for overrides in ({}, {"api_key": "other"}, {"host": HOST}):
         assert not swanlab.eval.init(checkpoint=model, **{**OPTIONS, **overrides}).finish()
-    assert not service.requests["api_key"]
+    assert [req.url for req in service.requests["api_key"]] == [HOST + "/api/login/api_key"]
     with swanlab.eval.init(**OPTIONS, **ACCESS, checkpoint=model) as ev:
         assert ev.log("x", scores={"ok": True})
     assert ev.finish()
@@ -407,3 +416,35 @@ def test_environment_key_without_host_stays_on_default_origin(monkeypatch, servi
         HOST + "/api/login/api_key",
         HOST + "/api/login/api_key",
     ]
+
+
+def test_link_retries_the_same_registration_after_a_lost_ack(service, run):
+    weight = swanlab.Checkpoint("model", step=0)
+    service.lose.add("lineage")
+    assert swanlab.link(run, outputs=[weight])
+    first, retry = service.requests["lineage"]
+    assert first.url == retry.url and first.body == retry.body
+    assert json.loads(first.body) == {"action": "registerCheckpoint", "name": "model", "step": 0}
+    assert weight.id == "w" and weight.run_id == "experiment" and len(service.weights) == 1
+
+
+@pytest.mark.parametrize("status", [403, 404, 409, 503])
+def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(service, run, status, monkeypatch, caplog):
+    monkeypatch.setattr(_resources, "_last_warning", {})
+    handle = service.handle
+    writes = []
+
+    def reject_lineage(req):
+        if req.url.endswith("/lineage"):
+            writes.append(req)
+            return response(req, {"message": "private"}, status)
+        return handle(req)
+
+    monkeypatch.setattr(service, "handle", reject_lineage)
+    weight = swanlab.Checkpoint("model", 1)
+    with swanlab.eval.init(run=run, step=1, **OPTIONS) as ev:
+        assert not swanlab.link(run, outputs=[weight])
+        assert weight.id is None and weight.run_id is None and run.config == {"lr": 1}
+        assert ev.log("q", scores={"ok": True})
+    assert len(writes) == (2 if status == 503 else 1)
+    assert ev.finish() and "SwanLab link failed" in caplog.text and "private" not in caplog.text
