@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .._resources import Invalid, check, identifier, integer
+from ..checkpoint import Checkpoint
 from ..eval._client import Client, DatasetVersion, Page, ProjectCheckpoint, paging
 
 _EDGE_ROLES = dict(
@@ -78,6 +79,7 @@ class ProjectLineage:
         self._size = 0
         self._total: int | None = None
         self._primary_ids: set[str] = set()
+        self._initial_checkpoints: dict[str, str] = {}
         self._next_page = 1
 
     @property
@@ -116,6 +118,7 @@ class ProjectLineage:
     def _reset_training(self):
         self._pages.clear()
         self._primary_ids.clear()
+        self._initial_checkpoints.clear()
         self._next_page = 1
 
     def load_training(self, *, page=1, size=20) -> TrainingPage:
@@ -156,6 +159,12 @@ class ProjectLineage:
             # Relations may move between pages without changing the total.
             self._reset_training()
             raise Invalid("Training pages overlap. Reload training relationships from page 1.")
+        for edge in data["edges"]:
+            if edge["type"] == "checkpoint_run":
+                source = self._initial_checkpoints.setdefault(edge["target"], edge["source"])
+                if source != edge["source"]:
+                    self._reset_training()
+                    raise Invalid("Conflicting initial checkpoints. Reload training relationships from page 1.")
         self._pages[page] = data
         self._primary_ids.update(primary)
         while self._next_page in self._pages:
@@ -168,7 +177,22 @@ class ProjectLineage:
         check(direction in ("in", "out", "both"), "Invalid direction.")
         if isinstance(obj, (DatasetVersion, ProjectCheckpoint)):
             check(obj._api.url == self._api.url and obj._api.ctx.host == self._api.ctx.host, "Project mismatch.")
-        key = obj if isinstance(obj, str) else obj.id
+        if isinstance(obj, Checkpoint):
+            check(obj.id and not obj.error, "Provide a registered checkpoint ID.")
+            key = f"checkpoint:{obj.id}"
+            owner = obj._owner
+            if owner:
+                check(
+                    owner.host in (None, self._api.ctx.host)
+                    and owner.project_id == self.project_id
+                    and owner.workspace == self._api.workspace
+                    and owner.project == self._api.project,
+                    "Project mismatch.",
+                )
+                node = self.nodes.get(key)
+                check(node is None or node.data.get("runId") == owner.run_id, "Checkpoint owner mismatch.")
+        else:
+            key = obj if isinstance(obj, str) else obj.id
         matches = [
             e
             for e in self.edges

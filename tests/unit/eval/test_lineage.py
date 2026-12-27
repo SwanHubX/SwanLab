@@ -266,3 +266,68 @@ def test_reloaded_page_with_new_ids_invalidates_previous_pages(service):
         service.pages.reverse()
         page = graph.load_training(page=1, size=1)
         assert page.loaded == 1 and page.next_page == 2 and not graph.coverage.complete
+
+
+def test_changed_initial_checkpoint_cannot_mix_pages_with_the_same_total(service):
+    newer = dict(service.weight, id="checkpoint:x", checkpointId="x", step=3)
+    produced = edge("run_checkpoint", "run:alpha", "checkpoint:x")
+    service.pages.insert(2, ([service.source, newer], [produced]))
+    with client() as api:
+        graph = api.lineage()
+        assert graph.load_training(size=1).total == 4
+        # The dataset moves to a newer run while beta switches to another initial checkpoint.
+        gamma = dict(id="run:gamma", type="run", runId="gamma")
+        service.pages.pop()
+        service.pages[0] = (
+            [service.source, newer, service.child],
+            [edge("checkpoint_run", newer["id"], "run:beta"), produced],
+        )
+        service.pages.insert(
+            0,
+            (
+                [gamma, service.dataset, service.version],
+                [
+                    edge("dataset_version", "dataset:d", "dataset-version:v"),
+                    edge("dataset_version_run", "dataset-version:v", "run:gamma"),
+                ],
+            ),
+        )
+        with pytest.raises(ValueError, match="initial checkpoint"):
+            graph.load_training(page=2, size=1)
+        assert graph.coverage.loaded_training == 0 and not graph.coverage.complete
+        assert not graph.neighbors("run:beta", role="init").items
+        for page in range(1, 5):
+            graph.load_training(page=page, size=1)
+        assert graph.coverage.complete
+        assert [e.source.id for e in graph.neighbors("run:beta", role="init").items] == ["checkpoint:x"]
+
+
+def test_neighbors_accepts_linked_checkpoint_and_registered_id(service):
+    weight = swanlab.Checkpoint("m", step=2)
+    assert swanlab.link(run("alpha"), outputs=[weight])
+    with client() as api:
+        graph = api.lineage()
+        graph.load_training()
+        assert graph.neighbors(weight).items == graph.neighbors("checkpoint:c").items
+        assert graph.neighbors(weight, role="produce").items[0].source.id == "run:alpha"
+        assert graph.neighbors(swanlab.Checkpoint(id="c"), role="init").items[0].target.id == "run:beta"
+        with pytest.raises(ValueError, match="registered checkpoint"):
+            graph.neighbors(swanlab.Checkpoint("unregistered", step=4))
+
+
+def test_neighbors_checks_checkpoint_project_and_producer(service):
+    weight = swanlab.Checkpoint("m", step=2)
+    assert swanlab.link(run("alpha"), outputs=[weight])
+    with client() as api:
+        service.graph["projectId"] = "other"
+        with pytest.raises(ValueError, match="Project mismatch"):
+            api.lineage().neighbors(weight)
+        service.graph["projectId"] = "pid"
+        service.weight["runId"] = "other"
+        graph = api.lineage()
+        graph.load_training()
+        with pytest.raises(ValueError, match="owner"):
+            graph.neighbors(weight)
+    service.base_url = "https://other.invalid/api"
+    with client() as api, pytest.raises(ValueError, match="Project mismatch"):
+        api.lineage().neighbors(weight)

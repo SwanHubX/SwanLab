@@ -2,6 +2,8 @@
 
 `swanlab.eval.init()` 可以直接在项目中记录评测，无需调用 `swanlab.init()` 启动训练实验。也可以在训练期间评测，分别结束训练和评测。训练、推理、保存模型和计算分数由你的代码完成。
 
+旧版 SDK 可能没有 `swanlab.eval`、`swanlab.link` 和血缘查询接口。在线示例还需要服务端支持独立评测和训练血缘。旧版服务可能只接受关联训练实验和步数的评测。请先确认 SDK 和服务端都支持所需功能。
+
 ## 先在本地试一次
 
 下面的示例只用内存，无需账号。两题中答对一题，输出的准确率是 `0.5`。
@@ -181,12 +183,16 @@ with swanlab.eval.Client(**connection) as api:
     while batch.next_page is not None:
         batch = graph.load_training(page=batch.next_page)
     print(graph.coverage)
-    for edge in graph.neighbors(api.checkpoint(weight), role="produce").items:
+    for edge in graph.neighbors(weight, role="produce").items:
         print(edge.source.name, edge.target.name)
 ```
 
-`api.lineage()` 先读取最近的评测和相关资源。即使项目还没有评测，也可调用 `graph.load_training(page=1, size=20)` 分页加载训练关系。每页支持 1 至 100 条。翻页时请保持相同的 `size`。页大小或服务端关系总数变化时，SDK 会清除先前加载的训练关系，`batch.next_page` 指向首个未加载页。若不同页包含相同主关系，查询会抛出 `ValueError`，请从第一页重新加载。
+`api.lineage()` 先读取最近的评测和相关资源。即使项目还没有评测，也可调用 `graph.load_training(page=1, size=20)` 分页加载训练关系。每页支持 1 至 100 条。翻页时请保持相同的 `size`。页大小或服务端关系总数变化时，SDK 会清除先前加载的训练关系，`batch.next_page` 指向首个未加载页。若不同页包含相同主关系，或同一实验出现多个初始权重，SDK 会清空已加载的训练关系并抛出 `ValueError`。请从第一页重新加载。
 
-`batch.loaded` 和 `batch.total` 按训练关系计数，包括训练集版本到实验（`train`）、初始权重到实验（`init`）和实验到产出权重（`produce`）。服务端还会返回数据集到版本、来源实验到初始权重等关联信息。SDK 按服务端 ID 合并重复的节点和边。评测结果被截断或训练关系尚未加载完时，`graph.coverage.complete` 为 `False`。
+`batch.loaded` 和 `batch.total` 按训练关系计数，包括训练集版本到实验（`train`）、初始权重到实验（`init`）和实验到产出权重（`produce`）。服务端还会返回数据集到版本、来源实验到初始权重等关联信息。SDK 按服务端 ID 合并重复的节点和边。
+
+`graph.coverage.complete` 为 `True` 表示评测列表未截断，且已读到服务端报告的全部训练关系。分页请求在不同时间执行，期间发生的修改仍可能影响结果。需要核对最新关系时，请重新调用 `api.lineage()` 并加载各页。
+
+`graph.neighbors(weight)` 只查询已加载的图。可传入经 `swanlab.link` 成功登记的权重，也可传入 `swanlab.Checkpoint(id=...)`。未登记的权重缺少服务端 ID，查询会抛出 `ValueError`。
 
 `graph.entities("dataset_version", q="addition")` 和 `graph.entities("checkpoint")` 可分页查找项目中已登记的资源。上报对象的 `ev.summary` 保存在内存中，查询对象的 `saved.summary()` 每次从服务端读取。
