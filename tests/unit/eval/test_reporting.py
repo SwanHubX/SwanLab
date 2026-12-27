@@ -1,0 +1,336 @@
+"""Exercise the actual HTTP request preparation, including loss of a successful acknowledgement."""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import Mock
+from urllib.parse import urlsplit
+
+import pytest
+import requests
+
+import swanlab
+from swanlab.exceptions import ApiError
+from swanlab.sdk import _resources
+from swanlab.sdk.internal.core_python import client as training
+
+HOST = "https://api.example.invalid"
+PROJECT = dict(project="demo", workspace="org")
+ACCESS: dict[str, Any] = dict(**PROJECT, api_key="test-key", host=HOST)
+DATA = swanlab.Dataset("demo", "v1", digest="a" * 64)
+OPTIONS: dict[str, Any] = dict(dataset=DATA, metrics=["ok"], rule="check@v1")
+START: dict[str, Any] = dict(**ACCESS, **OPTIONS, run_id="experiment", step=1)
+
+
+def response(request, row, status=200):
+    result = requests.Response()
+    result.status_code = status
+    result.request, result.url = request, request.url
+    result.headers["Content-Type"] = "application/json"
+    result._content = json.dumps(row).encode()
+    return result
+
+
+class Service:
+    def __init__(self):
+        self.requests = defaultdict(list)
+        self.rows = {}
+        self.weights = {}
+        self.versions = {}
+        self.lose = set()
+        self.offline = set()
+        self.short = False
+        self.override = {}
+
+    def bodies(self, name):
+        return [json.loads(req.body) for req in self.requests[name] if req.body is not None]
+
+    def handle(self, req):
+        url = urlsplit(req.url)
+        endpoint = url.path.split("/")[-1]
+        self.requests[endpoint].append(req)
+        if endpoint in self.offline:
+            raise requests.Timeout("private")
+        if endpoint == "api_key":
+            assert req.headers["authorization"] == "test-key"
+            return response(req, {"sid": f"independent-{len(self.requests[endpoint])}"})
+        assert "authorization" not in req.headers
+        if url.hostname == "media.example.invalid":
+            assert "cookie" not in req.headers
+            return response(req, {}, 204)
+        assert req.headers["cookie"].startswith("sid=independent-")
+        payload = json.loads(req.body) if req.body else {}
+        code = 200
+        if endpoint == "demo":
+            row = {"cuid": "project"}
+        elif endpoint == "evals" and req.method == "POST":
+            uid = payload["evalId"]
+            if "checkpoint" in payload:
+                self.weights["w"] = dict(payload.pop("checkpoint"), checkpointId="w", runId=payload["runId"])
+                payload["checkpointId"] = "w"
+            payload.setdefault("checkpointId", None)
+            code = 200 if uid in self.rows else 201
+            self.rows.setdefault(uid, dict(payload, status="RUNNING", datasetVersionCuid="vid", datasetCuid="data"))
+            row = dict(self.rows[uid], **self.override)
+            self.versions[row["datasetVersion"]] = row
+        elif endpoint == "evals":
+            row = dict(list=list(self.rows.values()), total=len(self.rows), size=20)
+        elif endpoint == "status":
+            row = self.rows[url.path.split("/")[-2]]
+            row.update(payload)
+        elif endpoint in ("samples", "aggregate") and req.method == "POST":
+            cells = payload["samples" if endpoint == "samples" else "metrics"]
+            row = {"accepted": len(cells) - int(self.short)}
+        elif endpoint == "presign":
+            row = dict(url="https://media.example.invalid/store", key="media-key", fields={"policy": "test"})
+        elif "/versions/" in url.path:
+            if endpoint not in self.versions:
+                return response(req, {}, 404)
+            row = self.versions[endpoint]
+        elif endpoint == "summary":
+            row = self.bodies("aggregate")[-1]["metrics"]
+        elif endpoint == "samples":
+            row = dict(evalId=url.path.split("/")[-2], list=self.bodies("samples")[-1]["samples"], size=20, total=1)
+        elif endpoint == "sample":
+            row = dict(self.bodies("samples")[-1]["samples"][0], evalId=url.path.split("/")[-2])
+        elif endpoint in self.weights:
+            row = self.weights[endpoint]
+        elif endpoint in self.rows:
+            row = self.rows[endpoint]
+        else:
+            return response(req, {}, 404)
+        if endpoint in self.lose:
+            self.lose.remove(endpoint)
+            raise requests.ConnectionError("response lost")
+        return response(req, row, code)
+
+
+@pytest.fixture
+def service(monkeypatch):
+    api = Service()
+
+    def send(session, request, **kwargs):
+        assert not session.trust_env and kwargs["allow_redirects"] is False
+        assert kwargs["timeout"] <= (10 if urlsplit(request.url).hostname == "media.example.invalid" else 2.5)
+        return api.handle(request)
+
+    monkeypatch.setattr(requests.Session, "send", send)
+    return api
+
+
+@pytest.fixture
+def run(monkeypatch):
+    sdk = SimpleNamespace(_base_url=HOST + "/api", api_key="test-key", request=Mock(side_effect=AssertionError))
+    monkeypatch.setattr(training, "_default_client", sdk)
+    return SimpleNamespace(**PROJECT, config={"lr": 1}, project_id="project", experiment_id="experiment")
+
+
+def test_independent_evaluations_and_post_training_replay(service, run, tmp_path):
+    train = swanlab.Checkpoint("model", 4, path="weights/model.bin")
+    assert swanlab.link(run, outputs=[train])
+    before = run.config.copy()
+    first = swanlab.eval.init(checkpoint=train, **OPTIONS)
+    second = swanlab.eval.init(run=run, step=5, **OPTIONS)
+    assert first.run_id == second.run_id == "experiment"
+    assert first.step == 4 and first.checkpoint_id == "w" and second.checkpoint_id is None
+    assert first.eval_id != second.eval_id and run.config == before
+    training.reset()
+    assert first.log("q", scores={"ok": True}, output=7)
+    assert second.log("q", scores={"ok": False}) and second.finish()
+    assert first.status == "RUNNING" and first.finish()
+    assert {c.headers["cookie"] for c in service.requests["status"]} == {"sid=independent-1", "sid=independent-2"}
+    with swanlab.eval.Client(**ACCESS) as reader:
+        assert reader.project_id == "project" and reader.evaluations().total == 2
+        assert first.eval_id
+        with swanlab.eval.init(
+            client=reader,
+            checkpoint=swanlab.Checkpoint(id="w"),
+            dataset=reader.dataset("demo", "v1").ref,
+            metrics=["ok"],
+            rule="check@v1",
+            aggregation="manual",
+            record="summary",
+        ) as replay:
+            assert replay.step == 4 and replay.run_id == "experiment" and replay.eval_id != first.eval_id
+            assert replay.report({"ok": 0.2})
+        assert replay.finish() and replay.eval_id
+        saved = reader.evaluation(replay.eval_id)
+        assert saved.status == "FINISHED" and saved.summary()["ok"].value == 0.2
+        assert [item.sample_id for item in reader.evaluation(first.eval_id).samples().items] == ["q"]
+        assert reader.evaluation(first.eval_id).sample("q", metric="ok").output == "7"
+        assert reader.checkpoint(swanlab.Checkpoint(id="w")).file_path == "weights/model.bin"
+    assert not training.exists() and not swanlab.has_run() and not list(tmp_path.iterdir())
+
+
+def test_retries_identical_body_and_id(service):
+    service.lose.update(["evals", "samples", "aggregate"])
+    with swanlab.eval.init(**START) as ev:
+        assert ev.log("one", scores={"ok": True})
+    assert ev.finish() and not service.lose
+    for endpoint in ("evals", "samples", "aggregate"):
+        one, two = service.requests[endpoint]
+        assert one.body == two.body and one.url == two.url
+    assert len(service.rows) == 1 and service.bodies("status") == [{"status": "FINISHED"}]
+
+
+@pytest.mark.parametrize(
+    "field,wrong",
+    [
+        ("evalId", "wrong"),
+        ("runId", "wrong"),
+        ("metrics", ["other"]),
+        ("datasetName", "other"),
+        ("manifestDigest", "0" * 64),
+        ("status", "FINISHED"),
+        ("step", True),
+        ("checkpointId", "wrong"),
+    ],
+)
+def test_wrong_create_ack_never_receives_writes(service, field, wrong):
+    service.override[field] = wrong
+    ev = swanlab.eval.init(**START)
+    assert not ev.finish() and ev.error and ev.eval_id
+    assert not service.requests["status"] and not service.requests["aggregate"]
+
+
+@pytest.mark.parametrize("can_confirm", [False, True])
+def test_unacknowledged_terminal_write_is_not_reversed(service, monkeypatch, can_confirm):
+    ev = swanlab.eval.init(**START)
+    assert ev.log("one", scores={"ok": True})
+    original = service.handle
+
+    def lose_response(request):
+        if request.method == "PATCH":
+            original(request)
+            raise requests.Timeout()
+        return original(request)
+
+    monkeypatch.setattr(service, "handle", lose_response)
+    if not can_confirm:
+        service.offline.add(ev.eval_id)
+    assert ev.finish() is can_confirm and ev.finish() is can_confirm
+    assert service.bodies("status") == [{"status": "FINISHED"}] * 2
+    assert service.rows[ev.eval_id]["status"] == "FINISHED"
+    if not can_confirm:
+        assert ev.status == "FAILED" and ev.error and "eval_id" in ev.error
+
+
+@pytest.mark.parametrize("explicit_flush", [False, True])
+def test_manual_overwrites_are_independent_of_batch_boundaries(service, explicit_flush):
+    with swanlab.eval.init(**START, aggregation="manual") as ev:
+        for pred in [0, 1]:
+            assert ev.log("same", scores={"ok": pred})
+            if explicit_flush:
+                assert ev.flush()
+            assert ev.report({"ok": pred})
+        assert not service.requests["aggregate"]
+    assert ev.finish()
+    assert [p["samples"][0]["value"] for p in service.bodies("samples")] == [0, 1]
+    assert service.bodies("aggregate")[0]["metrics"] == [{"metric": "ok", "avgValue": 1.0}]
+
+
+@pytest.mark.parametrize("width", [1, 3, 100])
+def test_bound_batches(service, width):
+    scores = {f"m{i}": 1 for i in range(width)}
+    with swanlab.eval.init(**dict(START, metrics=list(scores))) as ev:
+        for i in range(201 // width + 1):
+            assert ev.log(str(i), scores=scores, output="字" * 1365)
+    assert ev.finish()
+    assert all(len(req.body) <= 512 * 1024 for req in service.requests["samples"])
+    batches = [b["samples"] for b in service.bodies("samples")]
+    assert all(1 <= len(b) <= 100 for b in batches)
+    assert sum(map(len, batches)) == (201 // width + 1) * width
+
+
+@pytest.mark.parametrize("exc", [ValueError("private"), KeyboardInterrupt(), SystemExit(2)])
+def test_user_exceptions_survive_context_cleanup(service, exc):
+    ev = swanlab.eval.init(**START)
+    with pytest.raises(type(exc)) as caught:
+        with ev:
+            raise exc
+    assert caught.value is exc
+    assert ev.error and "private" not in ev.error and not ev.finish()
+    assert service.bodies("status") == [{"status": "FAILED"}]
+
+
+def test_partial_ack_fails_one_evaluation(service):
+    service.short = True
+    ev = swanlab.eval.init(**START)
+    assert ev.log("sample", scores={"ok": 0})
+    assert not ev.flush() and not ev.finish() and ev.error
+    assert service.bodies("status") == [{"status": "FAILED"}] and not service.requests["aggregate"]
+
+
+def test_dataset_lookup_and_no_placeholder_digest(service):
+    options = dict(START, dataset=swanlab.Dataset("demo", "v1", size=2))
+    assert not swanlab.eval.init(**options).finish()
+    assert not service.requests["evals"]
+    with swanlab.eval.Client(**ACCESS) as api:
+        with pytest.raises(ApiError) as failure:
+            api.dataset("demo", "v1")
+        assert failure.value.response.status_code == 404
+    service.versions["v1"] = dict(
+        datasetName="demo",
+        datasetVersion="v1",
+        datasetCuid="d",
+        datasetVersionCuid="v",
+        manifestDigest="b" * 64,
+        targetSamples=3,
+    )
+    assert not swanlab.eval.init(**options).finish()
+    assert not service.requests["evals"]
+    with swanlab.eval.init(**dict(START, dataset=swanlab.Dataset("demo", "v1"))) as ev:
+        assert ev.log("x", scores={"ok": True})
+    assert ev.finish() and service.bodies("evals")[0]["manifestDigest"] == "b" * 64
+
+
+def test_media_upload_has_its_own_session_and_one_reference_per_sample(service, tmp_path):
+    image = tmp_path / "test.png"
+    image.write_bytes(b"\x89PNG\r\n\x1a\nextra")
+    with swanlab.eval.init(**dict(START, metrics=["ok", "loss"])) as ev:
+        assert ev.log(
+            "q",
+            scores={"ok": False, "loss": swanlab.eval.Score(0.7, reason="low confidence")},
+            output="",
+            media={"input": [image], "reason": []},
+        )
+        assert len(service.requests["samples"]) == 1
+    assert ev.finish() and len(service.requests["store"]) == 1
+    first, second = service.bodies("samples")[0]["samples"]
+    assert first["media"] == second["media"] and first["media"]["reason"] == []
+    assert second["reason"] == "low confidence" and first["output"] == ""
+
+
+def test_credentials_never_cross_hosts(service, run, monkeypatch):
+    model = swanlab.Checkpoint("a", 0)
+    assert swanlab.link(run, outputs=[model])
+    assert not swanlab.eval.init(**dict(START, host=None)).finish()
+    training.reset()
+    monkeypatch.setenv("SWANLAB_API_HOST", "https://other.invalid")
+    monkeypatch.setenv("SWANLAB_API_KEY", "other")
+    for overrides in ({}, {"api_key": "other"}, {"host": HOST}):
+        assert not swanlab.eval.init(checkpoint=model, **{**OPTIONS, **overrides}).finish()
+    assert not service.requests["api_key"]
+    with swanlab.eval.init(**OPTIONS, **ACCESS, checkpoint=model) as ev:
+        assert ev.log("x", scores={"ok": True})
+    assert ev.finish()
+
+
+def test_login_error_categories_are_sanitized_and_limited_separately(monkeypatch, caplog):
+    monkeypatch.setattr(_resources, "_last_warning", {})
+
+    def denied(session, req, **kwargs):
+        return response(req, {"message": "private"}, 401)
+
+    for _ in range(2):
+        monkeypatch.setattr(requests.Session, "send", denied)
+        rejected = swanlab.eval.init(**START)
+        monkeypatch.setattr(requests.Session, "send", Mock(side_effect=requests.Timeout("private")))
+        offline = swanlab.eval.init(**START)
+        assert rejected.error and "authentication" in rejected.error
+        assert offline.error and "network" in offline.error
+        assert "private" not in rejected.error + offline.error + caplog.text
+    assert caplog.text.count("SwanLab init failed") == 2

@@ -46,10 +46,18 @@ from . import utils
 from .api import Api
 from .deprecated.callbacks import register_callbacks
 from .deprecated.echarts import confusion_matrix, pr_curve, roc_curve
+from .sdk import eval
+from .sdk.checkpoint import Checkpoint
+from .sdk.dataset import Dataset
+from .sdk.lineage import link
 
 __version__ = pkg.helper.get_swanlab_version()
 
 __all__ = [
+    "eval",
+    "Dataset",
+    "Checkpoint",
+    "link",
     # cmd
     "merge_callbacks",
     "merge_settings",

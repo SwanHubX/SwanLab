@@ -27,9 +27,13 @@ from .sdk import (
     Video,
     config,
     echarts,
+    eval,
     plot,
     sync,
 )
+from .sdk.checkpoint import Checkpoint
+from .sdk.dataset import Dataset
+from .sdk.lineage import link
 from .sdk.typings.cmd import ConfigLike, LoginType
 from .sdk.typings.context import CallbacksType
 from .sdk.typings.run import (
@@ -55,6 +59,10 @@ from .sdk.typings.run.transforms.video import VideoDatasType, VideoFormat
 __version__: str
 
 __all__ = [
+    "eval",
+    "Dataset",
+    "Checkpoint",
+    "link",
     # cmd
     "merge_callbacks",
     "merge_settings",
