@@ -172,7 +172,7 @@ class TestDefaults:
 
         assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
 
-    def test_user_name_takes_precedence(self, swanlab_mock):
+    def test_user_name_gets_trial_suffix(self, swanlab_mock):
         cb = SwanLabCallback(name="fixed-name")
 
         def objective(trial):
@@ -180,7 +180,20 @@ class TestDefaults:
 
         run_study(cb, objective, n_trials=2)
 
-        assert all(kwargs["name"] == "fixed-name" for kwargs in swanlab_mock.init_kwargs)
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == [
+            "fixed-name-trial-0",
+            "fixed-name-trial-1",
+        ]
+
+    def test_none_name_falls_back_to_default(self, swanlab_mock):
+        cb = SwanLabCallback(name=None)
+
+        def objective(trial):
+            return trial.suggest_float("x", -10, 10)
+
+        run_study(cb, objective, n_trials=2)
+
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
 
     def test_params_merged_into_config_user_config_kept(self, swanlab_mock):
         cb = SwanLabCallback(config={"user_key": 42})
@@ -539,7 +552,7 @@ class TestTrackInSwanlab:
         assert config["trial_number"] == 0
         assert "x" not in config
 
-    def test_user_name_used_as_is(self, swanlab_mock):
+    def test_user_name_gets_trial_suffix(self, swanlab_mock):
         cb = SwanLabCallback(name="fixed-name")
 
         @cb.track_in_swanlab()
@@ -548,7 +561,21 @@ class TestTrackInSwanlab:
 
         run_study(cb, objective, n_trials=2)
 
-        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["fixed-name", "fixed-name"]
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == [
+            "fixed-name-trial-0",
+            "fixed-name-trial-1",
+        ]
+
+    def test_none_name_falls_back_to_default(self, swanlab_mock):
+        cb = SwanLabCallback(name=None)
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=2)
+
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
 
     def test_decorates_bound_method(self, swanlab_mock):
         cb = SwanLabCallback()
