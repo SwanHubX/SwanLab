@@ -77,8 +77,8 @@ class SwanLabCallback:
 
         Use with the same callback passed to ``study.optimize`` and ``n_jobs=1``.
         Active runs are reused and left open; pruned trials are finished by the callback,
-        and uncaught exceptions finish the run as ``crashed``. Do not call
-        ``swanlab.finish()`` inside the objective.
+        and uncaught exceptions finish the run as ``crashed`` (``KeyboardInterrupt`` as
+        ``aborted``). Do not call ``swanlab.finish()`` inside the objective.
 
         Example::
 
