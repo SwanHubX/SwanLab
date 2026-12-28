@@ -74,14 +74,20 @@ class SwanLabCallback:
 
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             @functools.wraps(func)
-            def wrapper(trial: "optuna.trial.Trial") -> Any:
+            def wrapper(*args: Any, **kwargs: Any) -> Any:
+                trial = kwargs.get("trial")
+                if not isinstance(trial, optuna.trial.Trial):
+                    trial = next((arg for arg in reversed(args) if isinstance(arg, optuna.trial.Trial)), None)
+                if trial is None:
+                    raise TypeError("track_in_swanlab objective must receive an Optuna trial")
+
                 self._decorated_trial_key = None
                 self._aborted_trial_key = None
                 if swanlab.has_run():
-                    return func(trial)
+                    return func(*args, **kwargs)
                 self._init_decorated_run(trial)
                 try:
-                    return func(trial)
+                    return func(*args, **kwargs)
                 except optuna.TrialPruned:
                     raise
                 except BaseException as exc:

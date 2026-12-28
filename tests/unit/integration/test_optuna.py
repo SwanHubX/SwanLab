@@ -522,6 +522,34 @@ class TestTrackInSwanlab:
             "fixed-name-trial-1",
         ]
 
+    def test_decorates_bound_method(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        class Runner:
+            @cb.track_in_swanlab()
+            def objective(self, trial):
+                assert swanlab.has_run()
+                return 0.8
+
+        run_study(cb, Runner().objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.logged == [{"value": 0.8}]
+        assert swanlab_mock.finished == ["success"]
+
+    def test_decorates_objective_with_extra_args(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial, offset, scale=1.0):
+            return offset * scale
+
+        run_study(cb, lambda trial: objective(trial, 2.0, scale=3.0), n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.logged == [{"value": 6.0}]
+        assert swanlab_mock.finished == ["success"]
+
     def test_user_finished_run_does_not_create_duplicate(self, swanlab_mock):
         cb = SwanLabCallback()
 
