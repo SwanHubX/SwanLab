@@ -104,7 +104,7 @@ class SwanLabCallback:
             self._decorated_trial_number = None
             if swanlab.has_run():
                 self._finish_decorated_run(trial, metrics)
-                return
+            return
 
         if swanlab.has_run():
             # The run belongs to the user, record the trial into it and never finish it.

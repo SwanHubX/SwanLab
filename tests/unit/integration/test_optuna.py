@@ -519,6 +519,22 @@ class TestTrackInSwanlab:
             "fixed-name-trial-1",
         ]
 
+    def test_user_finished_run_does_not_create_duplicate(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            swanlab.finish()
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["success"]
+        assert swanlab_mock.logged == []
+        assert swanlab_mock.active_run is None
+
     def test_pruned_state_in_config(self, swanlab_mock):
         cb = SwanLabCallback(tags=["baseline"])
 
