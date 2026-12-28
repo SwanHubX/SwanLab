@@ -71,7 +71,23 @@ class SwanLabCallback:
         self._aborted_trial_key: Optional[Tuple[Any, int]] = None
 
     def track_in_swanlab(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-        """Decorate an objective to manage a per-trial run for live ``swanlab.log`` calls."""
+        """Decorate an objective to log intermediate metrics in a per-trial run.
+
+        Use with the same callback passed to ``study.optimize`` and ``n_jobs=1``.
+        Active runs are reused and left open; pruned trials are finished by the callback,
+        and uncaught exceptions finish the run as ``crashed``. Do not call
+        ``swanlab.finish()`` inside the objective.
+
+        Example::
+
+            @callback.track_in_swanlab()
+            def objective(trial):
+                x = trial.suggest_float("x", -10, 10)
+                swanlab.log({"loss": x**2})
+                return x**2
+
+            study.optimize(objective, n_trials=20, callbacks=[callback])
+        """
 
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             @functools.wraps(func)
