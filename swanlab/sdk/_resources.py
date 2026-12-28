@@ -86,6 +86,13 @@ PathValue = Union[str, PathLike[str]]
 Paths = Union[PathValue, Sequence[PathValue]]
 
 
+_CREDENTIAL_ASSIGNMENT = re.compile(
+    r"(?:token|password|passwd|authorization|auth[-_.]?key|api[-_.]?key|secret(?:[-_.]?(?:access[-_.]?)?key)?|"
+    r"private[-_.]?key|access[-_.]?key(?:[-_.]?id)?|signature|credentials?|sig)\s*=",
+    re.IGNORECASE,
+)
+
+
 def parse_paths(value: Paths | None) -> tuple[str, ...] | None:
     if value is None:
         return None
@@ -96,11 +103,18 @@ def parse_paths(value: Paths | None) -> tuple[str, ...] | None:
     for item in items:
         path = label(fspath(item), 4096)
         # Paths are visible to project members. Never resolve them or include signed URLs.
-        decoded = unquote(path)
-        check(
-            "?" not in decoded and "#" not in decoded and urlsplit(decoded).username is None,
-            "Resource paths cannot contain credentials or signed parameters.",
-        )
+        decoded = path
+        for _ in range(4):
+            check(
+                "?" not in decoded
+                and "#" not in decoded
+                and urlsplit(decoded).username is None
+                and not _CREDENTIAL_ASSIGNMENT.search(decoded),
+                "Resource paths cannot contain credentials or signed parameters.",
+            )
+            if "%" not in decoded:
+                break
+            decoded = unquote(decoded)
         paths.append(path)
     return tuple(paths)
 

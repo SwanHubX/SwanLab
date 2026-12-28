@@ -42,7 +42,7 @@ if ev.finish():
 
 这里假设已经在外部算出全量准确率 0.95。只需要汇总时可直接调用 `report`。如果逐题调用一百万次 `log`，SDK 也会在明细达到上限后继续累计各指标的均值，无需自行计算平均数。
 
-- 明细默认保留最先收到的 1000 个样本。设置 `max_samples=0` 只发汇总，`None` 不限条数。也可用环境变量 `SWANLAB_EVAL_MAX_SAMPLES` 指定非负整数。上限按样本数计算，与指标数无关。
+- 明细默认保留最先收到的 1000 个样本。设置 `max_samples=0` 只发汇总，`None` 不限条数。也可用环境变量 `SWANLAB_EVAL_MAX_SAMPLES` 指定非负整数。上限按样本数计算，与指标数无关。限额无效时，评估初始化返回失败并给出提示，训练仍可正常运行。
 - 每次 `log` 使用唯一的字符串 `sample_id`，最多 64 个 UTF-8 字节。跨评估复用相同 ID 可对齐结果。SDK 只保存已接收明细的 ID 以防重复计数。达到上限后，后续纯统计样本的 ID 不再保存，重复提交这些样本会再次计数。无限制时，保存 ID 的内存随样本数增长。
 - 省略 `metrics` 时，按 `log` 和 `report` 首次出现的顺序登记指标，首项为主指标，最多 100 项。也可传 `metrics=["accuracy", "loss"]` 限定指标和顺序。每次可提交其中一部分。可选的 `rule="exact@v1"` 用于标识评分规则，未指定时仅并排查看结果。
 - 数值用于求均值，布尔值还记录答对或答错。可用 `swanlab.eval.Score(0.8, reason="部分命中")` 加入说明，或用 `swanlab.eval.Score(None, judged="failed")` 标记评分失败。每个指标至少需一个有效数值或显式汇总。
@@ -72,7 +72,7 @@ with swanlab.init(project=os.environ["SWANLAB_PROJ_NAME"], mode="online") as run
             print(ev.status, ev.dataset_cuid, ev.checkpoint_id)
 ```
 
-`Dataset` 和 `Checkpoint` 仅声明元数据，SDK 不打开资源文件，不上传权重。路径可指向本地文件、对象存储、Hugging Face 等，项目成员可见，请勿包含凭据或签名参数。训练关联或创建评估时才登记资源。
+`Dataset` 和 `Checkpoint` 仅声明元数据，SDK 不打开资源文件，不上传权重。路径可指向本地文件、对象存储、Hugging Face 等，项目成员可见，请勿包含凭据或签名参数。SDK 会拒绝包含登录信息、查询参数或明显密钥赋值（如 `secret_key=...`）的路径。训练关联或创建评估时才登记资源。
 
 - 同一项目按名称复用数据集。同一实验按步数和名称复用权重，同一步可登记多份不同名称的权重。再次声明时显式提供的路径和数据集大小会覆盖已有值，省略则保留，`path=[]` 清空路径。历史关联展示最新元数据。
 - `swanlab.link` 可分次调用，保留 `run.config`。后续实验可用 `inputs=[swanlab.Checkpoint(id=已有权重ID)]` 登记来自同一项目其他实验的初始权重。一次关联多个资源时，部分资源可能已成功，失败后可用相同参数重试。

@@ -256,7 +256,9 @@ def init(
 
     config, options = resolve_settings(settings, owner)
     check((config.mode if mode is None else mode) == "online", "Evaluations require online mode.")
-    ev._max_samples = config.eval.max_samples
+    limit = config.eval.max_samples
+    check(limit is None or limit >= 0, "eval.max_samples must be a nonnegative integer or None.")
+    ev._max_samples = limit
     project = config.project.name if project is None else project
     workspace = config.project.workspace if workspace is None else workspace
     if not workspace or not project:

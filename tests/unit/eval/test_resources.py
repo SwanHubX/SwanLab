@@ -47,6 +47,17 @@ def test_resources_only_declare_metadata(monkeypatch, tmp_path):
         "s3://host/key?token=private",
         "a#private",
         "a%3Ftoken=private",
+        "oss://bucket/secret_key=private/test",
+        "s3://bucket/PRIVATE-KEY=private",
+        "hf://datasets/demo/auth_key=private",
+        "/model/api.key=private",
+        "s3://bucket/aws_secret_access_key=private/test",
+        "oss://bucket/AccessKeyId%3Dprivate",
+        "oss://bucket/private_key%25253Dprivate",
+        "https://user%2F:private@host/file",
+        "oss://bucket/access_token=private",
+        "weights/model;sig=private",
+        ["ok", "model/credential=private"],
     ],
 )
 def test_invalid_paths_are_rejected_without_leaking_input(path, caplog):
@@ -140,4 +151,36 @@ def test_link_requires_a_live_online_run_with_server_identity(monkeypatch):
     ctx.experiment_id = None
     assert not swanlab.link(run, outputs=[weight])
     assert run.config == {"lr": 0.1} and not weight.run_id and not weight.id
+    send.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "oss://bucket/train/date=2026-01-01",
+        "hf://datasets/org/tokenizer@main",
+        "s3://bucket/key=part-0",
+        "weights/private_key_examples",
+        "data/secret_key.txt",
+        "s3://bucket/revision=abc",
+    ],
+)
+def test_regular_resource_paths_are_unchanged(path):
+    assert swanlab.Dataset("d", path=path).paths == [path]
+    assert swanlab.Checkpoint("m", step=1, path=path).paths == [path]
+
+
+@pytest.mark.parametrize("invalid", ["-1", "oops", "1.5", "NaN"])
+def test_invalid_eval_limit_does_not_block_training(monkeypatch, caplog, invalid):
+    monkeypatch.setenv("SWANLAB_EVAL_MAX_SAMPLES", invalid)
+    send = Mock(side_effect=AssertionError)
+    monkeypatch.setattr(requests.Session, "request", send)
+    with swanlab.init(project="review", mode="disabled") as run:
+        run.log({"loss": 1.0})
+        with swanlab.eval.init(project="review", workspace="team", dataset=swanlab.Dataset("d")) as ev:
+            assert not ev.log({"ok": True}, sample_id="0")
+        assert ev.status == "FAILED" and ev.error and "max_samples" in ev.error
+        assert invalid not in ev.error
+        assert "oops" not in caplog.text
+        run.log({"loss": 0.8})
     send.assert_not_called()
