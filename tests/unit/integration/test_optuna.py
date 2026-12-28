@@ -729,6 +729,25 @@ class TestTrackInSwanlab:
         assert swanlab_mock.finished == ["crashed", "success"]
         assert swanlab_mock.logged == [{"value": 0.5}]
 
+    def test_stale_aborted_state_does_not_skip_next_study_with_plain_objective(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def failing(trial):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, failing, n_trials=1)
+
+        def objective(trial):
+            return 0.5
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 2
+        assert swanlab_mock.finished == ["crashed", "success"]
+        assert swanlab_mock.logged == [{"value": 0.5}]
+
     def test_stale_aborted_state_does_not_skip_active_run(self, swanlab_mock):
         cb = SwanLabCallback()
 
