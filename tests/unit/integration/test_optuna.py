@@ -207,6 +207,14 @@ class TestDefaults:
         assert all(len(name) == 512 for name in names)
         assert names == ["x" * 504 + "-trial-0", "x" * 504 + "-trial-1"]
 
+    def test_max_run_name_length_matches_sdk_constraint(self):
+        from pydantic import TypeAdapter
+
+        from swanlab.integration.optuna import _MAX_RUN_NAME_LENGTH
+        from swanlab.sdk.internal.pkg.constraints import ExperimentName
+
+        assert TypeAdapter(ExperimentName).json_schema()["maxLength"] == _MAX_RUN_NAME_LENGTH
+
     def test_params_merged_into_config_user_config_kept(self, swanlab_mock):
         cb = SwanLabCallback(config={"user_key": 42})
 
