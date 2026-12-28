@@ -106,7 +106,7 @@ class SwanLabCallback:
         self._metric_name = metric_name
         self._metric_names = list(metric_names) if metric_names is not None else None
         self._init_kwargs = swanlab_init_kwargs
-        self._user_config = self._load_user_config(swanlab_init_kwargs.get("config"))
+        self._user_config = _load_config_file(swanlab_init_kwargs.get("config"))
         self._decorated_trial_key: Optional[Tuple[Any, int]] = None
         self._aborted_trial_key: Optional[Tuple[Any, int]] = None
 
@@ -205,12 +205,6 @@ class SwanLabCallback:
         if name is None:
             return f"trial-{trial_number}"
         return f"{name}-trial-{trial_number}"
-
-    @staticmethod
-    def _load_user_config(config: Any) -> Dict[str, Any]:
-        if not config:
-            return {}
-        return _load_config_file(config)
 
     def _get_user_config(self) -> Dict[str, Any]:
         return dict(self._user_config)

@@ -257,6 +257,11 @@ class TestDefaults:
         assert "x" in config
         assert config["trial_number"] == 0
 
+    @pytest.mark.parametrize("config", [[], (), 0])
+    def test_invalid_config_type_raises(self, config):
+        with pytest.raises(ValueError, match="Invalid config type"):
+            SwanLabCallback(config=config)
+
     def test_non_mapping_config_file_raises(self, tmp_path):
         config_file = tmp_path / "list.yaml"
         config_file.write_text("- a\n- b\n", encoding="utf-8")
