@@ -78,6 +78,10 @@ def _load_config_file(config: Any) -> Dict[str, Any]:
     return dict(data)
 
 
+# Keep in sync with ExperimentName max_length in SDK constraints.
+_MAX_RUN_NAME_LENGTH = 512
+
+
 # ---------------------------------------------------------------------------
 # SwanLabCallback
 # ---------------------------------------------------------------------------
@@ -204,7 +208,8 @@ class SwanLabCallback:
         name = self._init_kwargs.get("name")
         if name is None:
             return f"trial-{trial_number}"
-        return f"{name}-trial-{trial_number}"
+        suffix = f"-trial-{trial_number}"
+        return f"{name[: _MAX_RUN_NAME_LENGTH - len(suffix)]}{suffix}"
 
     def _get_user_config(self) -> Dict[str, Any]:
         return dict(self._user_config)

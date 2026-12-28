@@ -195,6 +195,18 @@ class TestDefaults:
 
         assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
 
+    def test_long_user_name_is_truncated_with_trial_suffix(self, swanlab_mock):
+        cb = SwanLabCallback(name="x" * 512)
+
+        def objective(trial):
+            return trial.suggest_float("x", -10, 10)
+
+        run_study(cb, objective, n_trials=2)
+
+        names = [kwargs["name"] for kwargs in swanlab_mock.init_kwargs]
+        assert all(len(name) == 512 for name in names)
+        assert names == ["x" * 504 + "-trial-0", "x" * 504 + "-trial-1"]
+
     def test_params_merged_into_config_user_config_kept(self, swanlab_mock):
         cb = SwanLabCallback(config={"user_key": 42})
 
