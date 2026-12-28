@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import functools
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import swanlab
 
@@ -66,8 +66,8 @@ class SwanLabCallback:
         self._metric_name = metric_name
         self._metric_names = list(metric_names) if metric_names is not None else None
         self._init_kwargs = swanlab_init_kwargs
-        self._decorated_trial_number: Optional[int] = None
-        self._aborted_trial_number: Optional[int] = None
+        self._decorated_trial_key: Optional[Tuple[Any, int]] = None
+        self._aborted_trial_key: Optional[Tuple[Any, int]] = None
 
     def track_in_swanlab(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
         """Decorate an objective to manage a per-trial run for live ``swanlab.log`` calls."""
@@ -75,6 +75,8 @@ class SwanLabCallback:
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             @functools.wraps(func)
             def wrapper(trial: "optuna.trial.Trial") -> Any:
+                self._decorated_trial_key = None
+                self._aborted_trial_key = None
                 if swanlab.has_run():
                     return func(trial)
                 self._init_decorated_run(trial)
@@ -91,17 +93,20 @@ class SwanLabCallback:
         return decorator
 
     def __call__(self, study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
-        if self._aborted_trial_number == trial.number:
-            self._aborted_trial_number = None
+        trial_key = (study, trial.number)
+        if self._aborted_trial_key == trial_key:
+            self._aborted_trial_key = None
             return
+        self._aborted_trial_key = None
 
         metrics = self._get_metrics(trial)
         if self._log_trial_duration and (duration := trial.duration) is not None:
             metrics.setdefault("optuna/duration_seconds", duration.total_seconds())
         tags = self._get_tags(trial)
 
-        if self._decorated_trial_number == trial.number:
-            self._decorated_trial_number = None
+        is_decorated = self._decorated_trial_key == trial_key
+        self._decorated_trial_key = None
+        if is_decorated:
             if swanlab.has_run():
                 self._finish_decorated_run(trial, metrics)
             return
@@ -184,12 +189,12 @@ class SwanLabCallback:
             tags=list(self._init_kwargs.get("tags") or []),
             **self._extra_init_kwargs(),
         )
-        self._decorated_trial_number = trial.number
-        self._aborted_trial_number = None
+        self._decorated_trial_key = (trial.study, trial.number)
+        self._aborted_trial_key = None
 
     def _abort_decorated_run(self, trial: "optuna.trial.Trial") -> None:
-        self._decorated_trial_number = None
-        self._aborted_trial_number = trial.number
+        self._decorated_trial_key = None
+        self._aborted_trial_key = (trial.study, trial.number)
         if not swanlab.has_run():
             return
         run = swanlab.get_run()

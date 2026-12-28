@@ -604,6 +604,49 @@ class TestTrackInSwanlab:
         assert swanlab_mock.finished == ["crashed"]
         assert swanlab_mock.active_run is None
 
+    def test_stale_aborted_state_does_not_skip_next_study(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def failing(trial):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, failing, n_trials=1)
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 0.5
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 2
+        assert swanlab_mock.finished == ["crashed", "success"]
+        assert swanlab_mock.logged == [{"value": 0.5}]
+
+    def test_stale_aborted_state_does_not_skip_active_run(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def failing(trial):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, failing, n_trials=1)
+
+        user_run = swanlab_mock.start_user_run()
+
+        def objective(trial):
+            return trial.suggest_float("x", -10, 10)
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert user_run.config.data["trial_number"] == 0
+        assert user_run.config.data["FRAMEWORK"] == "optuna"
+        assert len(swanlab_mock.logged) == 1
+        assert "value" in swanlab_mock.logged[0]
+
     def test_trial_duration_and_decorator(self, swanlab_mock):
         cb = SwanLabCallback(log_trial_duration=True)
 
