@@ -47,8 +47,8 @@ class SwanLabCallback:
     """Pass to ``study.optimize`` callbacks: each finished trial becomes one SwanLab run.
 
     Extra kwargs are forwarded to :func:`swanlab.init`; ``group`` defaults to the study
-    name and ``name`` to ``trial-{number}`` (a custom ``name`` is suffixed with
-    ``-trial-{number}``). Trial params go to config and objective values to metrics.
+    name and ``name`` to ``trial-{number}`` (a custom ``name`` is used as-is). Trial params
+    go to config and objective values to metrics.
     Active runs are reused and left open. Set ``log_trial_duration=True`` to record
     ``optuna/duration_seconds``, and use :meth:`track_in_swanlab` for live logging.
     Only serial optimization (``n_jobs=1``) is supported.
@@ -125,7 +125,7 @@ class SwanLabCallback:
         config = self._get_config(trial)
         swanlab.init(
             group=self._init_kwargs.get("group", study.study_name),
-            name=self._get_run_name(trial.number),
+            name=self._init_kwargs.get("name", f"trial-{trial.number}"),
             config=config,
             tags=tags,
             **self._extra_init_kwargs(),
@@ -142,14 +142,6 @@ class SwanLabCallback:
     def _extra_init_kwargs(self) -> Dict[str, Any]:
         """Remove keys with generated defaults so explicit user values survive."""
         return {k: v for k, v in self._init_kwargs.items() if k not in ("group", "name", "config", "tags")}
-
-    def _get_run_name(self, trial_number: int) -> Optional[str]:
-        if "name" not in self._init_kwargs:
-            return f"trial-{trial_number}"
-        name = self._init_kwargs["name"]
-        if name is None:
-            return None
-        return f"{name}-trial-{trial_number}"
 
     def _get_config(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
         user_config = self._init_kwargs.get("config")
@@ -193,7 +185,7 @@ class SwanLabCallback:
         config["trial_number"] = trial.number
         swanlab.init(
             group=self._init_kwargs.get("group", trial.study.study_name),
-            name=self._get_run_name(trial.number),
+            name=self._init_kwargs.get("name", f"trial-{trial.number}"),
             config=config,
             tags=list(self._init_kwargs.get("tags") or []),
             **self._extra_init_kwargs(),

@@ -172,7 +172,7 @@ class TestDefaults:
 
         assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
 
-    def test_user_name_gets_trial_suffix(self, swanlab_mock):
+    def test_user_name_takes_precedence(self, swanlab_mock):
         cb = SwanLabCallback(name="fixed-name")
 
         def objective(trial):
@@ -180,10 +180,7 @@ class TestDefaults:
 
         run_study(cb, objective, n_trials=2)
 
-        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == [
-            "fixed-name-trial-0",
-            "fixed-name-trial-1",
-        ]
+        assert all(kwargs["name"] == "fixed-name" for kwargs in swanlab_mock.init_kwargs)
 
     def test_params_merged_into_config_user_config_kept(self, swanlab_mock):
         cb = SwanLabCallback(config={"user_key": 42})
@@ -508,7 +505,7 @@ class TestTrackInSwanlab:
             assert "x" in run.config.data
             assert "trial_state" not in run.config.data
 
-    def test_user_name_gets_trial_suffix(self, swanlab_mock):
+    def test_user_name_used_as_is(self, swanlab_mock):
         cb = SwanLabCallback(name="fixed-name")
 
         @cb.track_in_swanlab()
@@ -517,10 +514,7 @@ class TestTrackInSwanlab:
 
         run_study(cb, objective, n_trials=2)
 
-        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == [
-            "fixed-name-trial-0",
-            "fixed-name-trial-1",
-        ]
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["fixed-name", "fixed-name"]
 
     def test_decorates_bound_method(self, swanlab_mock):
         cb = SwanLabCallback()
