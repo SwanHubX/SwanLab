@@ -21,8 +21,9 @@ study.optimize(
 
 from __future__ import annotations
 
+import functools
 import warnings
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence
 
 import swanlab
 
@@ -68,12 +69,45 @@ class SwanLabCallback:
         self._metric_name = metric_name
         self._metric_names = list(metric_names) if metric_names is not None else None
         self._init_kwargs = swanlab_init_kwargs
+        self._decorated_trial_number: Optional[int] = None
+        self._aborted_trial_number: Optional[int] = None
+
+    def track_in_swanlab(self) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        """Decorate an objective to manage a per-trial run for live ``swanlab.log`` calls."""
+
+        def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+            @functools.wraps(func)
+            def wrapper(trial: "optuna.trial.Trial") -> Any:
+                if swanlab.has_run():
+                    return func(trial)
+                self._init_decorated_run(trial)
+                try:
+                    return func(trial)
+                except optuna.TrialPruned:
+                    raise
+                except BaseException:
+                    self._abort_decorated_run(trial)
+                    raise
+
+            return wrapper
+
+        return decorator
 
     def __call__(self, study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
+        if self._aborted_trial_number == trial.number:
+            self._aborted_trial_number = None
+            return
+
         metrics = self._get_metrics(trial)
         if self._log_trial_duration and (duration := trial.duration) is not None:
             metrics.setdefault("optuna/duration_seconds", duration.total_seconds())
         tags = self._get_tags(trial)
+
+        if self._decorated_trial_number == trial.number:
+            self._decorated_trial_number = None
+            if swanlab.has_run():
+                self._finish_decorated_run(trial, metrics)
+                return
 
         if swanlab.has_run():
             # The run belongs to the user, record the trial into it and never finish it.
@@ -133,8 +167,42 @@ class SwanLabCallback:
     def _get_state_tag(trial: "optuna.trial.FrozenTrial") -> Optional[str]:
         return {TrialState.PRUNED: "PRUNED", TrialState.FAIL: "FAIL"}.get(trial.state)
 
-    def _record_into_active_run(self, trial: "optuna.trial.FrozenTrial", metrics: Dict[str, Any]) -> None:
+    def _init_decorated_run(self, trial: "optuna.trial.Trial") -> None:
+        user_config = self._init_kwargs.get("config")
+        config = dict(user_config) if isinstance(user_config, dict) else {}
+        config["FRAMEWORK"] = "optuna"
+        config["trial_number"] = trial.number
+        swanlab.init(
+            group=self._init_kwargs.get("group", trial.study.study_name),
+            name=self._init_kwargs.get("name", f"trial-{trial.number}"),
+            config=config,
+            tags=list(self._init_kwargs.get("tags") or []),
+            **self._extra_init_kwargs(),
+        )
+        self._decorated_trial_number = trial.number
+        self._aborted_trial_number = None
+
+    def _abort_decorated_run(self, trial: "optuna.trial.Trial") -> None:
+        self._decorated_trial_number = None
+        self._aborted_trial_number = trial.number
+        if not swanlab.has_run():
+            return
         run = swanlab.get_run()
+        update: Dict[str, Any] = {"FRAMEWORK": "optuna"}
+        update.update(trial.params)
+        update["trial_number"] = trial.number
+        update["trial_state"] = "FAIL"
+        run.config.update(update)
+        swanlab.finish(state="crashed")
+
+    def _finish_decorated_run(self, trial: "optuna.trial.FrozenTrial", metrics: Dict[str, Any]) -> None:
+        run = swanlab.get_run()
+        run.config.update(self._get_trial_update(trial))
+        if metrics:
+            swanlab.log(metrics)
+        swanlab.finish(state="crashed" if trial.state == TrialState.FAIL else "success")
+
+    def _get_trial_update(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
         update: Dict[str, Any] = {"FRAMEWORK": "optuna"}
         update.update(trial.params)
         update["trial_number"] = trial.number
@@ -142,7 +210,11 @@ class SwanLabCallback:
         state = self._get_state_tag(trial)
         if state:
             update["trial_state"] = state
-        run.config.update(update)
+        return update
+
+    def _record_into_active_run(self, trial: "optuna.trial.FrozenTrial", metrics: Dict[str, Any]) -> None:
+        run = swanlab.get_run()
+        run.config.update(self._get_trial_update(trial))
         if metrics:
             swanlab.log(metrics)
 
