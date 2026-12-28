@@ -3,20 +3,21 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from functools import wraps
 from threading import RLock
 from typing import Callable, Mapping, Sequence, TypeVar, cast
 from uuid import uuid4
 
-from swanlab.exceptions import ApiError
-
 from .._resources import Invalid, check, identifier, integer, label, sample_key, warn
 from ..checkpoint import Checkpoint
 from ..dataset import Dataset
+from ..internal.settings import Settings
 from ..lineage import run_info
 from . import _media
 from ._client import Client
 from ._scores import Aggregate, Mean, Score, scalar, text
+from ._transport import resolve_settings
 from ._writer import Writer
 
 F = TypeVar("F", bound=Callable)
@@ -39,6 +40,13 @@ def _record(method: F) -> F:
     return cast(F, guarded)
 
 
+def _metric_names(names) -> tuple[str, ...]:
+    check(isinstance(names, (tuple, list, Mapping)) and 1 <= len(names) <= 100, "Provide 1 to 100 metrics.")
+    check(len(set(names)) == len(names), "Provide unique metrics in order.")
+    check(all(label(k).strip("./") == k and len(k.encode()) <= 128 for k in names), "Invalid metric name.")
+    return tuple(names)
+
+
 class Evaluation:
     """One evaluation returned by swanlab.eval.init. Only explicit calls send data."""
 
@@ -47,10 +55,11 @@ class Evaluation:
         self.error: str | None = None
         self.last_warning: str | None = None
         self.eval_id: str | None = None
+        self.name: str | None = None
         self.run_id: str | None = None
         self.run_name: str | None = None
         self.step: int | None = None
-        self.dataset_version_cuid: str | None = None
+        self.dataset_cuid: str | None = None
         self.checkpoint_id: str | None = None
         self.url: str | None = None
         self.lineage_url: str | None = None
@@ -59,12 +68,16 @@ class Evaluation:
         self._lock = RLock()
         self._writer: Writer | None = None
         self._api: Client | None = None
-        self._dataset: Dataset | None = None
         self._metrics: tuple[str, ...] = ()
+        self._dynamic = False
         self._means: dict[str, Mean] = {}
         self._ids: set[str] = set()
+        self._max_samples: int | None = None
         self._values: dict[str, Aggregate] = {}
-        self._record = "outputs"
+
+    @property
+    def metrics(self) -> tuple[str, ...]:
+        return self._metrics
 
     def _close(self):
         try:
@@ -72,7 +85,7 @@ class Evaluation:
                 self._api.close()
         except Exception as exc:
             warn("close", exc)
-        self._api = self._writer = self._dataset = None
+        self._api = self._writer = None
         self._ids.clear()
         self._values.clear()
         self._means.clear()
@@ -91,60 +104,63 @@ class Evaluation:
             self._close()
         return False
 
+    def _new_metrics(self, data: Mapping) -> tuple[str, ...]:
+        check(isinstance(data, Mapping), "Provide a dictionary of metric names and values.")
+        added = tuple(name for name in _metric_names(data) if name not in self._means)
+        check(self._dynamic or not added, "Unknown metric. Omit metrics in init() to discover names automatically.")
+        check(len(self._metrics) + len(added) <= 100, "Use at most 100 metrics.")
+        return added
+
+    def _register(self, added: tuple[str, ...]):
+        if added and self._writer:
+            self._writer.register_metrics(self._metrics, added)
+            self._metrics += added
+            self._means.update((name, Mean()) for name in added)
+
     @_record
-    def log(self, sample_id: str, *, scores: Mapping, output=None, media=None) -> bool:
-        """Accept a complete sample. An invalid sample can be corrected and resubmitted."""
+    def log(self, data: Mapping, *, sample_id: str, output=None, media=None, flush: bool = False) -> bool:
+        """Count a sample and queue its details if within the limit. Use a unique ID per call."""
         key = sample_key(sample_id)
-        data = self._dataset
-        if data is None or key not in data:
-            raise Invalid("The sample ID does not occur in the supplied dataset.")
         check(key not in self._ids, "Sample already counted in the mean.")
-        check(not self._means or data.size is None or len(self._ids) < data.size, "Dataset size exceeded.")
-        check(self._means or self._record != "summary", "Use report() for manual summaries.")
-        check(isinstance(scores, Mapping) and set(scores) == set(self._metrics), "Provide every declared metric once.")
-        values = {name: Score.parse(scores[name]) for name in self._metrics}
-        if self._record != "outputs":
-            check(
-                output is None and media is None and all(s.reason is None for s in values.values()),
-                "Recording output, reasons or media requires record='outputs'.",
-            )
-        if output is not None:
-            output = text(str(output) if type(output) in (bool, int, float) else output)
-        attachments = _media.snapshot(media) if media is not None else None
+        check(isinstance(flush, bool), "flush must be a boolean.")
+        added = self._new_metrics(data)
+        values = {name: Score.parse(value) for name, value in data.items()}
+        keep = self._max_samples is None or len(self._ids) < self._max_samples
+        attachments = None
+        if keep:
+            if output is not None:
+                output = text(str(output) if type(output) in (bool, int, float) else output)
+            if media is not None:
+                attachments = _media.snapshot(media)
         try:
-            if self._writer and self._record != "summary":
+            self._register(added)
+            if keep and self._writer:
                 self._writer.add(key, values, output, attachments)
-            if self._means:
                 self._ids.add(key)
-                for name, value in values.items():
-                    self._means[name].add(value)
+            if flush and self._writer:
+                self._writer.flush()
+            for name, score in values.items():
+                self._means[name].add(score)
         except Exception as exc:
             return self._fail("log", exc)
         return True
 
     @_record
-    def report(self, metrics: Mapping) -> bool:
-        """In manual mode, replace any subset of aggregate metrics as one update."""
-        check(
-            not self._means and isinstance(metrics, Mapping) and metrics and set(metrics) <= set(self._metrics),
-            "Use manual aggregation and report declared metrics.",
-        )
+    def report(self, data: Mapping, count: int | None = None) -> bool:
+        """Set final values for any subset of metrics. The last explicit value wins."""
+        added = self._new_metrics(data)
         updates = {}
-        for name, value in metrics.items():
+        for name, value in data.items():
             item = value if isinstance(value, Aggregate) else Aggregate(scalar(value))
+            if count is not None:
+                item = replace(item, reported=count)
             updates[name] = Aggregate.from_row(item.wire(name))
+        try:
+            self._register(added)
+        except Exception as exc:
+            return self._fail("report", exc)
         self._values.update(updates)
         return True
-
-    @_record
-    def flush(self) -> bool:
-        """Send any pending sample cells. Aggregate metrics are sent only at finish()."""
-        try:
-            if self._writer:
-                self._writer.flush()
-            return True
-        except Exception as exc:
-            return self._fail("flush", exc)
 
     @_record
     def finish(self) -> bool:
@@ -152,11 +168,11 @@ class Evaluation:
         if self.status != "RUNNING":
             return self.status == "FINISHED"
         try:
-            if self._means:
-                self.summary = {name: value.result() for name, value in self._means.items()}
-            else:
-                check(set(self._values) == set(self._metrics), "Report all metrics before finishing.")
-                self.summary = {name: self._values[name] for name in self._metrics}
+            check(self._metrics, "Call log() or report() before finishing.")
+            self.summary = {
+                name: self._values[name] if name in self._values else self._means[name].result()
+                for name in self._metrics
+            }
             if self._writer:
                 self._writer.finish(self.summary)
         except Exception as exc:
@@ -191,47 +207,35 @@ def _open(func: F) -> F:
 
 @_open
 def init(
-    *,
-    dataset: Dataset,
-    metrics: Sequence[str],
-    rule: str,
-    checkpoint: Checkpoint | None = None,
-    run=None,
-    run_id: str | None = None,
-    step: int | None = None,
     project: str | None = None,
     workspace: str | None = None,
-    client=None,
-    api_key: str | None = None,
-    host: str | None = None,
-    web_host: str | None = None,
-    aggregation: str = "mean",
-    record: str = "outputs",
-    mode: str = "online",
+    name: str | None = None,
+    dataset: Dataset | None = None,
+    checkpoint: Checkpoint | None = None,
+    run=None,
+    step: int | None = None,
+    metrics: Sequence[str] | None = None,
+    rule: str | None = None,
+    mode: str | None = None,
+    settings: Settings | dict | None = None,
 ) -> Evaluation:
-    """Start a local or project evaluation. Training runs and checkpoints are optional."""
-    check(isinstance(dataset, Dataset) and not dataset.error, "Expected a valid Dataset.")
+    """Start an online evaluation. Link training only when a run or checkpoint is supplied."""
+    if not isinstance(dataset, Dataset) or dataset.error:
+        raise Invalid("Expected a valid Dataset.")
     check(checkpoint is None or isinstance(checkpoint, Checkpoint) and not checkpoint.error, "Invalid checkpoint.")
-    check(mode in ("local", "online"), "Choose local or online mode.")
-    check(aggregation in ("mean", "manual"), "Choose mean or manual aggregation.")
-    check(record in ("outputs", "scores", "summary"), "Choose outputs, scores or summary.")
-    check(
-        isinstance(metrics, (tuple, list, Mapping)) and 1 <= len(metrics) <= 100 and len(set(metrics)) == len(metrics),
-        "Provide 1 to 100 unique metrics in order.",
-    )
-    check(
-        all(label(name).strip("./") == name and len(name.encode()) <= 128 for name in metrics), "Invalid metric name."
-    )
-    check(re.fullmatch(r"[^@\s]+@[^@\s]+", label(rule)) and len(rule.encode()) <= 128, "Use rule='name@version'.")
-    check(run is None or run_id is None, "Supply only one of run and run_id.")
+    if name is not None:
+        label(name)
+    if rule is not None:
+        check(re.fullmatch(r"[^@\s]+@[^@\s]+", label(rule)) and len(rule.encode()) <= 128, "Use rule='name@version'.")
     ev = Evaluation()
-    ev._metrics, ev._dataset, ev._record = tuple(metrics), dataset, record
-    if aggregation == "mean":
-        ev._means = {name: Mean() for name in ev._metrics}
+    ev._dynamic = metrics is None
+    ev._metrics = _metric_names(metrics) if metrics is not None else ()
+    ev._means = {key: Mean() for key in ev._metrics}
     owner = checkpoint._owner if checkpoint else None
+    run_id = None
     if isinstance(run, str):
         run_id = run
-    elif run is not None and mode == "online":
+    elif run is not None:
         info = run_info(run)
         check(
             not owner or (owner.project_id, owner.run_id, owner.host) == (info.project_id, info.run_id, info.host),
@@ -241,54 +245,41 @@ def init(
     if owner:
         check(run_id is None or run_id == owner.run_id, "Checkpoint belongs to another training run.")
         run_id = owner.run_id
+        check(project in (None, owner.project) and workspace in (None, owner.workspace), "Project mismatch.")
+        project, workspace = owner.project, owner.workspace
     ev.run_id = identifier(run_id) if run_id is not None else None
     ev.step = integer(step) if step is not None else checkpoint.step if checkpoint else None
     ev.checkpoint_id = checkpoint.id if checkpoint else None
-    check(step is None or run is not None or run_id or checkpoint, "A step requires a run or a checkpoint.")
-    if mode == "local":
-        ev.status = "RUNNING"
-        return ev
+    check(step is None or run_id or checkpoint, "A step requires a run or a checkpoint.")
+    check(checkpoint is None or checkpoint.step in (None, ev.step), "Checkpoint step mismatch.")
     check(checkpoint is None or ev.checkpoint_id or ev.run_id, "A new checkpoint requires its producing run.")
-    for source in (owner, client if isinstance(client, Client) else None):
-        if source:
-            check(project in (None, source.project) and workspace in (None, source.workspace), "Project mismatch.")
-            project, workspace = source.project, source.workspace
+
+    config, options = resolve_settings(settings, owner)
+    check((config.mode if mode is None else mode) == "online", "Evaluations require online mode.")
+    ev._max_samples = config.eval.max_samples
+    project = config.project.name if project is None else project
+    workspace = config.project.workspace if workspace is None else workspace
     if not workspace or not project:
         raise Invalid("Specify workspace and project.")
     try:
-        api = ev._api = Client(
-            workspace=workspace,
-            project=project,
-            client=client,
-            api_key=api_key,
-            host=host,
-            web_host=web_host or (owner.web_host if owner else None),
-            _expected_host=owner.host if owner else None,
-        )
+        api = ev._api = Client(workspace=workspace, project=project, **options)
         check(not owner or api.project_id == owner.project_id, "Training project identity mismatch.")
-        if dataset.digest is None:
-            try:
-                existing = api.dataset(dataset.name, dataset.version).ref
-            except ApiError as exc:
-                if getattr(exc.response, "status_code", None) == 404:
-                    raise Invalid("Provide rows or a manifest digest to register a new dataset.") from None
-                raise
-            check(existing.size is None or dataset.size in (None, existing.size), "Registered dataset size mismatch.")
-            dataset = ev._dataset = Dataset(
-                dataset.name,
-                dataset.version,
-                digest=existing.digest,
-                size=existing.size if existing.size is not None else dataset.size,
-            )
         ev.eval_id = uuid4().hex
         ev.url = f"{api.url}/evals/{ev.eval_id}"
         ev.lineage_url = api._focus(f"eval:{ev.eval_id}")
-        ev._writer = Writer(api, ev.eval_id, dataset)
+        ev._writer = Writer(api, ev.eval_id)
         saved = ev._writer.create(
-            data=dataset, metrics=ev._metrics, rule=rule, run_id=ev.run_id, step=ev.step, checkpoint=checkpoint
+            data=dataset,
+            name=name,
+            metrics=ev._metrics,
+            rule=rule,
+            run_id=ev.run_id,
+            step=ev.step,
+            checkpoint=checkpoint,
         )
+        ev.name = saved.name
         ev.run_id, ev.run_name, ev.step = saved.run_id, saved.run_name, saved.step
-        ev.dataset_version_cuid, ev.checkpoint_id = saved.dataset_version_cuid, saved.checkpoint_id
+        ev.dataset_cuid, ev.checkpoint_id = saved.dataset_cuid, saved.checkpoint_id
         ev.status = "RUNNING"
     except Exception as exc:
         ev._fail("init", exc)

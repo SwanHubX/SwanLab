@@ -40,6 +40,7 @@ from swanlab.sdk.typings.run import ModeType, OnlineErrorPolicy
 
 from .compat import getenv, log_dir_factory, strip_env_quotes
 from .core import CoreSettings
+from .eval import EvalSettings
 from .experiment import ExperimentSettings, ProjectSettings, RunSettings
 from .global_settings import get_global_settings, set_global_settings
 from .integration import IntegrationSettings
@@ -118,6 +119,7 @@ class Settings(BaseSettings):
         # SWANLAB_SAVE_DIR 用于向下兼容历史环境变量
         return Path(getenv("SWANLAB_ROOT") or getenv("SWANLAB_SAVE_DIR", str(Path.home() / ROOT_FOLDER)))
 
+    Eval: ClassVar[Type[EvalSettings]] = EvalSettings
     Project: ClassVar[Type[ProjectSettings]] = ProjectSettings
     Run: ClassVar[Type[RunSettings]] = RunSettings
     Experiment: ClassVar[Type[ExperimentSettings]] = ExperimentSettings
@@ -203,6 +205,10 @@ class Settings(BaseSettings):
         如果出现部分字段需要识别None值，则在此校验之前定义model_validator
         """
         if isinstance(data, dict):
+            # An explicit None removes the evaluation sample limit. Keep it through merges.
+            evaluation = data.get("eval")
+            if isinstance(evaluation, dict) and "max_samples" in evaluation and evaluation["max_samples"] is None:
+                data = {**data, "eval": EvalSettings(**evaluation)}
             data = helper.strip_none(data)
         return data
 
@@ -269,7 +275,7 @@ class Settings(BaseSettings):
         if netrc_result is None:
             with safe.block(message="Failed to load credentials from root directory"):
                 netrc_result = _load_netrc(self.get_user_config_dir() / ".netrc")
-        console.debug(f"Loaded credentials: {netrc_result}")
+        console.debug(f"Found stored credentials: {netrc_result is not None}")
         if netrc_result is not None:
             api_key, api_host, web_host = netrc_result
             # 前提条件：读取到的 api_host 与当前配置的 api_host 匹配，或者 api_host 未被显式设置
@@ -298,6 +304,8 @@ class Settings(BaseSettings):
             )
         return self
 
+    eval: EvalSettings = Field(default_factory=EvalSettings)
+    """Detailed sample limit for online evaluations."""
     project: ProjectSettings = Field(default_factory=ProjectSettings)
     """
     Configuration for the project of this SwanLab run.

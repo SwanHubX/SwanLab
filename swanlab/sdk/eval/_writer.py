@@ -18,15 +18,14 @@ from ._scores import Aggregate, Score
 class Writer:
     """Keep a single batch. A terminal request is never followed by the opposite status."""
 
-    def __init__(self, client: Client, eval_id: str, data: Dataset):
+    def __init__(self, client: Client, eval_id: str):
         self.client = client
         self.eval_id = eval_id
-        self.scope = dict(projectId=client.project_id, manifestDigest=data.digest)
+        self.scope = dict(projectId=client.project_id)
         self.endpoint = f"{client.base}/evals/{eval_id}"
         self.confirmed = False
         self.terminal = False
         self._pending: list[dict] = []
-        self._ids: set[str] = set()
         self._bytes = 0
 
     def create(
@@ -34,38 +33,38 @@ class Writer:
         *,
         data: Dataset,
         metrics: tuple[str, ...],
-        rule: str,
+        name: str | None,
+        rule: str | None,
         run_id: str | None,
         step: int | None,
         checkpoint: Checkpoint | None,
     ) -> EvaluationRecord:
-        identity = dict(
-            evalId=self.eval_id,
-            datasetName=data.name,
-            datasetVersion=data.version,
-            manifestDigest=data.digest,
-            scoringRuleRef=rule,
-            metrics=list(metrics),
-        )
-        body: dict[str, Any] = dict(identity)
+        body: dict[str, Any] = {"evalId": self.eval_id, **data._metadata(path_field="datasetPaths")}
+        if name is not None:
+            body["name"] = name
+        if rule is not None:
+            body["scoringRuleRef"] = rule
+        if metrics:
+            body["metrics"] = list(metrics)
         if run_id is not None:
             body["runId"] = run_id
         if step is not None:
             body["step"] = step
-        if data.size is not None:
-            body["targetSamples"] = data.size
         if checkpoint:
             if checkpoint.id:
                 body["checkpointId"] = checkpoint.id
             else:
-                body["checkpoint"] = dict(name=checkpoint.name, step=checkpoint.step)
-                if checkpoint.path is not None:
-                    body["checkpoint"]["filePath"] = checkpoint.path
+                body["checkpoint"] = checkpoint._metadata()
         row = self.client.ctx.request("POST", self.client.base + "/evals", payload=body)
-        # A replay can return an older row. Check the full identity before the first write.
+        # A replay can return an older row. Check the identity before the first write.
         saved = EvaluationRecord(self.client, row)
         check(
-            saved.status == "RUNNING" and all(row[k] == v for k, v in identity.items()),
+            saved.status == "RUNNING"
+            and saved.eval_id == self.eval_id
+            and saved.metrics == metrics
+            and saved.rule == rule
+            and (name is None or name == saved.name)
+            and (saved.dataset_cuid == data.id if data.id else saved.dataset_name == data.name),
             "The service returned a different evaluation.",
         )
         if checkpoint and checkpoint.id:
@@ -100,6 +99,13 @@ class Writer:
         check(data.size is None or row.get("targetSamples") in (None, data.size), "Registered dataset size mismatch.")
         return saved
 
+    def register_metrics(self, known: tuple[str, ...], added: tuple[str, ...]):
+        row = self.client.ctx.request("PATCH", self.endpoint, payload={"metrics": list(added)})
+        check(
+            row["evalId"] == self.eval_id and row["status"] == "RUNNING" and tuple(row["metrics"]) == known + added,
+            "Metric registration acknowledgement mismatch.",
+        )
+
     def _write(self, endpoint: str, field: str, rows: list):
         result = self.client.ctx.request(
             "POST", f"/house/eval/{self.eval_id}/{endpoint}", payload={**self.scope, field: rows}
@@ -110,12 +116,9 @@ class Writer:
         if self._pending:
             self._write("samples", "samples", self._pending)
             self._pending = []
-            self._ids.clear()
             self._bytes = 0
 
     def add(self, key: str, scores: dict[str, Score], output: str | None, media: dict | None):
-        if key in self._ids:
-            self.flush()
         common: dict[str, Any] = {"sampleId": key}
         if media is not None:
             common["media"] = _media.upload(self.client, self.endpoint, media)
@@ -132,7 +135,6 @@ class Writer:
                 self.flush()
             self._bytes += size
             self._pending.append(cell)
-            self._ids.add(key)
             if len(self._pending) == 100:
                 self.flush()
         if media is not None:

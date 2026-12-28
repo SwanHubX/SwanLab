@@ -6,9 +6,10 @@ import logging
 import re
 import time
 from functools import wraps
+from os import PathLike, fspath
 from threading import Lock
-from typing import Callable, TypeVar, cast
-from urllib.parse import quote, urlsplit
+from typing import Callable, Sequence, TypeVar, Union, cast
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -40,7 +41,7 @@ def warn(operation: str, error: Exception) -> str:
             401: "SwanLab authentication failed.",
             403: "Check project permissions.",
             404: "Check the project, run and resource identifiers and server support for this API.",
-            409: "Resource conflict. Check the dataset version or checkpoint on the server.",
+            409: "Resource conflict. Check the dataset or checkpoint on the server.",
         }.get(status, "Request rejected by the service.")
     elif isinstance(error, (requests.RequestException, TimeoutError)):
         reason = "Check the network connection and service availability."
@@ -79,6 +80,29 @@ def label(value: str, limit: int = 128) -> str:
     check(isinstance(value, str) and value and value == value.strip(), "Provide a nonempty name without outer spaces.")
     check(value.isprintable() and len(value.encode("utf-16-be")) <= 2 * limit, "Invalid characters or length.")
     return value
+
+
+PathValue = Union[str, PathLike[str]]
+Paths = Union[PathValue, Sequence[PathValue]]
+
+
+def parse_paths(value: Paths | None) -> tuple[str, ...] | None:
+    if value is None:
+        return None
+    items = [value] if isinstance(value, (str, PathLike)) else value
+    check(isinstance(items, (list, tuple)), "Provide a path or a list of paths.")
+    check(len(items) <= 1000, "Use at most 1000 resource paths.")
+    paths = []
+    for item in items:
+        path = label(fspath(item), 4096)
+        # Paths are visible to project members. Never resolve them or include signed URLs.
+        decoded = unquote(path)
+        check(
+            "?" not in decoded and "#" not in decoded and urlsplit(decoded).username is None,
+            "Resource paths cannot contain credentials or signed parameters.",
+        )
+        paths.append(path)
+    return tuple(paths)
 
 
 def identifier(value: str) -> str:

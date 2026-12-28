@@ -119,13 +119,17 @@ class Client:
         return row
 
     def evaluations(
-        self, run_id=None, *, standalone=False, status=None, rule=None, q=None, page=1, size=20
+        self, run_id=None, *, standalone=False, dataset_cuid=None, status=None, rule=None, q=None, page=1, size=20
     ) -> Page[EvaluationRecord]:
         """List all project evaluations or restrict to a run or to standalone evaluations."""
-        check(isinstance(standalone, bool) and not (standalone and run_id is not None), "Invalid evaluation scope.")
+        check(
+            isinstance(standalone, bool) and sum((standalone, run_id is not None, dataset_cuid is not None)) <= 1,
+            "Choose one of run_id, standalone or dataset_cuid.",
+        )
         rows = self._get(
             "evals",
-            scope="run" if run_id else "project",
+            scope="run" if run_id is not None else "dataset" if dataset_cuid is not None else "project",
+            datasetCuid=identifier(dataset_cuid) if dataset_cuid is not None else None,
             runId=run_id,
             standalone="true" if standalone else None,
             status=status,
@@ -135,6 +139,7 @@ class Client:
         )
         items = [EvaluationRecord(self, row) for row in rows["list"]]
         check(run_id is None or all(item.run_id == run_id for item in items), "Unexpected run in evaluation list.")
+        check(dataset_cuid is None or all(item.dataset_cuid == dataset_cuid for item in items), "Unexpected dataset.")
         check(not standalone or all(item.run_id is None for item in items), "Unexpected linked evaluation.")
         return Page(items, rows["total"], page, rows["size"])
 
@@ -152,11 +157,13 @@ class Client:
         check(row["checkpointId"] == key, "Checkpoint ID mismatch.")
         return ProjectCheckpoint(self, row)
 
-    def dataset(self, name: str, version: str) -> DatasetVersion:
-        endpoint = f"datasets/{segment(name)}/versions/{segment(version)}"
-        row = self._get(endpoint)
-        check((row["datasetName"], row["datasetVersion"]) == (name, version), "Dataset version mismatch.")
-        return DatasetVersion(self, endpoint, row)
+    def dataset(self, value: str | Dataset) -> ProjectDataset:
+        key = value.id if isinstance(value, Dataset) else value
+        if not key:
+            raise ValueError("Provide a registered dataset ID.")
+        row = self._get(f"datasets/{identifier(key)}")
+        check(row["datasetCuid"] == key, "Dataset ID mismatch.")
+        return ProjectDataset(self, row)
 
     def lineage(self, *, limit=200):
         """Read recent evaluations. Use graph.load_training() to include training relationships."""
@@ -173,17 +180,19 @@ class EvaluationRecord:
         self.eval_id = identifier(row["evalId"])
         self.id = f"eval:{self.eval_id}"
         self._path = f"evals/{self.eval_id}"
+        self.name = row.get("name")
         self.run_id = identifier(row["runId"]) if row["runId"] is not None else None
         self.run_name = row.get("runName")
         self.step = integer(row["step"]) if row["step"] is not None else None
         self.metrics = tuple(row["metrics"])
         self.status = row["status"]
-        self.rule = row["scoringRuleRef"]
+        self.rule = row.get("scoringRuleRef") or None
         self.checkpoint_id = identifier(row["checkpointId"]) if row["checkpointId"] is not None else None
+        self.checkpoint_name = row.get("checkpointName")
+        self.checkpoint_paths = row.get("checkpointPaths") or []
         self.dataset_name = row["datasetName"]
-        self.dataset_version = row["datasetVersion"]
-        self.dataset_version_cuid = identifier(row["datasetVersionCuid"])
-        self.digest = row["manifestDigest"]
+        self.dataset_cuid = identifier(row["datasetCuid"])
+        self.dataset_paths = row.get("datasetPaths") or []
         self.target_samples = row.get("targetSamples")
         self.url = f"{api.url}/{self._path}"
         self.lineage_url = api._focus(self.id)
@@ -213,7 +222,7 @@ class ProjectCheckpoint:
         self.id = f"checkpoint:{self.checkpoint_id}"
         self.lineage_url = api._focus(self.id)
         self.name = row.get("name")
-        self.file_path = row.get("filePath")
+        self.paths = row.get("paths") or []
         self.run_id = identifier(row["runId"])
         self.step = integer(row["step"])
 
@@ -231,22 +240,16 @@ class ProjectCheckpoint:
         return Page(items, self._row["evalsTotal"], 1, 50)
 
 
-class DatasetVersion:
-    def __init__(self, api: Client, endpoint: str, row: dict):
-        self._api, self._endpoint = api, endpoint
-        self.dataset_version_cuid = identifier(row["datasetVersionCuid"])
+class ProjectDataset:
+    def __init__(self, api: Client, row: dict):
+        self._api = api
         self.dataset_cuid = identifier(row["datasetCuid"])
-        self.id = f"dataset-version:{self.dataset_version_cuid}"
+        self.id = f"dataset:{self.dataset_cuid}"
         self.lineage_url = api._focus(self.id)
         self.name = row["datasetName"]
-        self.version = row["datasetVersion"]
-        self.digest = row["manifestDigest"]
+        self.paths = row.get("paths") or []
         self.target_samples = row.get("targetSamples")
-        self.ref = Dataset(self.name, self.version, digest=self.digest, size=self.target_samples)
-        check(not self.ref.error and self.digest, "Malformed registered dataset version.")
+        self.ref = Dataset(id=self.dataset_cuid)
 
     def evaluations(self, *, page=1, size=20) -> Page[EvaluationRecord]:
-        data = self._api._get(self._endpoint + "/evals", **paging(page, size))
-        items = [EvaluationRecord(self._api, row) for row in data["list"]]
-        check(all(item.dataset_version_cuid == self.dataset_version_cuid for item in items))
-        return Page(items, data["total"], page, data["size"])
+        return self._api.evaluations(dataset_cuid=self.dataset_cuid, page=page, size=size)

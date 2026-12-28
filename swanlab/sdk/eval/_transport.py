@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import os
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import requests
 
 from swanlab.exceptions import ApiError, AuthenticationError
 from swanlab.sdk.internal.core_python import client as training
 from swanlab.sdk.internal.pkg.client import ApiResponse, session
+from swanlab.sdk.internal.settings import Settings, create_settings
+from swanlab.sdk.internal.settings.compat import getenv
 
 from .._resources import Invalid, check, origin
+
+if TYPE_CHECKING:
+    from ..lineage import RunInfo
 
 _DEFAULT = "https://api.swanlab.cn"
 _TIMEOUT = 2.5
@@ -60,11 +64,31 @@ def _host(client) -> str:
     return origin(getattr(client, "base_url", None) or getattr(client, "_base_url", ""))
 
 
+def resolve_settings(settings: Settings | dict | None, owner: RunInfo | None) -> tuple[Settings, dict]:
+    """Merge into a private copy without moving inherited keys to a different origin."""
+    config = create_settings()
+    previous_host, previous_key = origin(config.api_host), config.api_key
+    if settings is not None:
+        config.merge_settings(settings)
+    host, key = origin(config.api_host), config.api_key
+    configured = getenv("SWANLAB_API_HOST")
+    if key and not (isinstance(settings, dict) and settings.get("api_key")):
+        if key == previous_key:
+            check(host == previous_host, "Use credentials for the selected service.")
+        if key == getenv("SWANLAB_API_KEY"):
+            check(host == origin(configured or _DEFAULT), "The environment key belongs to another service.")
+    options = dict(api_key=key, host=host, web_host=config.web_host, _expected_host=owner.host if owner else None)
+    if host == _DEFAULT and not configured and training.exists():
+        # The public default in Settings must not override an active private client.
+        options.update(host=None, web_host=owner.web_host if owner else None)
+    return config, options
+
+
 class Connection:
     def __init__(self, *, client=None, api_key=None, host=None, web_host=None, expected_host=None):
         check(client is None or api_key is None, "Choose either client or api_key.")
         active = training._default_client
-        configured = os.getenv("SWANLAB_API_HOST")
+        configured = getenv("SWANLAB_API_HOST")
         if client is None and api_key is None:
             client = active
         if isinstance(client, Connection):
@@ -86,7 +110,7 @@ class Connection:
                 check(target == origin(configured), "The training and environment hosts differ.")
         else:
             if api_key is None:
-                api_key = os.getenv("SWANLAB_API_KEY")
+                api_key = getenv("SWANLAB_API_KEY")
                 if api_key and host is not None:
                     check(
                         origin(configured or _DEFAULT) == origin(host),
@@ -99,7 +123,7 @@ class Connection:
             if selected is not None:
                 check(target == origin(selected), "The run, client and selected API host must agree.")
         self.host = target
-        configured_web = os.getenv("SWANLAB_WEB_HOST") if not configured or origin(configured) == target else None
+        configured_web = getenv("SWANLAB_WEB_HOST") if not configured or origin(configured) == target else None
         self.web_host = origin(web_host or configured_web or ("https://swanlab.cn" if target == _DEFAULT else target))
         self._key = api_key
         self.closed = False

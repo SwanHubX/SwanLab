@@ -28,15 +28,12 @@ class Directory:
         self.source = dict(id="run:alpha", type="run", runId="alpha")
         self.child = dict(id="run:beta", type="run", runId="beta")
         self.weight = dict(id="checkpoint:c", type="checkpoint", checkpointId="c", runId="alpha", name="m", step=2)
-        self.dataset = dict(id="dataset:d", type="dataset", datasetCuid="d", datasetName="dataset")
-        self.version = dict(
-            id="dataset-version:v",
-            type="dataset_version",
-            datasetVersionCuid="v",
+        self.dataset = dict(
+            id="dataset:d",
+            type="dataset",
             datasetName="dataset",
             datasetCuid="d",
-            datasetVersion="one",
-            manifestDigest="0" * 64,
+            paths=["hf://datasets/demo"],
             targetSamples=3,
         )
         self.produces = edge("run_checkpoint", "run:alpha", "checkpoint:c")
@@ -47,10 +44,9 @@ class Directory:
             ),
             ([self.source, self.weight], [self.produces]),
             (
-                [self.source, self.dataset, self.version],
+                [self.source, self.dataset],
                 [
-                    edge("dataset_version", "dataset:d", "dataset-version:v"),
-                    edge("dataset_version_run", "dataset-version:v", "run:alpha"),
+                    edge("dataset_run", "dataset:d", "run:alpha"),
                 ],
             ),
         ]
@@ -63,7 +59,7 @@ class Directory:
             uid = path.split("/")[-2]
             assert path == f"/projects/org/demo/runs/{uid}/lineage"
             self.writes.append((uid, body))
-            ids = {"datasetVersionCuid": "v"} if body["action"] == "linkDataset" else {"checkpointId": "c"}
+            ids = {"datasetCuid": "d"} if body["action"] == "linkDataset" else {"checkpointId": "c"}
             data = dict(action=body["action"], runId=uid, **ids)
             data.update(self.ack)
         elif method != "GET":
@@ -78,7 +74,7 @@ class Directory:
             for n, e in self.pages[(page - 1) * size : page * size]:
                 nodes.extend(n)
                 edges.extend(e)
-                primary.append(next(row["id"] for row in e if row["type"] != "dataset_version"))
+                primary.append(e[0]["id"])
             total = len(self.pages)
             data = dict(
                 projectId="pid",
@@ -93,9 +89,9 @@ class Directory:
             )
             data.update(self.page_override)
         elif path == "/projects/org/demo/lineage/entities":
-            data = dict(projectId="pid", type="dataset_version", list=[self.version], total=1, size=20)
-        elif path == "/projects/org/demo/datasets/dataset/versions/one":
-            data = self.version
+            data = dict(projectId="pid", type="dataset", list=[self.dataset], total=1, size=20)
+        elif path == "/projects/org/demo/datasets/d":
+            data = self.dataset
         else:
             raise AssertionError(path)
         return SimpleNamespace(data=data, raw=SimpleNamespace(status_code=200))
@@ -114,7 +110,7 @@ def client():
 
 def test_training_without_evaluations_and_idempotent_repeat(service, tmp_path):
     first, second = run("alpha"), run("beta")
-    data = swanlab.Dataset("dataset", "one", digest="0" * 64, size=3)
+    data = swanlab.Dataset("dataset", "hf://datasets/demo", size=3)
     weight = swanlab.Checkpoint("m", step=2, path="weights/model.bin")
     for _ in range(2):
         assert swanlab.link(first, inputs=[data], outputs=[weight])
@@ -129,13 +125,12 @@ def test_training_without_evaluations_and_idempotent_repeat(service, tmp_path):
                     action="linkDataset",
                     dataset=dict(
                         datasetName="dataset",
-                        datasetVersion="one",
-                        manifestDigest=data.digest,
+                        paths=["hf://datasets/demo"],
                         targetSamples=3,
                     ),
                 ),
             ),
-            ("alpha", dict(action="registerCheckpoint", step=2, name="m", filePath="weights/model.bin")),
+            ("alpha", dict(action="registerCheckpoint", step=2, name="m", paths=["weights/model.bin"])),
             ("beta", dict(action="setInitialCheckpoint", checkpointId="c", expectedCheckpointId=None)),
         ]
         * 2
@@ -153,20 +148,21 @@ def test_training_without_evaluations_and_idempotent_repeat(service, tmp_path):
         while page.next_page:
             page = graph.load_training(page=page.next_page, size=1)
         assert page.loaded == 3 and graph.coverage.complete and not graph.coverage.evals_total
-        assert len(graph.edges) == 4 and len(graph.nodes) == 5
+        assert len(graph.edges) == 3 and len(graph.nodes) == 4
         assert graph.neighbors("run:beta", role="init").items[0].source.id == "checkpoint:c"
         assert not graph.neighbors("run:beta", role="produce").items
         assert graph.neighbors("run:alpha", role="produce").items[0].target.id == "checkpoint:c"
-        assert graph.neighbors(api.dataset("dataset", "one"), role="train").items[0].target.id == "run:alpha"
-        assert graph.entities("dataset_version").items[0].id == "dataset-version:v"
+        assert graph.neighbors(api.dataset("d"), role="train").items[0].target.id == "run:alpha"
+        assert graph.entities("dataset").items[0].id == "dataset:d"
 
 
 def test_registered_inputs_use_server_ids(service):
-    assert swanlab.link(run("beta"), inputs=[swanlab.Dataset("dataset", "one"), swanlab.Checkpoint(id="c")])
-    assert not swanlab.link(run("beta"), inputs=[swanlab.Dataset("dataset", "one", size=7)])
+    assert swanlab.link(run("beta"), inputs=[swanlab.Dataset(id="d"), swanlab.Checkpoint(id="c")])
+    assert swanlab.link(run("beta"), inputs=[swanlab.Dataset("dataset", size=7)])
     assert service.writes == [
-        ("beta", dict(action="linkDataset", datasetVersionCuid="v")),
+        ("beta", dict(action="linkDataset", datasetCuid="d")),
         ("beta", dict(action="setInitialCheckpoint", checkpointId="c", expectedCheckpointId=None)),
+        ("beta", dict(action="linkDataset", dataset=dict(datasetName="dataset", targetSamples=7))),
     ]
 
 
@@ -192,7 +188,7 @@ def test_training_and_evaluation_graph_share_checkpoint_and_producer(service):
     )
     with client() as api:
         graph = api.lineage()
-        assert graph.load_training().loaded == 3 and len(graph.edges) == 5
+        assert graph.load_training().loaded == 3 and len(graph.edges) == 4
         assert not graph.coverage.complete
         assert graph.neighbors("checkpoint:c", role="evaluate").items[0].target.id == "eval:e"
         assert graph.load_training(size=2).loaded == 2
@@ -218,20 +214,20 @@ def test_graph_distinguishes_standalone_and_run_only_evaluations(service):
         returnedEvals=2,
         nodes=[
             service.source,
-            service.version,
+            service.dataset,
             dict(id="eval:e", type="eval", runId=None, step=None),
             dict(id="eval:r", type="eval", runId="alpha", step=None),
         ],
         edges=[
-            edge("dataset_version_eval", "dataset-version:v", "eval:e"),
-            edge("dataset_version_eval", "dataset-version:v", "eval:r"),
+            edge("dataset_eval", "dataset:d", "eval:e"),
+            edge("dataset_eval", "dataset:d", "eval:r"),
             edge("run_eval", "run:alpha", "eval:r"),
         ],
     )
     with client() as api:
         graph = api.lineage()
         assert not graph.neighbors("eval:e", role="evaluate").items
-        assert graph.neighbors("eval:e", role="test").items[0].source.id == "dataset-version:v"
+        assert graph.neighbors("eval:e", role="test").items[0].source.id == "dataset:d"
         assert graph.neighbors("eval:r", role="evaluate").items[0].source.id == "run:alpha"
 
 
@@ -285,10 +281,9 @@ def test_changed_initial_checkpoint_cannot_mix_pages_with_the_same_total(service
         service.pages.insert(
             0,
             (
-                [gamma, service.dataset, service.version],
+                [gamma, service.dataset],
                 [
-                    edge("dataset_version", "dataset:d", "dataset-version:v"),
-                    edge("dataset_version_run", "dataset-version:v", "run:gamma"),
+                    edge("dataset_run", "dataset:d", "run:gamma"),
                 ],
             ),
         )
@@ -331,3 +326,21 @@ def test_neighbors_checks_checkpoint_project_and_producer(service):
     service.base_url = "https://other.invalid/api"
     with client() as api, pytest.raises(ValueError, match="Project mismatch"):
         api.lineage().neighbors(weight)
+
+
+def test_path_updates_distinguish_omitted_and_empty(service):
+    owner = run("alpha")
+    for paths in (["s3://bucket/model", "weights/copy"], None, []):
+        data = swanlab.Dataset("train", path=paths)
+        model = swanlab.Checkpoint("main", step=2, path=paths)
+        assert swanlab.link(owner, inputs=[data], outputs=[model])
+        expected = {} if paths is None else dict(paths=paths)
+        assert model.id == "c"
+        assert service.writes[-2][1]["dataset"] == dict(datasetName="train", **expected)
+        assert service.writes[-1][1] == dict(action="registerCheckpoint", step=2, name="main", **expected)
+    with client() as api:
+        graph = api.lineage()
+        graph.load_training()
+        saved = api.dataset("d")
+        assert saved.paths == ["hf://datasets/demo"]
+        assert saved.ref.id == "d" and graph.neighbors(saved.ref).items == graph.neighbors(saved).items

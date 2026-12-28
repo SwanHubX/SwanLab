@@ -111,7 +111,7 @@ def link(run, *, inputs: Iterable[Dataset | Checkpoint] = (), outputs: Iterable[
             row = api.ctx.request(
                 "PATCH", f"{api.base}/runs/{owner.run_id}/lineage", payload=dict(action=action, **fields)
             )
-            key = "datasetVersionCuid" if action == "linkDataset" else "checkpointId"
+            key = "datasetCuid" if action == "linkDataset" else "checkpointId"
             uid = identifier(row[key])
             check(
                 row["runId"] == owner.run_id and row["action"] == action and fields.get(key, uid) == uid,
@@ -123,23 +123,10 @@ def link(run, *, inputs: Iterable[Dataset | Checkpoint] = (), outputs: Iterable[
             if isinstance(resource, Checkpoint):
                 # link() only adds inputs. A retry must never replace a different initial checkpoint.
                 report("setInitialCheckpoint", checkpointId=resource.id, expectedCheckpointId=None)
-            elif resource.digest:
-                dataset: dict[str, Any] = dict(
-                    datasetName=resource.name, datasetVersion=resource.version, manifestDigest=resource.digest
-                )
-                if resource.size is not None:
-                    dataset["targetSamples"] = resource.size
-                report("linkDataset", dataset=dataset)
+            elif resource.id is not None:
+                report("linkDataset", datasetCuid=resource.id)
             else:
-                version = api.dataset(resource.name, resource.version)
-                check(
-                    version.target_samples is None or resource.size in (None, version.target_samples),
-                    "Registered dataset size mismatch.",
-                )
-                report("linkDataset", datasetVersionCuid=version.dataset_version_cuid)
+                report("linkDataset", dataset=resource._metadata())
         for weight in outputs:
-            fields: dict[str, Any] = dict(name=weight.name, step=weight.step)
-            if weight.path is not None:
-                fields["filePath"] = weight.path
-            weight._bind(owner, report("registerCheckpoint", **fields))
+            weight._bind(owner, report("registerCheckpoint", **weight._metadata()))
     return True

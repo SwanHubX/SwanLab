@@ -6,18 +6,18 @@ from dataclasses import dataclass, field
 
 from .._resources import Invalid, check, identifier, integer
 from ..checkpoint import Checkpoint
-from ..eval._client import Client, DatasetVersion, Page, ProjectCheckpoint, paging
+from ..dataset import Dataset
+from ..eval._client import Client, Page, ProjectCheckpoint, ProjectDataset, paging
 
 _EDGE_ROLES = dict(
-    dataset_version_run="train",
+    dataset_run="train",
     checkpoint_run="init",
     run_checkpoint="produce",
     run_run_step="produce",
     checkpoint_eval="evaluate",
     run_eval="evaluate",
     run_step_eval="evaluate",
-    dataset_version="version",
-    dataset_version_eval="test",
+    dataset_eval="test",
 )
 
 
@@ -106,7 +106,7 @@ class ProjectLineage:
     def entities(self, kind, q=None, *, page=1, size=20) -> Page:
         if kind == "eval":
             return self._api.evaluations(q=q, page=page, size=size)
-        check(kind in ("run", "dataset", "dataset_version", "checkpoint"), "Unknown lineage entity type.")
+        check(kind in ("run", "dataset", "checkpoint"), "Unknown lineage entity type.")
         data = self._api._get("lineage/entities", type=kind, q=q, **paging(page, size))
         check(data["projectId"] == self.project_id and data["type"] == kind, "Lineage directory mismatch.")
         for item in data["list"]:
@@ -142,7 +142,7 @@ class ProjectLineage:
             <= {
                 edge["id"]
                 for edge in data["edges"]
-                if edge["type"] in ("dataset_version_run", "checkpoint_run", "run_checkpoint")
+                if edge["type"] in ("dataset_run", "checkpoint_run", "run_checkpoint")
             }
             and all(
                 edge["id"] and edge["source"] in ids and edge["target"] in ids and edge["type"] in _EDGE_ROLES
@@ -175,9 +175,12 @@ class ProjectLineage:
 
     def neighbors(self, obj, *, direction="both", role=None) -> Neighbors:
         check(direction in ("in", "out", "both"), "Invalid direction.")
-        if isinstance(obj, (DatasetVersion, ProjectCheckpoint)):
+        if isinstance(obj, (ProjectDataset, ProjectCheckpoint)):
             check(obj._api.url == self._api.url and obj._api.ctx.host == self._api.ctx.host, "Project mismatch.")
-        if isinstance(obj, Checkpoint):
+        if isinstance(obj, Dataset):
+            check(obj.id and not obj.error, "Provide a registered dataset ID.")
+            key = f"dataset:{obj.id}"
+        elif isinstance(obj, Checkpoint):
             check(obj.id and not obj.error, "Provide a registered checkpoint ID.")
             key = f"checkpoint:{obj.id}"
             owner = obj._owner
