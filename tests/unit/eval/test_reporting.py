@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import sys
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -15,8 +17,8 @@ import requests
 
 import swanlab
 from swanlab.exceptions import ApiError
-from swanlab.sdk import _resources
 from swanlab.sdk.internal.core_python import client as training
+from swanlab.sdk.internal.pkg import console, fork
 
 HOST = "https://api.example.invalid"
 PROJECT = dict(project="demo", workspace="org")
@@ -354,7 +356,8 @@ def test_media_upload_has_its_own_session_and_one_reference_per_sample(service, 
 def test_credentials_never_cross_hosts(service, run, monkeypatch):
     model = swanlab.Checkpoint("a", 0)
     assert swanlab.link(run, outputs=[model])
-    assert not swanlab.eval.init(**dict(START, settings={"api_key": "test-key"})).finish()
+    for settings in ({"api_key": "test-key"}, {"api_key": "test-key", "api_host": None}):
+        assert not swanlab.eval.init(**dict(START, settings=settings)).finish()
     training.reset()
     monkeypatch.setenv("SWANLAB_API_HOST", "https://other.invalid")
     monkeypatch.setenv("SWANLAB_API_KEY", "other")
@@ -366,9 +369,7 @@ def test_credentials_never_cross_hosts(service, run, monkeypatch):
     assert ev.finish()
 
 
-def test_login_error_categories_are_sanitized_and_limited_separately(monkeypatch, caplog):
-    monkeypatch.setattr(_resources, "_last_warning", {})
-
+def test_login_error_categories_are_sanitized_and_limited_separately(monkeypatch, caplog, eval_warnings):
     def denied(session, req, **kwargs):
         return response(req, {"message": "private"}, 401)
 
@@ -379,8 +380,8 @@ def test_login_error_categories_are_sanitized_and_limited_separately(monkeypatch
         offline = swanlab.eval.init(**START)
         assert rejected.error and "authentication" in rejected.error
         assert offline.error and "network" in offline.error
-        assert "private" not in rejected.error + offline.error + caplog.text
-    assert caplog.text.count("SwanLab init failed") == 2
+        assert "private" not in rejected.error + offline.error + caplog.text + "".join(eval_warnings)
+        assert eval_warnings == [rejected.error, offline.error]
 
 
 def test_registered_checkpoint_detail_timeout_closes_only_the_created_evaluation(service):
@@ -467,8 +468,9 @@ def test_link_retries_the_same_registration_after_a_lost_ack(service, run):
 
 
 @pytest.mark.parametrize("status", [403, 404, 409, 503])
-def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(service, run, status, monkeypatch, caplog):
-    monkeypatch.setattr(_resources, "_last_warning", {})
+def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(
+    service, run, status, monkeypatch, caplog, eval_warnings
+):
     handle = service.handle
     writes = []
 
@@ -485,7 +487,8 @@ def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(servi
         assert weight.id is None and weight.run_id is None and run.config == {"lr": 1}
         assert ev.log({"ok": True}, sample_id="q")
     assert len(writes) == (2 if status == 503 else 1)
-    assert ev.finish() and "SwanLab link failed" in caplog.text and "private" not in caplog.text
+    assert ev.finish() and len(eval_warnings) == 1 and "SwanLab link failed" in eval_warnings[0]
+    assert "private" not in eval_warnings[0] + caplog.text
 
 
 def test_standalone_evaluation_and_run_without_step_are_distinct(service, run):
@@ -648,8 +651,9 @@ def test_metric_registration_failure_never_writes_unregistered_values(service):
     assert service.bodies("status") == [{"status": "FAILED"}]
 
 
-def test_binding_errors_on_running_eval_do_not_interrupt_reporting(service, monkeypatch):
-    monkeypatch.setattr(_resources._log, "warning", Mock(side_effect=RuntimeError))
+def test_binding_errors_on_running_eval_do_not_interrupt_reporting(service, monkeypatch, eval_warnings):
+    failing_console = Mock(side_effect=RuntimeError)
+    monkeypatch.setattr(console, "warning", failing_console)
     with swanlab.eval.init(**START) as evaluation:
         ev: Any = evaluation
         assert not ev.log() and not ev.finish(force=True)
@@ -657,6 +661,7 @@ def test_binding_errors_on_running_eval_do_not_interrupt_reporting(service, monk
         assert not ev.report() and ev.dropped == 2
         assert ev.log({"ok": True}, sample_id="x")
     assert ev.finish() and ev.dropped == 2
+    assert failing_console.call_count == 3
 
 
 def test_checkpoint_paths_and_step_identity(service):
@@ -675,3 +680,103 @@ def test_optional_rule_response(service, missing_rule):
     with swanlab.eval.init(**CONNECTION, dataset=DATA) as ev:
         assert ev.report({"loss": 1.0}, count=3)
     assert ev.finish() and "scoringRuleRef" not in service.bodies("evals")[0]
+
+
+def test_explicit_host_is_distinct_from_the_default_during_private_training(service, run):
+    public = "https://api.swanlab.cn"
+    swanlab.merge_settings({"eval": {"max_samples": 50}})
+    for settings in ({"api_host": public}, swanlab.Settings(api_host=public)):
+        ev = swanlab.eval.init(**PROJECT, **OPTIONS, settings=settings)
+        assert ev.error and not ev.finish()
+    assert not service.requests
+    with swanlab.eval.init(**PROJECT, **OPTIONS) as private:
+        assert private.report({"ok": True})
+    with swanlab.eval.init(**PROJECT, **OPTIONS, settings={"api_host": public, "api_key": "test-key"}) as explicit:
+        assert explicit.report({"ok": False})
+    assert private.finish() and explicit.finish()
+    assert [req.url for req in service.requests["api_key"]] == [
+        HOST + "/api/login/api_key",
+        public + "/api/login/api_key",
+    ]
+
+
+def test_environment_hosts_accept_the_same_defaults_as_settings(service, monkeypatch):
+    monkeypatch.setenv("SWANLAB_API_HOST", "api.example.invalid:8888")
+    monkeypatch.setenv("SWANLAB_WEB_HOST", "web.example.invalid")
+    monkeypatch.setenv("SWANLAB_API_KEY", "test-key")
+    with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
+        assert ev.report({"ok": 1})
+    assert ev.finish() and ev.url and ev.url.startswith("https://web.example.invalid/")
+    with swanlab.eval.Client(**PROJECT) as api:
+        assert api.project_id == "project"
+    assert [req.url for req in service.requests["api_key"]] == [HOST + ":8888/api/login/api_key"] * 2
+
+
+def test_global_key_stays_with_the_original_default_when_environment_changes(service, monkeypatch):
+    swanlab.merge_settings({"api_key": "test-key"})
+    monkeypatch.setenv("SWANLAB_API_HOST", HOST)
+    with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
+        assert ev.report({"ok": 1})
+    assert ev.finish()
+    assert [req.url for req in service.requests["api_key"]] == ["https://api.swanlab.cn/api/login/api_key"]
+
+
+def test_merging_only_eval_options_keeps_the_api_and_web_hosts_together(service, monkeypatch):
+    swanlab.merge_settings({"eval": {"max_samples": 1}})
+    monkeypatch.setenv("SWANLAB_API_HOST", HOST)
+    monkeypatch.setenv("SWANLAB_API_KEY", "test-key")
+    with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
+        assert ev.report({"ok": 1})
+    assert ev.finish() and ev.url and ev.url.startswith(HOST + "/")
+
+
+def test_concurrent_metric_discovery_logging_and_finish(service):
+    ev = swanlab.eval.init(**CONNECTION, dataset=DATA)
+
+    def log(index):
+        return ev.log({"ok": index % 2 == 0, "loss": index}, sample_id=str(index))
+
+    with ThreadPoolExecutor(max_workers=8) as threads:
+        assert all(threads.map(log, range(256)))
+        assert all(threads.map(lambda _: ev.finish(), range(16)))
+    assert ev.eval_id and service.bodies(ev.eval_id) == [{"metrics": ["ok", "loss"]}]
+    assert ev.summary["ok"].value == 0.5 and ev.summary["loss"].value == 127.5
+    assert len(service.requests["aggregate"]) == len(service.requests["status"]) == 1
+    cells = [cell for body in service.bodies("samples") for cell in body["samples"]]
+    assert len(cells) == len({(row["sampleId"], row["metric"]) for row in cells}) == 512
+
+
+def test_forked_context_cannot_publish_or_finish_the_parent_evaluation(service, monkeypatch):
+    ev = swanlab.eval.init(**START)
+    with monkeypatch.context() as child:
+        child.setattr(fork, "is_forked", lambda pid: True)
+        with ev:
+            assert not ev.log({"ok": True}, sample_id="child")
+            assert not ev.report({"ok": False}) and not ev.finish()
+    assert not service.requests["status"] and not service.requests["samples"]
+    assert ev.log({"ok": True}, sample_id="parent") and ev.finish()
+    assert ev.summary["ok"].reported == 1
+
+
+def test_exact_mean_handles_cancellation_unequal_denominators_and_missing_scores(service):
+    values = [sys.float_info.max, 1.0, 1e-300, 0.125, -sys.float_info.max, -0.125]
+    with swanlab.eval.init(**START) as ev:
+        for i, number in enumerate(values):
+            assert ev.log({"ok": number}, sample_id=str(i))
+        assert ev.log({"ok": swanlab.eval.Score(None, judged="failed")}, sample_id="missing")
+    assert ev.finish()
+    saved = ev.summary["ok"]
+    assert saved.value == float(sum(map(Fraction, values)) / len(values))
+    assert saved.failed == 1 and saved.reported == 7 and saved.valued == 6
+
+
+def test_escaped_details_and_compact_scores_share_the_same_batch_limit(service):
+    metric = "🌟" * 32
+    with swanlab.eval.init(**dict(START, metrics=[metric])) as ev:
+        for i in range(100):
+            value = 1 if i % 2 else swanlab.eval.Score(1, reason="\x00" * 4096)
+            assert ev.log({metric: value}, sample_id="🙂" * 15 + str(i))
+    assert ev.finish()
+    assert len(service.requests["samples"]) > 1
+    assert all(len(req.body) <= 512 * 1024 for req in service.requests["samples"])
+    assert sum(len(b["samples"]) for b in service.bodies("samples")) == 100

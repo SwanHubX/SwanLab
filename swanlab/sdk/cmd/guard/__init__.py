@@ -7,7 +7,7 @@
 
 import threading
 from functools import wraps
-from typing import Callable
+from typing import Callable, TypeVar, cast
 
 from swanlab.sdk.internal.pkg import console, fork
 from swanlab.sdk.internal.run import has_run
@@ -77,3 +77,22 @@ def without_run(cmd: str):
         return wrapper
 
     return decorator
+
+
+_F = TypeVar("_F", bound=Callable)
+
+
+def on_command_error(handler: Callable[[Exception], object]):
+    """Include argument binding in the error boundary of a non-throwing command."""
+
+    def decorate(command: _F) -> _F:
+        @wraps(command)
+        def guarded(*args, **kwargs):
+            try:
+                return command(*args, **kwargs)
+            except Exception as error:
+                return handler(error)
+
+        return cast(_F, guarded)
+
+    return decorate

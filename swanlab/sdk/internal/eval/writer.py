@@ -7,12 +7,17 @@ from typing import Any
 
 from requests import RequestException
 
-from .._resources import Invalid, check
-from ..checkpoint import Checkpoint
-from ..dataset import Dataset
-from . import _media
-from ._client import Client, EvaluationRecord
-from ._scores import Aggregate, Score
+from . import media as attachments
+from .client import Client, EvaluationRecord
+from .metrics import Aggregate, Score
+from .resources import Checkpoint, Dataset
+from .validation import Invalid, check
+
+_MAX_CELLS = 100
+_MAX_CELL_BYTES = 512 * 1024 - 512  # Leave space for projectId and the JSON envelope.
+# The sample ID and metric together use <= 192 UTF-8 bytes (at most six
+# JSON characters per byte). Keys, value, judgement and delimiters fit in 256.
+_SCORE_BOUND = 6 * (64 + 128) + 256
 
 
 class Writer:
@@ -121,7 +126,7 @@ class Writer:
     def add(self, key: str, scores: dict[str, Score], output: str | None, media: dict | None):
         common: dict[str, Any] = {"sampleId": key}
         if media is not None:
-            common["media"] = _media.upload(self.client, self.endpoint, media)
+            common["media"] = attachments.upload(self.client, self.endpoint, media)
         if output is not None:
             common["output"] = output
         for metric, score in scores.items():
@@ -130,12 +135,17 @@ class Writer:
                 cell["judged"] = score.judged
             if score.reason is not None:
                 cell["reason"] = score.reason
-            size = len(json.dumps(cell)) + 2
-            if self._bytes + size > 512 * 1024 - 512:
+            # Score-only cells always fit a full batch. Avoid serializing each
+            # one twice. Text or media can dominate the payload, so measure them.
+            size = _SCORE_BOUND
+            if output is not None or media is not None or score.reason is not None:
+                size = len(json.dumps(cell)) + 2
+                check(size <= _MAX_CELL_BYTES, "Sample exceeds the request size limit.")
+            if self._bytes + size > _MAX_CELL_BYTES:
                 self.flush()
             self._bytes += size
             self._pending.append(cell)
-            if len(self._pending) == 100:
+            if len(self._pending) == _MAX_CELLS:
                 self.flush()
         if media is not None:
             self.flush()

@@ -583,6 +583,18 @@ class Settings(BaseSettings):
         # 4. 验证新数据：通过类构造函数生成临时实例以触发校验和 Path 转换
         # 这一步能确保传入的路径字符串被 field_validator 处理成 Path 对象并创建目录
         validated_instance = self.__class__(**merged_data)
+        # A full dump includes the public default. Merging unrelated options
+        # must not turn it into an explicit choice of API host.
+        # Always keep a configured key paired with the host it was read for.
+        if (
+            "api_host" not in self.model_fields_set
+            and "api_host" not in update_data
+            and not validated_instance.api_key
+            and validated_instance.api_host == self.__class__.model_fields["api_host"].default
+        ):
+            validated_instance.model_fields_set.discard("api_host")
+            if "web_host" not in self.model_fields_set and "web_host" not in update_data:
+                validated_instance.model_fields_set.discard("web_host")
 
         # 5. 更新当前单例
         for field_name in self.__class__.model_fields.keys():

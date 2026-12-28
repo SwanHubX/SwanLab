@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import get_type_hints
+from unittest.mock import Mock
 
 import pytest
 
 import swanlab
+from swanlab import sdk
 from swanlab.sdk.internal.core_python import client as training
 
 
@@ -344,3 +347,33 @@ def test_path_updates_distinguish_omitted_and_empty(service):
         saved = api.dataset("d")
         assert saved.paths == ["hf://datasets/demo"]
         assert saved.ref.id == "d" and graph.neighbors(saved.ref).items == graph.neighbors(saved).items
+
+
+def test_lineage_uses_the_same_public_link_and_runtime_annotations(service):
+    assert sdk.lineage.link is sdk.link is swanlab.link
+    with client() as api:
+        assert get_type_hints(api.lineage)["return"] is type(api.lineage())
+
+
+def test_neighbor_index_reuses_nodes_and_refreshes_resource_metadata(service, monkeypatch):
+    with client() as api:
+        graph = api.lineage()
+        graph.load_training()
+        focus = Mock(wraps=api._focus)
+        monkeypatch.setattr(api, "_focus", focus)
+        assert graph.neighbors("dataset:d").items
+        first = focus.call_count
+        graph.nodes.clear()
+        graph.edges.clear()
+        assert graph.neighbors("run:alpha", direction="in").items[0].source.id == "dataset:d"
+        assert graph.neighbors("run:alpha", direction="out").items[0].target.id == "checkpoint:c"
+        assert focus.call_count == first == len(graph.nodes)
+
+        service.dataset = dict(service.dataset, paths=["hf://new"])
+        assert graph.entities("dataset").items[0].data["paths"] == ["hf://new"]
+        assert graph.nodes["dataset:d"].data["paths"] == ["hf://new"]
+        assert graph.neighbors("dataset:d").items[0].source.data["paths"] == ["hf://new"]
+        service.pages[-1][0][1] = dict(service.dataset, paths=[])
+        graph.load_training()
+        assert graph.nodes["dataset:d"].data["paths"] == []
+        assert graph.neighbors("dataset:d").items[0].source.data["paths"] == []

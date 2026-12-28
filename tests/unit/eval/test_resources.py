@@ -11,7 +11,7 @@ import pytest
 import requests
 
 import swanlab
-from swanlab.sdk import _resources
+from swanlab.sdk.internal.pkg import console
 
 
 def test_resources_only_declare_metadata(monkeypatch, tmp_path):
@@ -60,16 +60,15 @@ def test_resources_only_declare_metadata(monkeypatch, tmp_path):
         ["ok", "model/credential=private"],
     ],
 )
-def test_invalid_paths_are_rejected_without_leaking_input(path, caplog):
+def test_invalid_paths_are_rejected_without_leaking_input(path, caplog, eval_warnings):
     dataset = swanlab.Dataset("d", path=path)
     weight = swanlab.Checkpoint("a", 0, path=path)
     assert dataset.error and weight.error
-    assert "private" not in dataset.error + weight.error + caplog.text
+    assert "private" not in dataset.error + weight.error + caplog.text + "".join(eval_warnings)
 
 
-def test_argument_binding_and_diagnostics(monkeypatch, caplog):
+def test_argument_binding_and_diagnostics(monkeypatch, caplog, eval_warnings):
     sdk: Any = swanlab
-    monkeypatch.setattr(_resources, "_last_warning", {})
     assert sdk.Dataset().error and sdk.Checkpoint(id="x", name="avoid-echo").error
     assert sdk.Checkpoint("m", 1, path="model?token=avoid-echo").error
     assert sdk.Checkpoint("m", True).error
@@ -78,9 +77,9 @@ def test_argument_binding_and_diagnostics(monkeypatch, caplog):
         with sdk.eval.init(bad="avoid-echo") as failed:
             assert not failed.log() and not failed.report(None)
         assert failed.status == "FAILED" and failed.error and not failed.finish()
-        assert "avoid-echo" not in caplog.text + failed.error
-    assert caplog.text.count("SwanLab init failed") == 1
-    monkeypatch.setattr(_resources._log, "warning", Mock(side_effect=RuntimeError))
+        assert "avoid-echo" not in caplog.text + failed.error + "".join(eval_warnings)
+    assert "".join(eval_warnings).count("SwanLab init failed") == 1
+    monkeypatch.setattr(console, "warning", Mock(side_effect=RuntimeError))
     assert sdk.Dataset("x", "", digest="unknown").error
     assert not sdk.eval.init(mode="local", dataset=swanlab.Dataset("d")).finish()
 

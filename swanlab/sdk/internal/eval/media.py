@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 import requests
 
-from .._resources import Invalid, check, label
+from .validation import Invalid, check, label
 
 
 def _format(head: bytes) -> tuple[str, int]:

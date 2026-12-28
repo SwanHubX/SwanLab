@@ -15,6 +15,8 @@ from .api import Api
 from .sdk import (
     Audio,
     Callback,
+    Checkpoint,
+    Dataset,
     ECharts,
     Histogram,
     Html,
@@ -28,12 +30,10 @@ from .sdk import (
     config,
     echarts,
     eval,
+    link,
     plot,
     sync,
 )
-from .sdk.checkpoint import Checkpoint
-from .sdk.dataset import Dataset
-from .sdk.lineage import link
 from .sdk.typings.cmd import ConfigLike, LoginType
 from .sdk.typings.context import CallbacksType
 from .sdk.typings.run import (

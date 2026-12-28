@@ -4,6 +4,8 @@ from swanlab.converter.wb.sync import sync_wandb
 from swanlab.sdk import (
     Audio,
     Callback,
+    Checkpoint,
+    Dataset,
     ECharts,
     Histogram,
     Html,
@@ -18,10 +20,12 @@ from swanlab.sdk import (
     config,
     define_metric,
     echarts,
+    eval,
     finish,
     get_run,
     has_run,
     init,
+    link,
     log,
     log_audio,
     log_echarts,
@@ -46,10 +50,6 @@ from . import utils
 from .api import Api
 from .deprecated.callbacks import register_callbacks
 from .deprecated.echarts import confusion_matrix, pr_curve, roc_curve
-from .sdk import eval
-from .sdk.checkpoint import Checkpoint
-from .sdk.dataset import Dataset
-from .sdk.lineage import link
 
 __version__ = pkg.helper.get_swanlab_version()
 

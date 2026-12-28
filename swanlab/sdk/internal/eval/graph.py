@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from .._resources import Invalid, check, identifier, integer
-from ..checkpoint import Checkpoint
-from ..dataset import Dataset
-from ..eval._client import Client, Page, ProjectCheckpoint, ProjectDataset, paging
+from swanlab.sdk.typings.eval import Coverage, Edge, Neighbors, Node, Page, TrainingPage
+
+from .resources import Checkpoint, Dataset
+from .validation import Invalid, check, identifier, integer, paging
+
+if TYPE_CHECKING:
+    from .client import Client
 
 _EDGE_ROLES = dict(
     dataset_run="train",
@@ -21,49 +24,23 @@ _EDGE_ROLES = dict(
 )
 
 
-@dataclass(frozen=True)
-class Node:
-    id: str
-    kind: str
-    data: dict = field(repr=False)
-    lineage_url: str
+class _Index:
+    """Build the adjacency list once per snapshot, including auxiliary producers only once."""
 
-    @property
-    def name(self):
-        return self.data.get("name") or self.data.get("datasetName") or self.data.get("runName") or self.id
-
-
-@dataclass(frozen=True)
-class Edge:
-    source: Node
-    target: Node
-    role: str
-
-
-@dataclass(frozen=True)
-class Coverage:
-    returned_evals: int
-    evals_total: int
-    loaded_training: int
-    training_total: int | None
-    complete: bool
-
-
-@dataclass(frozen=True)
-class TrainingPage:
-    loaded: int
-    total: int
-    next_page: int | None
-
-
-@dataclass(frozen=True)
-class Neighbors:
-    items: list[Edge]
-    coverage: Coverage
-
-    @property
-    def complete(self):
-        return self.coverage.complete
+    def __init__(self, api: Client, catalog: dict, graph: dict, pages: dict[int, dict]):
+        parts = (graph, *pages.values())
+        rows = {row["id"]: row for part in parts for row in part["nodes"]}
+        rows.update(catalog)
+        self.nodes = {key: Node(key, row["type"], row, api._focus(key)) for key, row in rows.items()}
+        self.edges: list[Edge] = []
+        self.adjacent: dict[str, list[Edge]] = {}
+        unique = {edge["id"]: edge for part in parts for edge in part["edges"]}
+        for row in unique.values():
+            edge = Edge(self.nodes[row["source"]], self.nodes[row["target"]], _EDGE_ROLES[row["type"]])
+            self.edges.append(edge)
+            self.adjacent.setdefault(edge.source.id, []).append(edge)
+            if edge.target.id != edge.source.id:
+                self.adjacent.setdefault(edge.target.id, []).append(edge)
 
 
 class ProjectLineage:
@@ -74,8 +51,9 @@ class ProjectLineage:
         self._api = api
         self._graph = api._get("lineage", limit=limit)
         self.project_id = identifier(self._graph["projectId"])
-        self._catalog = {row["id"]: row for row in self._graph["nodes"]}
+        self._catalog: dict[str, dict] = {}
         self._pages: dict[int, dict] = {}
+        self._index: _Index | None = None
         self._size = 0
         self._total: int | None = None
         self._primary_ids: set[str] = set()
@@ -89,19 +67,18 @@ class ProjectLineage:
         return Coverage(self._graph["returnedEvals"], self._graph["evalsTotal"], loaded, self._total, complete)
 
     @property
+    def _view(self) -> _Index:
+        if self._index is None:
+            self._index = _Index(self._api, self._catalog, self._graph, self._pages)
+        return self._index
+
+    @property
     def nodes(self) -> dict[str, Node]:
-        rows = self._catalog.copy()
-        for page in self._pages.values():
-            rows.update((row["id"], row) for row in page["nodes"])
-        return {key: Node(key, row["type"], row, self._api._focus(key)) for key, row in rows.items()}
+        return self._view.nodes.copy()
 
     @property
     def edges(self) -> list[Edge]:
-        nodes = self.nodes
-        # A checkpoint's producer can appear in the evaluation graph, on its own
-        # training page and again alongside the run that used it as an input.
-        rows = {edge["id"]: edge for graph in (self._graph, *self._pages.values()) for edge in graph["edges"]}
-        return [Edge(nodes[row["source"]], nodes[row["target"]], _EDGE_ROLES[row["type"]]) for row in rows.values()]
+        return self._view.edges.copy()
 
     def entities(self, kind, q=None, *, page=1, size=20) -> Page:
         if kind == "eval":
@@ -109,13 +86,14 @@ class ProjectLineage:
         check(kind in ("run", "dataset", "checkpoint"), "Unknown lineage entity type.")
         data = self._api._get("lineage/entities", type=kind, q=q, **paging(page, size))
         check(data["projectId"] == self.project_id and data["type"] == kind, "Lineage directory mismatch.")
-        for item in data["list"]:
-            check(item["type"] == kind, "Incorrect directory entry.")
-            self._catalog[item["id"]] = item
-        nodes = self.nodes
-        return Page([nodes[item["id"]] for item in data["list"]], data["total"], page, data["size"])
+        check(all(item["type"] == kind for item in data["list"]), "Incorrect directory entry.")
+        items = [Node(item["id"], kind, item, self._api._focus(item["id"])) for item in data["list"]]
+        self._catalog.update((node.id, node.data) for node in items)
+        self._index = None
+        return Page(items, data["total"], page, data["size"])
 
     def _reset_training(self):
+        self._index = None
         self._pages.clear()
         self._primary_ids.clear()
         self._initial_checkpoints.clear()
@@ -165,7 +143,14 @@ class ProjectLineage:
                 if source != edge["source"]:
                     self._reset_training()
                     raise Invalid("Conflicting initial checkpoints. Reload training relationships from page 1.")
+        # A refreshed page may carry newer metadata than the directory or
+        # another page that also references this producer.
+        self._pages.pop(page, None)
         self._pages[page] = data
+        for row in data["nodes"]:
+            if row["id"] in self._catalog:
+                self._catalog[row["id"]] = row
+        self._index = None
         self._primary_ids.update(primary)
         while self._next_page in self._pages:
             self._next_page += 1
@@ -174,6 +159,8 @@ class ProjectLineage:
         )
 
     def neighbors(self, obj, *, direction="both", role=None) -> Neighbors:
+        from .client import ProjectCheckpoint, ProjectDataset
+
         check(direction in ("in", "out", "both"), "Invalid direction.")
         if isinstance(obj, (ProjectDataset, ProjectCheckpoint)):
             check(obj._api.url == self._api.url and obj._api.ctx.host == self._api.ctx.host, "Project mismatch.")
@@ -192,13 +179,13 @@ class ProjectLineage:
                     and owner.project == self._api.project,
                     "Project mismatch.",
                 )
-                node = self.nodes.get(key)
+                node = self._view.nodes.get(key)
                 check(node is None or node.data.get("runId") == owner.run_id, "Checkpoint owner mismatch.")
         else:
             key = obj if isinstance(obj, str) else obj.id
         matches = [
             e
-            for e in self.edges
+            for e in self._view.adjacent.get(key, ())
             if role in (None, e.role)
             and ((direction != "in" and e.source.id == key) or (direction != "out" and e.target.id == key))
         ]

@@ -3,66 +3,17 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
 from functools import cached_property
-from typing import Generic, TypeVar
+from typing import Any
 from urllib.parse import urlencode
 
-from .._resources import check, identifier, integer, sample_key, segment
-from ..checkpoint import Checkpoint
-from ..dataset import Dataset
-from ..lineage import RunInfo
-from ._scores import Aggregate
-from ._transport import Connection
+from swanlab.sdk.typings.eval import Page, RunInfo, Sample
 
-T = TypeVar("T")
-
-
-@dataclass(frozen=True)
-class Page(Generic[T]):
-    items: list[T]
-    total: int
-    page: int
-    size: int
-
-    @property
-    def next_page(self) -> int | None:
-        return self.page + 1 if self.page * self.size < self.total else None
-
-
-def paging(page, size, *, any_size=False) -> dict:
-    check(integer(page) > 0 and 1 <= integer(size) <= 100, "Invalid page number or page size.")
-    check(any_size or size in (10, 12, 15, 20, 24, 27, 50, 100), "Invalid project page size.")
-    return {"page": page, "size": size}
-
-
-@dataclass(frozen=True)
-class Sample:
-    sample_id: str
-    metric: str
-    value: float | None
-    judged: str
-    state: str
-    output: str | None
-    reason: str | None
-    output_state: str | None
-    reason_state: str | None
-    media: dict = field(repr=False)
-
-    @classmethod
-    def parse(cls, row):
-        return cls(
-            row["sampleId"],
-            row["metric"],
-            row.get("value"),
-            row.get("judged", ""),
-            row.get("state", "resolved"),
-            row.get("output"),
-            row.get("reason"),
-            row.get("outputState"),
-            row.get("reasonState"),
-            row.get("media", {}),
-        )
+from .graph import ProjectLineage
+from .metrics import Aggregate
+from .resources import Checkpoint, Dataset
+from .transport import Connection
+from .validation import check, identifier, integer, paging, sample_key, segment
 
 
 class Client:
@@ -112,6 +63,16 @@ class Client:
 
     def _focus(self, node: str):
         return self.url + "/lineage?" + urlencode({"focus": node})
+
+    def _link_resource(self, run_id: str, action: str, **fields: Any) -> str:
+        row = self.ctx.request("PATCH", f"{self.base}/runs/{run_id}/lineage", payload=dict(action=action, **fields))
+        key = "datasetCuid" if action == "linkDataset" else "checkpointId"
+        uid = identifier(row[key])
+        check(
+            row["runId"] == run_id and row["action"] == action and fields.get(key, uid) == uid,
+            "Training lineage acknowledgement mismatch.",
+        )
+        return uid
 
     def run(self, cuid: str) -> dict:
         row = self.ctx.request("GET", f"/project/{self.path}/runs/{identifier(cuid)}")
@@ -165,10 +126,8 @@ class Client:
         check(row["datasetCuid"] == key, "Dataset ID mismatch.")
         return ProjectDataset(self, row)
 
-    def lineage(self, *, limit=200):
+    def lineage(self, *, limit: int = 200) -> ProjectLineage:
         """Read recent evaluations. Use graph.load_training() to include training relationships."""
-        from ..lineage._graph import ProjectLineage
-
         return ProjectLineage(self, limit)
 
 

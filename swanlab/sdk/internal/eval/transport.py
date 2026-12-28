@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import re
 import time
-from typing import TYPE_CHECKING, Any
+from typing import Any
+from urllib.parse import urlsplit
 
 import requests
 
@@ -12,13 +14,11 @@ from swanlab.sdk.internal.core_python import client as training
 from swanlab.sdk.internal.pkg.client import ApiResponse, session
 from swanlab.sdk.internal.settings import Settings, create_settings
 from swanlab.sdk.internal.settings.compat import getenv
+from swanlab.sdk.typings.eval import RunInfo
 
-from .._resources import Invalid, check, origin
+from .validation import Invalid, check
 
-if TYPE_CHECKING:
-    from ..lineage import RunInfo
-
-_DEFAULT = "https://api.swanlab.cn"
+_DEFAULT = str(Settings.model_fields["api_host"].default)
 _TIMEOUT = 2.5
 
 
@@ -68,6 +68,12 @@ def resolve_settings(settings: Settings | dict | None, owner: RunInfo | None) ->
     """Merge into a private copy without moving inherited keys to a different origin."""
     config = create_settings()
     previous_host, previous_key = origin(config.api_host), config.api_key
+    if isinstance(settings, dict):
+        # A missing environment variable passed via os.getenv() is not an
+        # explicit instruction to send an independent key to the public host.
+        settings = {k: v for k, v in settings.items() if k not in ("api_host", "web_host") or v is not None}
+    fields = settings.model_fields_set if isinstance(settings, Settings) else settings or {}
+    host_selected = "api_host" in config.model_fields_set or "api_host" in fields
     if settings is not None:
         config.merge_settings(settings)
     host, key = origin(config.api_host), config.api_key
@@ -78,7 +84,7 @@ def resolve_settings(settings: Settings | dict | None, owner: RunInfo | None) ->
         if key == getenv("SWANLAB_API_KEY"):
             check(host == origin(configured or _DEFAULT), "The environment key belongs to another service.")
     options = dict(api_key=key, host=host, web_host=config.web_host, _expected_host=owner.host if owner else None)
-    if host == _DEFAULT and not configured and training.exists():
+    if host == _DEFAULT and not host_selected and training.exists():
         # The public default in Settings must not override an active private client.
         options.update(host=None, web_host=owner.web_host if owner else None)
     return config, options
@@ -168,3 +174,17 @@ class Connection:
                 if after and (not after.isdigit() or int(after) > 2):
                     raise
                 time.sleep(int(after) if after else 0.2)
+
+
+def origin(value: str) -> str:
+    message = "Expected an HTTP(S) service address, optionally ending in /api."
+    check(isinstance(value, str) and not re.search(r"[\s\\@?#%]", value), message)
+    # Settings accepts scheme-less service names and defaults them to HTTPS.
+    parts = urlsplit(value if "://" in value else f"https://{value}")
+    check(parts.scheme in ("https", "http") and parts.hostname and parts.path in ("", "/", "/api", "/api/"), message)
+    port = parts.port
+    host = parts.hostname or ""
+    authority = f"[{host}]" if ":" in host else host
+    if port is not None and port != (443 if parts.scheme == "https" else 80):
+        authority += f":{port}"
+    return f"{parts.scheme}://{authority}"

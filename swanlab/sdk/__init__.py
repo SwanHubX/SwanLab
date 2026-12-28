@@ -7,6 +7,8 @@
 
 from swanlab.sdk.internal.run.components.config import config
 
+from . import eval
+from .checkpoint import Checkpoint
 from .cmd import utils as cmd_utils
 from .cmd.init import init
 from .cmd.login import login, login_cli
@@ -30,6 +32,7 @@ from .cmd.run import (
     save,
 )
 from .cmd.sync import build_sync_range, sync
+from .dataset import Dataset
 from .internal import impl, pkg
 from .internal.run import Run, clear_run, get_run, has_run, set_run
 from .internal.run.transforms import (
@@ -46,9 +49,15 @@ from .internal.run.transforms import (
     plot,
 )
 from .internal.settings import Settings
+from .lineage import link
 from .protocol import Callback
 
 __all__ = [
+    # evaluation and resources
+    "eval",
+    "Dataset",
+    "Checkpoint",
+    "link",
     # cmd
     "init",
     "finish",
