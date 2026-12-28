@@ -228,6 +228,23 @@ class TestDefaults:
         assert "x" in config
         assert config["trial_number"] == 0
 
+    def test_config_file_loaded_once_and_cached(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("user_key: 42\n", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+        config_file.write_text("user_key: 99\n", encoding="utf-8")
+
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=2)
+
+        assert all(kwargs["config"]["user_key"] == 42 for kwargs in swanlab_mock.init_kwargs)
+
+    def test_missing_config_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            SwanLabCallback(config=str(tmp_path / "missing.yaml"))
+
     def test_user_tags_kept(self, swanlab_mock):
         cb = SwanLabCallback(tags=["baseline"])
 

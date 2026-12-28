@@ -29,6 +29,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import swanlab
 from swanlab.sdk.cmd.init import load_config
+from swanlab.sdk.internal.settings import create_settings
 
 try:
     import optuna
@@ -67,6 +68,7 @@ class SwanLabCallback:
         self._metric_name = metric_name
         self._metric_names = list(metric_names) if metric_names is not None else None
         self._init_kwargs = swanlab_init_kwargs
+        self._user_config = self._load_user_config(swanlab_init_kwargs.get("config"))
         self._decorated_trial_key: Optional[Tuple[Any, int]] = None
         self._aborted_trial_key: Optional[Tuple[Any, int]] = None
 
@@ -166,15 +168,18 @@ class SwanLabCallback:
             return f"trial-{trial_number}"
         return f"{name}-trial-{trial_number}"
 
-    def _get_user_config(self) -> Dict[str, Any]:
-        user_config = self._init_kwargs.get("config")
-        if not user_config:
+    @staticmethod
+    def _load_user_config(config: Any) -> Dict[str, Any]:
+        if not config:
             return {}
-        if not isinstance(user_config, dict):
-            user_config = load_config(None, user_config)  # type: ignore[arg-type]
-        if not isinstance(user_config, dict):
-            raise ValueError(f"Invalid config type: {type(user_config).__name__}. Expected dict, str, or PathLike.")
-        return dict(user_config)
+        if not isinstance(config, dict):
+            config = load_config(create_settings(), config)
+        if not isinstance(config, dict):
+            raise ValueError(f"Invalid config type: {type(config).__name__}. Expected dict, str, or PathLike.")
+        return dict(config)
+
+    def _get_user_config(self) -> Dict[str, Any]:
+        return dict(self._user_config)
 
     def _get_config(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
         config = self._get_user_config()
