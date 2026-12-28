@@ -9,6 +9,7 @@
   - TrialStates             : pruned / failed trial 不崩溃，状态标记正确
   - TestTrialDuration       : 可选记录 Optuna trial 耗时
   - TestActiveRun           : 已有 active run 时记入且不误关
+  - TestTrackInSwanlab      : 装饰器实时记录与 per-trial run 生命周期
 """
 
 from datetime import datetime, timedelta
@@ -46,6 +47,7 @@ class SwanLabMock:
 
     def __init__(self, monkeypatch):
         self.init_kwargs = []
+        self.created_runs = []
         self.logged = []
         self.finished = []
         self.active_run = None
@@ -59,6 +61,7 @@ class SwanLabMock:
     def _init(self, **kwargs):
         self.init_kwargs.append(kwargs)
         self.active_run = FakeRun()
+        self.created_runs.append(self.active_run)
         return self.active_run
 
     def log(self, data):
@@ -458,3 +461,129 @@ class TestActiveRun:
         assert runs[0].config.updated[0]["trial_state"] == "PRUNED"
         # 正常 trial 不写 trial_state
         assert "trial_state" not in runs[1].config.updated[0]
+
+
+# ---------------------------------------------------------------------------
+# TestTrackInSwanlab
+# ---------------------------------------------------------------------------
+
+
+class TestTrackInSwanlab:
+    def test_logs_live_metrics_in_per_trial_run(self, swanlab_mock):
+        cb = SwanLabCallback(project="optuna-demo", mode="local", config={"user_key": 42}, tags=["baseline"])
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            assert swanlab.has_run()
+            x = trial.suggest_float("x", -10, 10)
+            swanlab_mock.log({"train_loss": x})
+            return x**2
+
+        run_study(cb, objective, n_trials=2, study_name="my-study")
+
+        assert len(swanlab_mock.init_kwargs) == 2
+        for number, kwargs in enumerate(swanlab_mock.init_kwargs):
+            assert kwargs["project"] == "optuna-demo"
+            assert kwargs["mode"] == "local"
+            assert kwargs["group"] == "my-study"
+            assert kwargs["name"] == f"trial-{number}"
+            assert kwargs["tags"] == ["baseline"]
+            assert kwargs["config"]["FRAMEWORK"] == "optuna"
+            assert kwargs["config"]["user_key"] == 42
+            assert kwargs["config"]["trial_number"] == number
+        assert swanlab_mock.finished == ["success", "success"]
+        assert [list(item) for item in swanlab_mock.logged] == [
+            ["train_loss"],
+            ["value"],
+            ["train_loss"],
+            ["value"],
+        ]
+        for run in swanlab_mock.created_runs:
+            assert "x" in run.config.data
+            assert "trial_state" not in run.config.data
+
+    def test_pruned_state_in_config(self, swanlab_mock):
+        cb = SwanLabCallback(tags=["baseline"])
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            trial.suggest_int("y", 1, 5)
+            raise optuna.TrialPruned()
+
+        run_study(cb, objective, n_trials=1)
+
+        run = swanlab_mock.created_runs[0]
+        assert swanlab_mock.init_kwargs[0]["tags"] == ["baseline"]
+        assert run.config.data["trial_state"] == "PRUNED"
+        assert run.config.data["y"] in range(1, 6)
+        assert swanlab_mock.finished == ["success"]
+        assert swanlab_mock.logged == []
+
+    def test_active_run_is_reused_and_left_open(self, swanlab_mock):
+        user_run = swanlab_mock.start_user_run()
+        cb = SwanLabCallback(project="should-not-be-used")
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            swanlab_mock.log({"train_loss": x})
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        assert swanlab_mock.init_kwargs == []
+        assert swanlab_mock.finished == []
+        assert swanlab_mock.active_run is user_run
+        assert swanlab_mock.logged == [
+            {"train_loss": user_run.config.data["x"]},
+            {"value": user_run.config.data["x"]},
+        ]
+        assert user_run.config.data["FRAMEWORK"] == "optuna"
+
+    def test_caught_failed_trial_finishes_crashed_without_duplicate_run(self, swanlab_mock):
+        cb = SwanLabCallback(tags=["baseline"])
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            trial.suggest_float("x", -10, 10)
+            raise ValueError("boom")
+
+        run_study(cb, objective, n_trials=1, catch=(ValueError,))
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.logged == []
+        assert swanlab_mock.active_run is None
+        assert swanlab_mock.created_runs[0].config.data["trial_state"] == "FAIL"
+
+    def test_uncaught_exception_finishes_crashed_and_reraises(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            trial.suggest_float("x", -10, 10)
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.active_run is None
+
+    def test_trial_duration_and_decorator(self, swanlab_mock):
+        cb = SwanLabCallback(log_trial_duration=True)
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            swanlab_mock.log({"train_loss": 0.5})
+            return 0.75
+
+        study = run_study(cb, objective, n_trials=1)
+
+        duration = study.trials[0].duration
+        assert duration is not None
+        assert swanlab_mock.logged[-1] == {
+            "value": 0.75,
+            "optuna/duration_seconds": duration.total_seconds(),
+        }
