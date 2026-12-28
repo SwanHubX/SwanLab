@@ -1,4 +1,6 @@
 """
+Docs: https://docs.swanlab.cn/guide_cloud/integration/integration-optuna.html
+
 Usage:
 ------
 import optuna
@@ -52,6 +54,8 @@ class SwanLabCallback:
 
     Set ``log_trial_duration=True`` to record Optuna's trial duration in seconds as
     ``optuna/duration_seconds`` when available. An objective with this name takes precedence.
+    Decorate the objective with :meth:`track_in_swanlab` to log intermediate metrics live
+    inside a per-trial run.
 
     Only serial optimization is supported: keep ``study.optimize(n_jobs=1)``, since
     swanlab runs are process-global and concurrent trials would collide.
