@@ -198,6 +198,23 @@ class TestDefaults:
         assert "x" in config and "y" in config
         assert config["trial_number"] == 0
 
+    def test_config_file_path_loaded(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("user_key: 42\n", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert config["user_key"] == 42
+        assert "x" in config
+        assert config["trial_number"] == 0
+
     def test_user_tags_kept(self, swanlab_mock):
         cb = SwanLabCallback(tags=["baseline"])
 
@@ -504,6 +521,23 @@ class TestTrackInSwanlab:
         for run in swanlab_mock.created_runs:
             assert "x" in run.config.data
             assert "trial_state" not in run.config.data
+
+    def test_config_file_path_loaded_in_decorator(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("user_key: 42\n", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert config["user_key"] == 42
+        assert config["trial_number"] == 0
+        assert "x" not in config
 
     def test_user_name_used_as_is(self, swanlab_mock):
         cb = SwanLabCallback(name="fixed-name")

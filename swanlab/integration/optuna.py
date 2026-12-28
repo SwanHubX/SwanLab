@@ -28,6 +28,7 @@ import warnings
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import swanlab
+from swanlab.sdk.cmd.init import load_config
 
 try:
     import optuna
@@ -143,9 +144,18 @@ class SwanLabCallback:
         """Remove keys with generated defaults so explicit user values survive."""
         return {k: v for k, v in self._init_kwargs.items() if k not in ("group", "name", "config", "tags")}
 
-    def _get_config(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
+    def _get_user_config(self) -> Dict[str, Any]:
         user_config = self._init_kwargs.get("config")
-        config = dict(user_config) if isinstance(user_config, dict) else {}
+        if not user_config:
+            return {}
+        if not isinstance(user_config, dict):
+            user_config = load_config(None, user_config)  # type: ignore[arg-type]
+        if not isinstance(user_config, dict):
+            raise ValueError(f"Invalid config type: {type(user_config).__name__}. Expected dict, str, or PathLike.")
+        return dict(user_config)
+
+    def _get_config(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
+        config = self._get_user_config()
         config["FRAMEWORK"] = "optuna"
         config.update(trial.params)
         config["trial_number"] = trial.number
@@ -179,8 +189,7 @@ class SwanLabCallback:
         return {TrialState.PRUNED: "PRUNED", TrialState.FAIL: "FAIL"}.get(trial.state)
 
     def _init_decorated_run(self, trial: "optuna.trial.Trial") -> None:
-        user_config = self._init_kwargs.get("config")
-        config = dict(user_config) if isinstance(user_config, dict) else {}
+        config = self._get_user_config()
         config["FRAMEWORK"] = "optuna"
         config["trial_number"] = trial.number
         swanlab.init(
