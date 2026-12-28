@@ -240,7 +240,10 @@ class SwanLabCallback:
         update["trial_number"] = trial.number
         update["trial_state"] = "FAIL"
         run.config.update(update)
-        swanlab.finish(state="crashed", error=f"{type(exc).__name__}: {exc}")
+        if isinstance(exc, KeyboardInterrupt):
+            swanlab.finish(state="aborted", error="KeyboardInterrupt by user")
+        else:
+            swanlab.finish(state="crashed", error=f"{type(exc).__name__}: {exc}")
 
     def _finish_decorated_run(self, trial: "optuna.trial.FrozenTrial", metrics: Dict[str, Any]) -> None:
         run = swanlab.get_run()

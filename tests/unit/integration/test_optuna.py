@@ -709,6 +709,21 @@ class TestTrackInSwanlab:
         assert swanlab_mock.finished_errors == ["ValueError: boom"]
         assert swanlab_mock.active_run is None
 
+    def test_keyboard_interrupt_finishes_aborted(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["aborted"]
+        assert swanlab_mock.finished_errors == ["KeyboardInterrupt by user"]
+        assert swanlab_mock.active_run is None
+
     def test_stale_aborted_state_does_not_skip_next_study(self, swanlab_mock):
         cb = SwanLabCallback()
 
