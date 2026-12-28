@@ -50,6 +50,7 @@ class SwanLabMock:
         self.created_runs = []
         self.logged = []
         self.finished = []
+        self.finished_errors = []
         self.active_run = None
 
         monkeypatch.setattr(swanlab, "init", self._init)
@@ -67,8 +68,9 @@ class SwanLabMock:
     def log(self, data):
         self.logged.append(dict(data))
 
-    def _finish(self, state="success", **kwargs):
+    def _finish(self, state="success", error=None, **kwargs):
         self.finished.append(state)
+        self.finished_errors.append(error)
         self.active_run = None
 
     def start_user_run(self):
@@ -338,6 +340,7 @@ class TestTrialStates:
         assert kwargs["tags"] == ["FAIL"]
         assert swanlab_mock.logged == []
         assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.finished_errors == ["Optuna trial failed"]
 
     def test_mixed_study_does_not_crash(self, swanlab_mock):
         """成功 / pruned / failed 混合的 study 全部正常记录。"""
@@ -585,6 +588,7 @@ class TestTrackInSwanlab:
 
         assert len(swanlab_mock.init_kwargs) == 1
         assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.finished_errors == ["ValueError: boom"]
         assert swanlab_mock.logged == []
         assert swanlab_mock.active_run is None
         assert swanlab_mock.created_runs[0].config.data["trial_state"] == "FAIL"
@@ -602,6 +606,7 @@ class TestTrackInSwanlab:
 
         assert len(swanlab_mock.init_kwargs) == 1
         assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.finished_errors == ["ValueError: boom"]
         assert swanlab_mock.active_run is None
 
     def test_stale_aborted_state_does_not_skip_next_study(self, swanlab_mock):

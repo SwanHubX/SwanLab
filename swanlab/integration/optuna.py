@@ -84,8 +84,8 @@ class SwanLabCallback:
                     return func(trial)
                 except optuna.TrialPruned:
                     raise
-                except BaseException:
-                    self._abort_decorated_run(trial)
+                except BaseException as exc:
+                    self._abort_decorated_run(trial, exc)
                     raise
 
             return wrapper
@@ -126,7 +126,10 @@ class SwanLabCallback:
         )
         if metrics:
             swanlab.log(metrics)
-        swanlab.finish(state="crashed" if trial.state == TrialState.FAIL else "success")
+        if trial.state == TrialState.FAIL:
+            swanlab.finish(state="crashed", error="Optuna trial failed")
+        else:
+            swanlab.finish(state="success")
 
     # --- helpers ---
 
@@ -192,7 +195,7 @@ class SwanLabCallback:
         self._decorated_trial_key = (trial.study, trial.number)
         self._aborted_trial_key = None
 
-    def _abort_decorated_run(self, trial: "optuna.trial.Trial") -> None:
+    def _abort_decorated_run(self, trial: "optuna.trial.Trial", exc: BaseException) -> None:
         self._decorated_trial_key = None
         self._aborted_trial_key = (trial.study, trial.number)
         if not swanlab.has_run():
@@ -203,14 +206,17 @@ class SwanLabCallback:
         update["trial_number"] = trial.number
         update["trial_state"] = "FAIL"
         run.config.update(update)
-        swanlab.finish(state="crashed")
+        swanlab.finish(state="crashed", error=f"{type(exc).__name__}: {exc}")
 
     def _finish_decorated_run(self, trial: "optuna.trial.FrozenTrial", metrics: Dict[str, Any]) -> None:
         run = swanlab.get_run()
         run.config.update(self._get_trial_update(trial))
         if metrics:
             swanlab.log(metrics)
-        swanlab.finish(state="crashed" if trial.state == TrialState.FAIL else "success")
+        if trial.state == TrialState.FAIL:
+            swanlab.finish(state="crashed", error="Optuna trial failed")
+        else:
+            swanlab.finish(state="success")
 
     def _get_trial_update(self, trial: "optuna.trial.FrozenTrial") -> Dict[str, Any]:
         update: Dict[str, Any] = {"FRAMEWORK": "optuna"}
