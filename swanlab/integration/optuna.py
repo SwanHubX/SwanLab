@@ -24,12 +24,15 @@ study.optimize(
 from __future__ import annotations
 
 import functools
+import json
+import os
 import warnings
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import yaml
+
 import swanlab
-from swanlab.sdk.cmd.init import load_config
-from swanlab.sdk.internal.settings import create_settings
 
 try:
     import optuna
@@ -38,6 +41,41 @@ except ImportError as e:
     raise ImportError(
         "The Optuna integration requires the 'optuna' package. Please install it by running:\n    pip install optuna"
     ) from e
+
+
+def _load_config_file(config: Any) -> Dict[str, Any]:
+    """Load a config from a dict or JSON/YAML file path."""
+    if config is None:
+        return {}
+    if isinstance(config, dict):
+        return dict(config)
+    if not isinstance(config, (str, os.PathLike)):
+        raise ValueError(f"Invalid config type: {type(config).__name__}. Expected dict, str, or PathLike.")
+
+    path = Path(config)
+    if not path.exists():
+        raise FileNotFoundError(f"Config file not found: {path}")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            suffix = path.suffix.lower()
+            if suffix == ".json":
+                data = json.load(f)
+            elif suffix in (".yaml", ".yml"):
+                data = yaml.safe_load(f)
+            else:
+                content = f.read()
+                try:
+                    data = json.loads(content)
+                except json.JSONDecodeError:
+                    data = yaml.safe_load(content)
+    except Exception as e:
+        raise ValueError(f"Error parsing config file {path}: {e}") from e
+
+    if data is None:
+        return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"Config file must contain a mapping, got {type(data).__name__}.")
+    return dict(data)
 
 
 # ---------------------------------------------------------------------------
@@ -172,11 +210,7 @@ class SwanLabCallback:
     def _load_user_config(config: Any) -> Dict[str, Any]:
         if not config:
             return {}
-        if not isinstance(config, dict):
-            config = load_config(create_settings(), config)
-        if not isinstance(config, dict):
-            raise ValueError(f"Invalid config type: {type(config).__name__}. Expected dict, str, or PathLike.")
-        return dict(config)
+        return _load_config_file(config)
 
     def _get_user_config(self) -> Dict[str, Any]:
         return dict(self._user_config)

@@ -241,6 +241,28 @@ class TestDefaults:
 
         assert all(kwargs["config"]["user_key"] == 42 for kwargs in swanlab_mock.init_kwargs)
 
+    def test_empty_config_file_treated_as_empty_dict(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "empty.yaml"
+        config_file.write_text("", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert "x" in config
+        assert config["trial_number"] == 0
+
+    def test_non_mapping_config_file_raises(self, tmp_path):
+        config_file = tmp_path / "list.yaml"
+        config_file.write_text("- a\n- b\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="mapping"):
+            SwanLabCallback(config=str(config_file))
+
     def test_missing_config_file_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):
             SwanLabCallback(config=str(tmp_path / "missing.yaml"))
