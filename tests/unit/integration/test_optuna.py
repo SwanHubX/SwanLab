@@ -248,6 +248,31 @@ class TestDefaults:
         assert "x" in config
         assert config["trial_number"] == 0
 
+    @pytest.mark.parametrize(
+        "filename,content",
+        [
+            ("config.json", '{"user_key": 42}'),
+            ("config.txt", '{"user_key": 42}'),
+            ("config.txt", "user_key: 42\n"),
+            ("config", '{"user_key": 42}'),
+            ("config", "user_key: 42\n"),
+        ],
+    )
+    def test_config_file_formats_loaded(self, swanlab_mock, tmp_path, filename, content):
+        config_file = tmp_path / filename
+        config_file.write_text(content, encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert config["user_key"] == 42
+        assert config["trial_number"] == 0
+
     def test_config_file_loaded_once_and_cached(self, swanlab_mock, tmp_path):
         config_file = tmp_path / "config.yaml"
         config_file.write_text("user_key: 42\n", encoding="utf-8")
