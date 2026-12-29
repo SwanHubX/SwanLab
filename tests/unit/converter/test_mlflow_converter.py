@@ -69,10 +69,14 @@ def test_converts_only_requested_run_without_listing_pages(monkeypatch):
     client.search_runs.assert_not_called()
 
 
-def test_missing_requested_run_raises_value_error(monkeypatch):
+@pytest.mark.parametrize(
+    "error_code",
+    ["RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE", "INVALID_STATE"],
+)
+def test_missing_requested_run_raises_value_error(monkeypatch, error_code):
     client = MagicMock()
     client.get_experiment.return_value.experiment_id = "exp"
-    client.get_run.side_effect = _MlflowException(error_code="RESOURCE_DOES_NOT_EXIST")
+    client.get_run.side_effect = _MlflowException(error_code=error_code)
     _patch_mlflow(monkeypatch, client)
 
     with pytest.raises(ValueError, match='Could not find MLflow run with id "run-7"'):

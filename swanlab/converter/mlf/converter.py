@@ -39,12 +39,16 @@ class MLFlowConverter(BaseConverter):
             try:
                 run = client.get_run(run_id)
             except mlflow.exceptions.MlflowException as e:
-                if getattr(e, "error_code", None) not in ("RESOURCE_DOES_NOT_EXIST", "INVALID_PARAMETER_VALUE"):
+                if getattr(e, "error_code", None) not in (
+                    "RESOURCE_DOES_NOT_EXIST",
+                    "INVALID_PARAMETER_VALUE",
+                    "INVALID_STATE",
+                ):
                     raise
                 raise ValueError(
                     f'Could not find MLflow run with id "{run_id}" in experiment "{ex.name}"'
                 ) from e
-            if run is None or run.info.experiment_id != ex.experiment_id:
+            if run.info.experiment_id != ex.experiment_id:
                 raise ValueError(f'Could not find MLflow run with id "{run_id}" in experiment "{ex.name}"')
             runs = [run]
         else:
