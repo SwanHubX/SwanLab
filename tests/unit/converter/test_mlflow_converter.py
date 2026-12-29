@@ -1,5 +1,7 @@
 """Tests for the MLflow converter."""
 
+import importlib
+import types
 from unittest.mock import MagicMock
 
 import pytest
@@ -87,3 +89,43 @@ def test_unexpected_mlflow_error_propagates(monkeypatch):
     with pytest.raises(_MlflowException) as exc_info:
         MLFlowConverter(project="p").run(tracking_uri="uri", experiment="exp", run_id="run-7")
     assert exc_info.value is error
+
+
+def test_requested_run_from_other_experiment_raises_value_error(monkeypatch):
+    client = MagicMock()
+    client.get_experiment.return_value.experiment_id = "exp"
+    client.get_run.return_value = _make_run(7, experiment_id="other-exp")
+    _patch_mlflow(monkeypatch, client)
+
+    with pytest.raises(ValueError, match='Could not find MLflow run with id "run-7"'):
+        MLFlowConverter(project="p").run(tracking_uri="uri", experiment="exp", run_id="run-7")
+
+
+def test_vendor_lazy_loads_mlflow_exceptions(monkeypatch):
+    calls = []
+    mlflow_module = types.ModuleType("mlflow")
+    exceptions_module = types.ModuleType("mlflow.exceptions")
+    exceptions_module.MlflowException = _MlflowException
+    real_import_module = importlib.import_module
+
+    def fake_import_module(name, package=None):
+        calls.append(name)
+        if name == "mlflow":
+            return mlflow_module
+        if name == "mlflow.exceptions":
+            mlflow_module.exceptions = exceptions_module
+            return exceptions_module
+        return real_import_module(name, package)
+
+    monkeypatch.setattr(vendor.importlib, "import_module", fake_import_module)
+    had_mlflow = "mlflow" in vendor.__dict__
+    original = vendor.__dict__.pop("mlflow", None)
+    try:
+        mlflow = vendor.mlflow
+        assert mlflow is mlflow_module
+        assert mlflow.exceptions.MlflowException is _MlflowException
+        assert calls == ["mlflow", "mlflow.exceptions"]
+    finally:
+        vendor.__dict__.pop("mlflow", None)
+        if had_mlflow:
+            vendor.__dict__["mlflow"] = original
