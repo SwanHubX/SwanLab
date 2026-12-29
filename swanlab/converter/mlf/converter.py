@@ -24,15 +24,13 @@ class MLFlowConverter(BaseConverter):
     ) -> None:
         mlflow = vendor.mlflow
 
-        from mlflow.exceptions import MlflowException  # type: ignore
-
         import swanlab
 
         client = mlflow.MlflowClient(tracking_uri=tracking_uri)
 
         try:
             ex = client.get_experiment(experiment)
-        except MlflowException:
+        except mlflow.exceptions.MlflowException:
             ex = client.get_experiment_by_name(experiment)
         if not ex:
             raise ValueError(f'Could not find MLflow experiment with id or name "{experiment}"')

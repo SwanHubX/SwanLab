@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     import matplotlib
     import matplotlib.figure
     import mlflow
+    import mlflow.exceptions
     import mmengine
     import mmengine.config
     import mmengine.registry
@@ -166,6 +167,7 @@ _SUBMODULE_IMPORTS = {
     "fastcore": ["fastcore.basics"],
     "keras": ["keras.callbacks"],
     "lightning": ["lightning.pytorch", "lightning.pytorch.loggers", "lightning.pytorch.utilities"],
+    "mlflow": ["mlflow.exceptions"],
     "mmengine": ["mmengine.config", "mmengine.registry", "mmengine.visualization.vis_backend"],
     "transformers": ["transformers.trainer_callback"],
     "xgboost": ["xgboost.callback"],
