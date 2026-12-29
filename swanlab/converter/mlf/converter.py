@@ -35,20 +35,24 @@ class MLFlowConverter(BaseConverter):
         if not ex:
             raise ValueError(f'Could not find MLflow experiment with id or name "{experiment}"')
 
-        # search_runs returns one page at a time; follow the token to the last page.
-        runs = []
-        page_token = None
-        while True:
-            page = client.search_runs(ex.experiment_id, page_token=page_token)
-            runs.extend(page)
-            page_token = page.token
-            if not page_token:
-                break
-
         if run_id is not None:
-            runs = [r for r in runs if r.info.run_id == run_id]
-            if not runs:
+            try:
+                run = client.get_run(run_id)
+            except mlflow.exceptions.MlflowException:
+                run = None
+            if run is None or run.info.experiment_id != ex.experiment_id:
                 raise ValueError(f'Could not find MLflow run with id "{run_id}" in experiment "{ex.name}"')
+            runs = [run]
+        else:
+            # search_runs returns one page at a time; follow the token to the last page.
+            runs = []
+            page_token = None
+            while True:
+                page = client.search_runs(ex.experiment_id, page_token=page_token)
+                runs.extend(page)
+                page_token = page.token
+                if not page_token:
+                    break
 
         print(f'Experiment "{ex.name}" - {len(runs)} run(s) to convert.')
 
