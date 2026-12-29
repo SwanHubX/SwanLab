@@ -9,6 +9,7 @@
   - TrialStates             : pruned / failed trial 不崩溃，状态标记正确
   - TestTrialDuration       : 可选记录 Optuna trial 耗时
   - TestActiveRun           : 已有 active run 时记入且不误关
+  - TestTrackInSwanlab      : 装饰器实时记录与 per-trial run 生命周期
 """
 
 from datetime import datetime, timedelta
@@ -46,8 +47,10 @@ class SwanLabMock:
 
     def __init__(self, monkeypatch):
         self.init_kwargs = []
+        self.created_runs = []
         self.logged = []
         self.finished = []
+        self.finished_errors = []
         self.active_run = None
 
         monkeypatch.setattr(swanlab, "init", self._init)
@@ -59,13 +62,15 @@ class SwanLabMock:
     def _init(self, **kwargs):
         self.init_kwargs.append(kwargs)
         self.active_run = FakeRun()
+        self.created_runs.append(self.active_run)
         return self.active_run
 
     def log(self, data):
         self.logged.append(dict(data))
 
-    def _finish(self, state="success", **kwargs):
+    def _finish(self, state="success", error=None, **kwargs):
         self.finished.append(state)
+        self.finished_errors.append(error)
         self.active_run = None
 
     def start_user_run(self):
@@ -167,7 +172,7 @@ class TestDefaults:
 
         assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
 
-    def test_user_name_takes_precedence(self, swanlab_mock):
+    def test_user_name_gets_trial_suffix(self, swanlab_mock):
         cb = SwanLabCallback(name="fixed-name")
 
         def objective(trial):
@@ -175,7 +180,40 @@ class TestDefaults:
 
         run_study(cb, objective, n_trials=2)
 
-        assert all(kwargs["name"] == "fixed-name" for kwargs in swanlab_mock.init_kwargs)
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == [
+            "fixed-name-trial-0",
+            "fixed-name-trial-1",
+        ]
+
+    def test_none_name_falls_back_to_default(self, swanlab_mock):
+        cb = SwanLabCallback(name=None)
+
+        def objective(trial):
+            return trial.suggest_float("x", -10, 10)
+
+        run_study(cb, objective, n_trials=2)
+
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
+
+    def test_long_user_name_is_truncated_with_trial_suffix(self, swanlab_mock):
+        cb = SwanLabCallback(name="x" * 512)
+
+        def objective(trial):
+            return trial.suggest_float("x", -10, 10)
+
+        run_study(cb, objective, n_trials=2)
+
+        names = [kwargs["name"] for kwargs in swanlab_mock.init_kwargs]
+        assert all(len(name) == 512 for name in names)
+        assert names == ["x" * 504 + "-trial-0", "x" * 504 + "-trial-1"]
+
+    def test_max_run_name_length_matches_sdk_constraint(self):
+        from pydantic import TypeAdapter
+
+        from swanlab.integration.optuna import _MAX_RUN_NAME_LENGTH
+        from swanlab.sdk.internal.pkg.constraints import ExperimentName
+
+        assert TypeAdapter(ExperimentName).json_schema()["maxLength"] == _MAX_RUN_NAME_LENGTH
 
     def test_params_merged_into_config_user_config_kept(self, swanlab_mock):
         cb = SwanLabCallback(config={"user_key": 42})
@@ -192,6 +230,92 @@ class TestDefaults:
         assert config["user_key"] == 42
         assert "x" in config and "y" in config
         assert config["trial_number"] == 0
+
+    def test_config_file_path_loaded(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("user_key: 42\n", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert config["user_key"] == 42
+        assert "x" in config
+        assert config["trial_number"] == 0
+
+    @pytest.mark.parametrize(
+        "filename,content",
+        [
+            ("config.json", '{"user_key": 42}'),
+            ("config.txt", '{"user_key": 42}'),
+            ("config.txt", "user_key: 42\n"),
+            ("config", '{"user_key": 42}'),
+            ("config", "user_key: 42\n"),
+        ],
+    )
+    def test_config_file_formats_loaded(self, swanlab_mock, tmp_path, filename, content):
+        config_file = tmp_path / filename
+        config_file.write_text(content, encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert config["user_key"] == 42
+        assert config["trial_number"] == 0
+
+    def test_config_file_loaded_once_and_cached(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("user_key: 42\n", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+        config_file.write_text("user_key: 99\n", encoding="utf-8")
+
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=2)
+
+        assert all(kwargs["config"]["user_key"] == 42 for kwargs in swanlab_mock.init_kwargs)
+
+    def test_empty_config_file_treated_as_empty_dict(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "empty.yaml"
+        config_file.write_text("", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert "x" in config
+        assert config["trial_number"] == 0
+
+    @pytest.mark.parametrize("config", [[], (), 0])
+    def test_invalid_config_type_raises(self, config):
+        with pytest.raises(ValueError, match="Invalid config type"):
+            SwanLabCallback(config=config)
+
+    def test_non_mapping_config_file_raises(self, tmp_path):
+        config_file = tmp_path / "list.yaml"
+        config_file.write_text("- a\n- b\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="mapping"):
+            SwanLabCallback(config=str(config_file))
+
+    def test_missing_config_file_raises(self, tmp_path):
+        with pytest.raises(FileNotFoundError):
+            SwanLabCallback(config=str(tmp_path / "missing.yaml"))
 
     def test_user_tags_kept(self, swanlab_mock):
         cb = SwanLabCallback(tags=["baseline"])
@@ -332,6 +456,7 @@ class TestTrialStates:
         assert kwargs["tags"] == ["FAIL"]
         assert swanlab_mock.logged == []
         assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.finished_errors == ["Optuna trial failed"]
 
     def test_mixed_study_does_not_crash(self, swanlab_mock):
         """成功 / pruned / failed 混合的 study 全部正常记录。"""
@@ -458,3 +583,294 @@ class TestActiveRun:
         assert runs[0].config.updated[0]["trial_state"] == "PRUNED"
         # 正常 trial 不写 trial_state
         assert "trial_state" not in runs[1].config.updated[0]
+
+
+# ---------------------------------------------------------------------------
+# TestTrackInSwanlab
+# ---------------------------------------------------------------------------
+
+
+class TestTrackInSwanlab:
+    def test_logs_live_metrics_in_per_trial_run(self, swanlab_mock):
+        cb = SwanLabCallback(project="optuna-demo", mode="local", config={"user_key": 42}, tags=["baseline"])
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            assert swanlab.has_run()
+            x = trial.suggest_float("x", -10, 10)
+            swanlab_mock.log({"train_loss": x})
+            return x**2
+
+        run_study(cb, objective, n_trials=2, study_name="my-study")
+
+        assert len(swanlab_mock.init_kwargs) == 2
+        for number, kwargs in enumerate(swanlab_mock.init_kwargs):
+            assert kwargs["project"] == "optuna-demo"
+            assert kwargs["mode"] == "local"
+            assert kwargs["group"] == "my-study"
+            assert kwargs["name"] == f"trial-{number}"
+            assert kwargs["tags"] == ["baseline"]
+            assert kwargs["config"]["FRAMEWORK"] == "optuna"
+            assert kwargs["config"]["user_key"] == 42
+            assert kwargs["config"]["trial_number"] == number
+        assert swanlab_mock.finished == ["success", "success"]
+        assert [list(item) for item in swanlab_mock.logged] == [
+            ["train_loss"],
+            ["value"],
+            ["train_loss"],
+            ["value"],
+        ]
+        for run in swanlab_mock.created_runs:
+            assert "x" in run.config.data
+            assert "trial_state" not in run.config.data
+
+    def test_config_file_path_loaded_in_decorator(self, swanlab_mock, tmp_path):
+        config_file = tmp_path / "config.yaml"
+        config_file.write_text("user_key: 42\n", encoding="utf-8")
+        cb = SwanLabCallback(config=str(config_file))
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=1)
+
+        config = swanlab_mock.init_kwargs[0]["config"]
+        assert config["FRAMEWORK"] == "optuna"
+        assert config["user_key"] == 42
+        assert config["trial_number"] == 0
+        assert "x" not in config
+
+    def test_user_name_gets_trial_suffix(self, swanlab_mock):
+        cb = SwanLabCallback(name="fixed-name")
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=2)
+
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == [
+            "fixed-name-trial-0",
+            "fixed-name-trial-1",
+        ]
+
+    def test_none_name_falls_back_to_default(self, swanlab_mock):
+        cb = SwanLabCallback(name=None)
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 1.0
+
+        run_study(cb, objective, n_trials=2)
+
+        assert [kwargs["name"] for kwargs in swanlab_mock.init_kwargs] == ["trial-0", "trial-1"]
+
+    def test_decorates_bound_method(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        class Runner:
+            @cb.track_in_swanlab()
+            def objective(self, trial):
+                assert swanlab.has_run()
+                return 0.8
+
+        run_study(cb, Runner().objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.logged == [{"value": 0.8}]
+        assert swanlab_mock.finished == ["success"]
+
+    def test_decorates_objective_with_extra_args(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial, offset, scale=1.0):
+            return offset * scale
+
+        run_study(cb, lambda trial: objective(trial, 2.0, scale=3.0), n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.logged == [{"value": 6.0}]
+        assert swanlab_mock.finished == ["success"]
+
+    def test_user_finished_run_does_not_create_duplicate(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            swanlab.finish()
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["success"]
+        assert swanlab_mock.logged == []
+        assert swanlab_mock.active_run is None
+
+    def test_pruned_state_in_config(self, swanlab_mock):
+        cb = SwanLabCallback(tags=["baseline"])
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            trial.suggest_int("y", 1, 5)
+            raise optuna.TrialPruned()
+
+        run_study(cb, objective, n_trials=1)
+
+        run = swanlab_mock.created_runs[0]
+        assert swanlab_mock.init_kwargs[0]["tags"] == ["baseline"]
+        assert run.config.data["trial_state"] == "PRUNED"
+        assert run.config.data["y"] in range(1, 6)
+        assert swanlab_mock.finished == ["success"]
+        assert swanlab_mock.logged == []
+
+    def test_active_run_is_reused_and_left_open(self, swanlab_mock):
+        user_run = swanlab_mock.start_user_run()
+        cb = SwanLabCallback(project="should-not-be-used")
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            x = trial.suggest_float("x", -10, 10)
+            swanlab_mock.log({"train_loss": x})
+            return x
+
+        run_study(cb, objective, n_trials=1)
+
+        assert swanlab_mock.init_kwargs == []
+        assert swanlab_mock.finished == []
+        assert swanlab_mock.active_run is user_run
+        assert swanlab_mock.logged == [
+            {"train_loss": user_run.config.data["x"]},
+            {"value": user_run.config.data["x"]},
+        ]
+        assert user_run.config.data["FRAMEWORK"] == "optuna"
+
+    def test_caught_failed_trial_finishes_crashed_without_duplicate_run(self, swanlab_mock):
+        cb = SwanLabCallback(tags=["baseline"])
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            trial.suggest_float("x", -10, 10)
+            raise ValueError("boom")
+
+        run_study(cb, objective, n_trials=1, catch=(ValueError,))
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.finished_errors == ["ValueError: boom"]
+        assert swanlab_mock.logged == []
+        assert swanlab_mock.active_run is None
+        assert swanlab_mock.created_runs[0].config.data["trial_state"] == "FAIL"
+
+    def test_uncaught_exception_finishes_crashed_and_reraises(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            trial.suggest_float("x", -10, 10)
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["crashed"]
+        assert swanlab_mock.finished_errors == ["ValueError: boom"]
+        assert swanlab_mock.active_run is None
+
+    def test_keyboard_interrupt_finishes_aborted(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            raise KeyboardInterrupt()
+
+        with pytest.raises(KeyboardInterrupt):
+            run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert swanlab_mock.finished == ["aborted"]
+        assert swanlab_mock.finished_errors == ["KeyboardInterrupt by user"]
+        assert swanlab_mock.active_run is None
+
+    def test_stale_aborted_state_does_not_skip_next_study(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def failing(trial):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, failing, n_trials=1)
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            return 0.5
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 2
+        assert swanlab_mock.finished == ["crashed", "success"]
+        assert swanlab_mock.logged == [{"value": 0.5}]
+
+    def test_stale_aborted_state_does_not_skip_next_study_with_plain_objective(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def failing(trial):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, failing, n_trials=1)
+
+        def objective(trial):
+            return 0.5
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 2
+        assert swanlab_mock.finished == ["crashed", "success"]
+        assert swanlab_mock.logged == [{"value": 0.5}]
+
+    def test_stale_aborted_state_does_not_skip_active_run(self, swanlab_mock):
+        cb = SwanLabCallback()
+
+        @cb.track_in_swanlab()
+        def failing(trial):
+            raise ValueError("boom")
+
+        with pytest.raises(ValueError, match="boom"):
+            run_study(cb, failing, n_trials=1)
+
+        user_run = swanlab_mock.start_user_run()
+
+        def objective(trial):
+            return trial.suggest_float("x", -10, 10)
+
+        run_study(cb, objective, n_trials=1)
+
+        assert len(swanlab_mock.init_kwargs) == 1
+        assert user_run.config.data["trial_number"] == 0
+        assert user_run.config.data["FRAMEWORK"] == "optuna"
+        assert len(swanlab_mock.logged) == 1
+        assert "value" in swanlab_mock.logged[0]
+
+    def test_trial_duration_and_decorator(self, swanlab_mock):
+        cb = SwanLabCallback(log_trial_duration=True)
+
+        @cb.track_in_swanlab()
+        def objective(trial):
+            swanlab_mock.log({"train_loss": 0.5})
+            return 0.75
+
+        study = run_study(cb, objective, n_trials=1)
+
+        duration = study.trials[0].duration
+        assert duration is not None
+        assert swanlab_mock.logged[-1] == {
+            "value": 0.75,
+            "optuna/duration_seconds": duration.total_seconds(),
+        }
