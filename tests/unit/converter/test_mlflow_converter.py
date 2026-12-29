@@ -105,7 +105,7 @@ def test_vendor_lazy_loads_mlflow_exceptions(monkeypatch):
     calls = []
     mlflow_module = types.ModuleType("mlflow")
     exceptions_module = types.ModuleType("mlflow.exceptions")
-    exceptions_module.MlflowException = _MlflowException
+    setattr(exceptions_module, "MlflowException", _MlflowException)
     real_import_module = importlib.import_module
 
     def fake_import_module(name, package=None):
@@ -113,7 +113,7 @@ def test_vendor_lazy_loads_mlflow_exceptions(monkeypatch):
         if name == "mlflow":
             return mlflow_module
         if name == "mlflow.exceptions":
-            mlflow_module.exceptions = exceptions_module
+            setattr(mlflow_module, "exceptions", exceptions_module)
             return exceptions_module
         return real_import_module(name, package)
 
