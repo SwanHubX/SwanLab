@@ -103,6 +103,6 @@ class WandbConverter(BaseConverter):
                     swanlab_run.log(log_data, step=step)
 
             swanlab_run.finish()
-            print(f"  ✓ Finished converting run: {wb_run.name or wb_run.id}")
+            print(f"  Finished converting run: {wb_run.name or wb_run.id}")
 
         print(f"All {len(wb_runs)} W&B run(s) converted successfully.")
