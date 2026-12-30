@@ -385,6 +385,7 @@ SwanLab会对AI训练过程中所使用的**硬件信息**和**资源使用情�
 - [Ray](https://docs.swanlab.cn/guide_cloud/integration/integration-ray.html)
 - [Hydra](https://docs.swanlab.cn/guide_cloud/integration/integration-hydra.html)
 - [Omegaconf](https://docs.swanlab.cn/guide_cloud/integration/integration-omegaconf.html)
+- [Optuna](https://docs.swanlab.cn/guide_cloud/integration/integration-optuna.html)
 - [SpecForge](https://docs.swanlab.cn/guide_cloud/integration/integration-specforge.html)
 
 [更多集成](https://docs.swanlab.cn/guide_cloud/integration/integration-any-library.html)
