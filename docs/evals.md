@@ -4,6 +4,8 @@
 
 ## 独立评估
 
+用 `ev.log(data, count=None)` 记录已经算好的汇总指标，用 `ev.log_sample(data, *, sample_id, output=None, media=None, flush=False)` 记录一条样本。两者可以单独使用，也可以一起使用。
+
 下面记录两题，一题答对，准确率是 0.5。即使当前进程在训练，省略 `run` 和 `checkpoint` 时，这次评估只关联项目和数据集。
 
 ```python
@@ -11,8 +13,8 @@ import swanlab
 
 test = swanlab.Dataset("addition-test", path="hf://datasets/demo/addition", size=2)
 with swanlab.eval.init(name="加法测试", dataset=test) as ev:
-    ev.log({"accuracy": True}, sample_id="q1", output=4)
-    ev.log({"accuracy": False}, sample_id="q2", output=8, flush=True)
+    ev.log_sample({"accuracy": True}, sample_id="q1", output=4)
+    ev.log_sample({"accuracy": False}, sample_id="q2", output=8, flush=True)
 
 if ev.finish():
     print(ev.eval_id, ev.summary["accuracy"].value, ev.url)
@@ -33,21 +35,21 @@ with swanlab.eval.init(
     settings=settings,
 ) as ev:
     for i in range(50):
-        ev.log({"accuracy": True}, sample_id=str(i))
-    ev.report({"accuracy": 0.95}, count=1_000_000)
+        ev.log_sample({"accuracy": True}, sample_id=str(i))
+    ev.log({"accuracy": 0.95}, count=1_000_000)
 
 if ev.finish():
     print(ev.summary["accuracy"].value, ev.summary["accuracy"].reported)
 ```
 
-这里假设已经在外部算出全量准确率 0.95。只需要汇总时可直接调用 `report`。如果逐题调用一百万次 `log`，SDK 也会在明细达到上限后继续累计各指标的均值，无需自行计算平均数。
+这里假设已经在外部算出全量准确率 0.95。只需要汇总时可直接调用 `ev.log`，省去上面的循环。如果逐题调用一百万次 `ev.log_sample`，SDK 也会在明细达到上限后继续累计各指标的均值，无需自行计算平均数。
 
 - 明细默认保留最先收到的 1000 个样本。设置 `max_samples=0` 只发汇总，`None` 不限条数。也可用环境变量 `SWANLAB_EVAL_MAX_SAMPLES` 指定非负整数。上限按样本数计算，与指标数无关。限额无效时，评估初始化返回失败并给出提示，训练仍可正常运行。
-- 每次 `log` 使用唯一的字符串 `sample_id`，最多 64 个 UTF-8 字节。跨评估复用相同 ID 可对齐结果。SDK 只保存已接收明细的 ID 以防重复计数。达到上限后，后续纯统计样本的 ID 不再保存，重复提交这些样本会再次计数。无限制时，保存 ID 的内存随样本数增长。
-- 省略 `metrics` 时，按 `log` 和 `report` 首次出现的顺序登记指标，首项为主指标，最多 100 项。也可传 `metrics=["accuracy", "loss"]` 限定指标和顺序。每次可提交其中一部分。可选的 `rule="exact@v1"` 用于标识评分规则，未指定时仅并排查看结果。
+- 每次 `ev.log_sample` 使用唯一的字符串 `sample_id`，最多 64 个 UTF-8 字节。跨评估复用相同 ID 可对齐结果。SDK 只保存已接收明细的 ID 以防重复计数。达到上限后，后续纯统计样本的 ID 不再保存，重复提交这些样本会再次计数。无限制时，保存 ID 的内存随样本数增长。
+- 省略 `metrics` 时，按指标在 `ev.log` 和 `ev.log_sample` 中首次出现的顺序登记，首项为主指标，最多 100 项。也可传 `metrics=["accuracy", "loss"]` 限定指标和顺序。每次可提交其中一部分。可选的 `rule="exact@v1"` 用于标识评分规则，未指定时仅并排查看结果。
 - 数值用于求均值，布尔值还记录答对或答错。可用 `swanlab.eval.Score(0.8, reason="部分命中")` 加入说明，或用 `swanlab.eval.Score(None, judged="failed")` 标记评分失败。每个指标至少需一个有效数值或显式汇总。
-- `report(data, count=None)` 逐指标覆盖自动均值，重复调用保留最后一次有效值。可选的 `count` 表示实际评估数量，省略时不猜测。也可用 `swanlab.eval.Aggregate(0.95, reported=1_000_000)` 为不同指标分别指定计数。
-- `log` 返回 `True` 表示接收成功。逐题数据自动分批，每批最多 100 个样本与指标组合，约 512 KiB。`flush=True` 立即发送待发明细。可用 `media={"output": ["example.png"]}` 显式上传附件，支持 `input`、`output`、`reason` 三个位置。达到明细上限后不再读取附件。
+- `ev.log` 逐指标覆盖自动均值，重复调用保留最后一次有效值。可选的 `count` 表示实际评估数量，省略时不猜测。也可用 `swanlab.eval.Aggregate(0.95, reported=1_000_000)` 为不同指标分别指定计数。
+- `ev.log_sample` 每次接收一条样本，SDK 自动分批发送，每批最多 100 个样本与指标组合，约 512 KiB。`flush=True` 立即发送待发明细。可用 `media={"output": ["example.png"]}` 显式上传附件，支持 `input`、`output`、`reason` 三个位置。达到明细上限后不再读取附件。
 - 正常退出 `with` 或调用 `finish()` 时，SDK 发送剩余明细和最终汇总，然后确认完成状态。重复调用只返回原来的结果。
 
 ## 训练期间登记资源
@@ -67,8 +69,8 @@ with swanlab.init(project=os.environ["SWANLAB_PROJ_NAME"], mode="online") as run
         if swanlab.link(run, outputs=[main, ema]):
             print(main.id, main.run_id, ema.id)
             with swanlab.eval.init(checkpoint=main, dataset=test, rule="exact@v1") as ev:
-                ev.log({"accuracy": True}, sample_id="q1")
-                ev.log({"accuracy": step == 20}, sample_id="q2")
+                ev.log_sample({"accuracy": True}, sample_id="q1")
+                ev.log_sample({"accuracy": step == 20}, sample_id="q2")
             print(ev.status, ev.dataset_cuid, ev.checkpoint_id)
 ```
 
@@ -90,7 +92,7 @@ import swanlab
 data = swanlab.Dataset(id=os.environ["DATASET_CUID"])
 weight = swanlab.Checkpoint(id=os.environ["CHECKPOINT_ID"])
 with swanlab.eval.init(dataset=data, checkpoint=weight) as ev:
-    ev.report({"accuracy": 1.0}, count=2)
+    ev.log({"accuracy": 1.0}, count=2)
 
 with swanlab.eval.Client(
     workspace=os.environ["SWANLAB_WORKSPACE"],
@@ -116,6 +118,6 @@ with swanlab.eval.Client(
 
 ## 处理失败
 
-主动查询失败会抛出异常，便于区分读取失败和空结果。上报操作同步执行，调用方会等待响应或超时。参数错误、认证和网络故障会产生脱敏提示，训练和推理可继续。资源声明或评估初始化失败时可查看 `.error`，初始化失败仍可进入 `with`。无效的 `log` 或 `report` 返回 `False`，增加 `ev.dropped`，具体提示见 `ev.last_warning`。业务代码在 `with` 内抛出的异常和中断原样传出。
+主动查询失败会抛出异常，便于区分读取失败和空结果。上报操作同步执行，调用方会等待响应或超时。参数错误、认证和网络故障会产生脱敏提示，训练和推理可继续。资源声明或评估初始化失败时可查看 `.error`，初始化失败仍可进入 `with`。`ev.log` 和 `ev.log_sample` 返回 `True` 表示 SDK 已接收数据。评估运行期间传入无效参数时，方法返回 `False` 并增加 `ev.dropped`，具体提示见 `ev.last_warning`。业务代码在 `with` 内抛出的异常和中断原样传出。
 
 每次 `init` 创建新评估，同一请求的自动重试复用 ID 和数据。完成请求回执丢失时，SDK 会回查状态。若回查也失败，本地可能显示 `FAILED`，远端已是 `FINISHED`。此时请保留 `ev.eval_id` 回查，SDK 不会发送相反的状态。

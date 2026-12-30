@@ -75,7 +75,7 @@ def test_argument_binding_and_diagnostics(monkeypatch, caplog, eval_warnings):
     assert not sdk.link(bad="avoid-echo")
     for _ in range(2):
         with sdk.eval.init(bad="avoid-echo") as failed:
-            assert not failed.log() and not failed.report(None)
+            assert not failed.log_sample() and not failed.log(None)
         assert failed.status == "FAILED" and failed.error and not failed.finish()
         assert "avoid-echo" not in caplog.text + failed.error + "".join(eval_warnings)
     assert "".join(eval_warnings).count("SwanLab init failed") == 1
@@ -112,7 +112,7 @@ def test_invalid_options_return_failed_evaluation(options, monkeypatch):
     monkeypatch.setattr(requests.Session, "request", send)
     defaults = dict(project="demo", workspace="org", dataset=swanlab.Dataset("d"), metrics=["acc"], rule="r@v1")
     with swanlab.eval.init(**{**defaults, **options}) as ev:
-        assert not ev.log({"acc": 0}, sample_id="q")
+        assert not ev.log_sample({"acc": 0}, sample_id="q")
     assert ev.status == "FAILED" and ev.error
 
     send.assert_not_called()
@@ -177,7 +177,7 @@ def test_invalid_eval_limit_does_not_block_training(monkeypatch, caplog, invalid
     with swanlab.init(project="review", mode="disabled") as run:
         run.log({"loss": 1.0})
         with swanlab.eval.init(project="review", workspace="team", dataset=swanlab.Dataset("d")) as ev:
-            assert not ev.log({"ok": True}, sample_id="0")
+            assert not ev.log_sample({"ok": True}, sample_id="0")
         assert ev.status == "FAILED" and ev.error and "max_samples" in ev.error
         assert invalid not in ev.error
         assert "oops" not in caplog.text

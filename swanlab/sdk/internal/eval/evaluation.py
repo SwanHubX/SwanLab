@@ -31,8 +31,11 @@ def _record(method: F) -> F:
             try:
                 return method(ev, *args, **kwargs)
             except Exception as exc:
-                ev.last_warning = warn(method.__name__, exc)
-                if method.__name__ in ("log", "report"):
+                error = exc
+                if method.__name__ == "log" and "sample_id" in kwargs:
+                    error = Invalid("Use log_sample() to record a sample with sample_id.")
+                ev.last_warning = warn(method.__name__, error)
+                if method.__name__ in ("log", "log_sample"):
                     ev.dropped += 1
                 return False
 
@@ -134,8 +137,8 @@ class Evaluation:
             self._metrics.update((name, Metric()) for name in added)
 
     @_record
-    def log(self, data: Mapping, *, sample_id: str, output=None, media=None, flush: bool = False) -> bool:
-        """Count a sample and queue its details if within the limit. Use a unique ID per call."""
+    def log_sample(self, data: Mapping, *, sample_id: str, output=None, media=None, flush: bool = False) -> bool:
+        """Record scores for one sample and queue its details up to the limit. Use a unique ID per call."""
         key = sample_key(sample_id)
         check(key not in self._ids, "Sample already counted in the mean.")
         check(isinstance(flush, bool), "flush must be a boolean.")
@@ -158,18 +161,18 @@ class Evaluation:
             for name, score in values.items():
                 self._metrics[name].add(score)
         except Exception as exc:
-            return self._fail("log", exc)
+            return self._fail("log_sample", exc)
         return True
 
     @_record
-    def report(self, data: Mapping, count: int | None = None) -> bool:
-        """Set final values for any subset of metrics. The last explicit value wins."""
+    def log(self, data: Mapping, count: int | None = None) -> bool:
+        """Set summary metrics for finish(). The last explicit value overrides the sample mean."""
         added = self._new_metrics(data)
         updates = {name: Aggregate.parse(value, count) for name, value in data.items()}
         try:
             self._register(added)
         except Exception as exc:
-            return self._fail("report", exc)
+            return self._fail("log", exc)
         for name, value in updates.items():
             self._metrics[name].reported = value
         return True
@@ -180,7 +183,7 @@ class Evaluation:
         if self.status != "RUNNING":
             return self.status == "FINISHED"
         try:
-            check(self._metrics, "Call log() or report() before finishing.")
+            check(self._metrics, "Call log() or log_sample() before finishing.")
             self.summary = {name: metric.result() for name, metric in self._metrics.items()}
             if self._writer:
                 self._writer.finish(self.summary)

@@ -185,8 +185,8 @@ def test_independent_evaluations_and_post_training_replay(service, run, tmp_path
     body = service.bodies("evals")[0]
     assert body["checkpointId"] == "w" and "checkpoint" not in body
     training.reset()
-    assert first.log({"ok": True}, sample_id="q", output=7)
-    assert second.log({"ok": False}, sample_id="q") and second.finish()
+    assert first.log_sample({"ok": True}, sample_id="q", output=7)
+    assert second.log_sample({"ok": False}, sample_id="q") and second.finish()
     assert first.status == "RUNNING" and first.finish()
     assert {c.headers["cookie"] for c in service.requests["status"]} == {"sid=independent-2", "sid=independent-3"}
     with swanlab.eval.Client(**ACCESS) as reader:
@@ -200,7 +200,7 @@ def test_independent_evaluations_and_post_training_replay(service, run, tmp_path
             rule="check@v1",
         ) as replay:
             assert replay.step == 4 and replay.run_id == "experiment" and replay.eval_id != first.eval_id
-            assert replay.report({"ok": 0.2})
+            assert replay.log({"ok": 0.2})
         assert replay.finish() and replay.eval_id
         replay_body = service.bodies("evals")[-1]
         assert replay_body["checkpointId"] == "w" and "runId" not in replay_body and "step" not in replay_body
@@ -216,7 +216,7 @@ def test_independent_evaluations_and_post_training_replay(service, run, tmp_path
 def test_retries_identical_body_and_id(service):
     service.lose.update(["evals", "samples", "aggregate"])
     with swanlab.eval.init(**START) as ev:
-        assert ev.log({"ok": True}, sample_id="one")
+        assert ev.log_sample({"ok": True}, sample_id="one")
     assert ev.finish() and not service.lose
     for endpoint in ("evals", "samples", "aggregate"):
         one, two = service.requests[endpoint]
@@ -247,7 +247,7 @@ def test_wrong_create_ack_never_receives_writes(service, field, wrong):
 @pytest.mark.parametrize("can_confirm", [False, True])
 def test_unacknowledged_terminal_write_is_not_reversed(service, monkeypatch, can_confirm):
     ev = swanlab.eval.init(**START)
-    assert ev.log({"ok": True}, sample_id="one")
+    assert ev.log_sample({"ok": True}, sample_id="one")
     original = service.handle
 
     def lose_response(request):
@@ -267,11 +267,11 @@ def test_unacknowledged_terminal_write_is_not_reversed(service, monkeypatch, can
 
 
 @pytest.mark.parametrize("explicit_flush", [False, True])
-def test_report_overwrites_are_independent_of_batch_boundaries(service, explicit_flush):
+def test_log_overwrites_are_independent_of_batch_boundaries(service, explicit_flush):
     with swanlab.eval.init(**START) as ev:
         for pred in [0, 1]:
-            assert ev.log({"ok": pred}, sample_id=str(pred), flush=explicit_flush)
-            assert ev.report({"ok": pred}, count=1_000_000)
+            assert ev.log_sample({"ok": pred}, sample_id=str(pred), flush=explicit_flush)
+            assert ev.log({"ok": pred}, count=1_000_000)
         assert len(service.requests["samples"]) == (2 if explicit_flush else 0)
         assert not service.requests["aggregate"]
     assert ev.finish()
@@ -284,7 +284,7 @@ def test_bound_batches(service, width):
     scores = {f"m{i}": 1 for i in range(width)}
     with swanlab.eval.init(**dict(START, metrics=list(scores))) as ev:
         for i in range(201 // width + 1):
-            assert ev.log(scores, sample_id=str(i), output="字" * 1365)
+            assert ev.log_sample(scores, sample_id=str(i), output="字" * 1365)
     assert ev.finish()
     assert all(len(req.body) <= 512 * 1024 for req in service.requests["samples"])
     batches = [b["samples"] for b in service.bodies("samples")]
@@ -306,7 +306,7 @@ def test_user_exceptions_survive_context_cleanup(service, exc):
 def test_partial_ack_fails_one_evaluation(service):
     service.short = True
     ev = swanlab.eval.init(**START)
-    assert not ev.log({"ok": 0}, sample_id="sample", flush=True)
+    assert not ev.log_sample({"ok": 0}, sample_id="sample", flush=True)
     assert not ev.finish() and ev.error
     assert service.bodies("status") == [{"status": "FAILED"}] and not service.requests["aggregate"]
 
@@ -319,7 +319,7 @@ def test_dataset_upsert_and_project_queries(service):
         for paths in (DATA.paths, None, []):
             data = swanlab.Dataset("demo", paths, size=6)
             with swanlab.eval.init(**dict(START, dataset=data), name="independent") as ev:
-                assert ev.log({"ok": True}, sample_id="1")
+                assert ev.log_sample({"ok": True}, sample_id="1")
             body = service.bodies("evals")[-1]
             assert body["datasetName"] == "demo" and body["targetSamples"] == 6
             assert ("datasetPaths" in body) == (paths is not None)
@@ -330,7 +330,7 @@ def test_dataset_upsert_and_project_queries(service):
             assert ev.eval_id and api.evaluation(ev.eval_id).name == "independent"
             assert api.evaluation(ev.eval_id).dataset_paths == saved.paths
         with swanlab.eval.init(**dict(START, dataset=swanlab.Dataset(id="data"))) as by_id:
-            assert by_id.report({"ok": True})
+            assert by_id.log({"ok": True})
         body = service.bodies("evals")[-1]
         assert body["datasetCuid"] == "data" and "datasetName" not in body and "datasetPaths" not in body
         assert api.dataset("data").evaluations().total == 4
@@ -340,7 +340,7 @@ def test_media_upload_has_its_own_session_and_one_reference_per_sample(service, 
     image = tmp_path / "test.png"
     image.write_bytes(b"\x89PNG\r\n\x1a\nextra")
     with swanlab.eval.init(**dict(START, metrics=["ok", "loss"])) as ev:
-        assert ev.log(
+        assert ev.log_sample(
             {"ok": False, "loss": swanlab.eval.Score(0.7, reason="low confidence")},
             sample_id="q",
             output="",
@@ -365,7 +365,7 @@ def test_credentials_never_cross_hosts(service, run, monkeypatch):
         assert not swanlab.eval.init(checkpoint=model, **{**OPTIONS, **overrides}).finish()
     assert [req.url for req in service.requests["api_key"]] == [HOST + "/api/login/api_key"]
     with swanlab.eval.init(**OPTIONS, **CONNECTION, checkpoint=model) as ev:
-        assert ev.log({"ok": True}, sample_id="x")
+        assert ev.log_sample({"ok": True}, sample_id="x")
     assert ev.finish()
 
 
@@ -440,15 +440,15 @@ def test_environment_key_without_host_stays_on_default_origin(monkeypatch, servi
     assert not service.requests["api_key"]
 
     with swanlab.eval.init(**dict(args, settings={"api_host": "https://api.swanlab.cn:443/api"})) as public:
-        assert public.log({"ok": True}, sample_id="a")
+        assert public.log_sample({"ok": True}, sample_id="a")
     assert public.finish()
     monkeypatch.setenv("SWANLAB_API_HOST", HOST + "/api/")
     with swanlab.eval.init(**args) as private:
-        assert private.log({"ok": True}, sample_id="a")
+        assert private.log_sample({"ok": True}, sample_id="a")
     assert private.finish()
     monkeypatch.delenv("SWANLAB_API_HOST")
     with swanlab.eval.init(**START) as explicit:
-        assert explicit.log({"ok": True}, sample_id="a")
+        assert explicit.log_sample({"ok": True}, sample_id="a")
     assert explicit.finish()
     assert [req.url for req in service.requests["api_key"]] == [
         "https://api.swanlab.cn/api/login/api_key",
@@ -485,7 +485,7 @@ def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(
     with swanlab.eval.init(run=run, step=1, **OPTIONS) as ev:
         assert not swanlab.link(run, outputs=[weight])
         assert weight.id is None and weight.run_id is None and run.config == {"lr": 1}
-        assert ev.log({"ok": True}, sample_id="q")
+        assert ev.log_sample({"ok": True}, sample_id="q")
     assert len(writes) == (2 if status == 503 else 1)
     assert ev.finish() and len(eval_warnings) == 1 and "SwanLab link failed" in eval_warnings[0]
     assert "private" not in eval_warnings[0] + caplog.text
@@ -494,7 +494,7 @@ def test_rejected_link_never_falls_back_to_config_or_interrupts_evaluation(
 def test_standalone_evaluation_and_run_without_step_are_distinct(service, run):
     service.lose.add("evals")
     with swanlab.eval.init(**PROJECT, **OPTIONS) as standalone:
-        assert standalone.log({"ok": True}, sample_id="q", output="ok")
+        assert standalone.log_sample({"ok": True}, sample_id="q", output="ok")
     assert standalone.finish() and standalone.eval_id
     assert standalone.run_id is standalone.run_name is standalone.checkpoint_id is standalone.step is None
     one, retry = service.bodies("evals")
@@ -502,7 +502,7 @@ def test_standalone_evaluation_and_run_without_step_are_distinct(service, run):
     assert not service.requests["lineage"] and run.config == {"lr": 1}
 
     with swanlab.eval.init(run=run, **OPTIONS) as linked:
-        assert linked.log({"ok": False}, sample_id="q")
+        assert linked.log_sample({"ok": False}, sample_id="q")
     assert linked.finish() and linked.run_id == "experiment" and linked.step is None
     assert "step" not in service.bodies("evals")[-1]
 
@@ -521,7 +521,7 @@ def test_standalone_evaluation_and_run_without_step_are_distinct(service, run):
 @pytest.mark.parametrize("args", [dict(step=0), dict(checkpoint=swanlab.Checkpoint("new", step=0))])
 def test_orphan_step_or_new_checkpoint_is_not_a_standalone_evaluation(service, args):
     with swanlab.eval.init(**CONNECTION, **OPTIONS, **args) as ev:
-        assert not ev.log({"ok": True}, sample_id="x")
+        assert not ev.log_sample({"ok": True}, sample_id="x")
     assert ev.error and not ev.finish() and not service.requests
 
 
@@ -537,7 +537,7 @@ def test_checkpoint_only_requires_resolved_source_and_step(service):
     service.weights["w"] = dict(checkpointId="w", runId="experiment", step=0)
     with swanlab.eval.init(**CONNECTION, **OPTIONS, checkpoint=swanlab.Checkpoint(id="w")) as ev:
         assert ev.run_id == "experiment" and ev.step == 0
-        assert ev.log({"ok": True}, sample_id="x")
+        assert ev.log_sample({"ok": True}, sample_id="x")
     assert ev.finish() and not service.requests["w"]
     for missing in ("runId", "step"):
         service.override = {missing: None}
@@ -550,18 +550,18 @@ def test_dynamic_metrics_are_registered_once_in_order_before_publication(service
     with swanlab.eval.init(**CONNECTION, name="Math · first", dataset=DATA) as ev:
         assert ev.eval_id and ev.dataset_cuid == "data"
         assert not ev.metrics and ev.name == "Math · first"
-        assert not ev.log({"bad": float("inf")}, sample_id="0")
-        assert not ev.report({"bad": 1, "other": float("nan")})
+        assert not ev.log_sample({"bad": float("inf")}, sample_id="0")
+        assert not ev.log({"bad": 1, "other": float("nan")})
         assert not service.requests[ev.eval_id]
         service.lose.add(ev.eval_id)
-        assert ev.log({"accuracy": True, "loss": 0.6}, sample_id="0", flush=True)
-        assert ev.log({"loss": 0.4}, sample_id="1")
-        assert ev.report({"f1": 0.88, "accuracy": 0.91}, count=1_000_000)
-        assert ev.report({"accuracy": 0.95}, count=1_000_000)
+        assert ev.log_sample({"accuracy": True, "loss": 0.6}, sample_id="0", flush=True)
+        assert ev.log_sample({"loss": 0.4}, sample_id="1")
+        assert ev.log({"f1": 0.88, "accuracy": 0.91}, count=1_000_000)
+        assert ev.log({"accuracy": 0.95}, count=1_000_000)
         assert ev.metrics == ("accuracy", "loss", "f1")
         assert not service.requests["aggregate"]
-        assert not ev.report({"f1": 0, "new": 1}, count=-1)
-        assert ev.log({"accuracy": True}, sample_id="2")
+        assert not ev.log({"f1": 0, "new": 1}, count=-1)
+        assert ev.log_sample({"accuracy": True}, sample_id="2")
     assert ev.finish() and ev.dropped == 3 and not service.lose
     assert list(ev.summary) == ["accuracy", "loss", "f1"]
     assert ev.summary["accuracy"] == swanlab.eval.Aggregate(0.95, reported=1_000_000)
@@ -586,7 +586,7 @@ def test_only_details_are_capped_and_excess_samples_are_streamed(service, limit,
     settings = swanlab.Settings(api_host=HOST, api_key="test-key", **config)
     with swanlab.eval.init(**dict(START, settings=settings, metrics=["ok", "loss"])) as ev:
         for index in range(1005):
-            assert ev.log({"ok": index < 3, "loss": index}, sample_id=str(index))
+            assert ev.log_sample({"ok": index < 3, "loss": index}, sample_id=str(index))
         assert len(ev._ids) == expected
         assert not ev.dropped
     assert ev.finish() and not ev._ids
@@ -598,16 +598,16 @@ def test_only_details_are_capped_and_excess_samples_are_streamed(service, limit,
     assert {row["sampleId"] for row in details} == {str(i) for i in range(expected)}
 
 
-def test_report_by_itself_with_settings_and_global_defaults(service, monkeypatch):
+def test_log_by_itself_with_settings_and_global_defaults(service, monkeypatch):
     monkeypatch.setenv("SWANLAB_WORKSPACE", "org")
     monkeypatch.setenv("SWANLAB_API_HOST", HOST)
     monkeypatch.setenv("SWANLAB_API_KEY", "test-key")
     swanlab.merge_settings({"project": {"name": "demo"}, "eval": {"max_samples": 0}})
     with swanlab.eval.init(dataset=DATA) as ev:
-        assert ev.report({"b": 0, "a": swanlab.eval.Aggregate(0.1, reported=10)})
-        assert not ev.report({"a": 0, "b": float("nan")})
-        assert ev.report({"a": 0.9}, count=0)
-        assert ev.log({"a": True}, sample_id="0", media={"input": "not-read.png"})
+        assert ev.log({"b": 0, "a": swanlab.eval.Aggregate(0.1, reported=10)})
+        assert not ev.log({"a": 0, "b": float("nan")})
+        assert ev.log({"a": 0.9}, count=0)
+        assert ev.log_sample({"a": True}, sample_id="0", media={"input": "not-read.png"})
         assert not service.requests["aggregate"]
     assert ev.finish() and list(ev.summary) == ["b", "a"]
     assert ev.summary == {"a": swanlab.eval.Aggregate(0.9, reported=0), "b": swanlab.eval.Aggregate(0)}
@@ -618,25 +618,25 @@ def test_report_by_itself_with_settings_and_global_defaults(service, monkeypatch
 def test_sample_rejections_are_recoverable_and_do_not_corrupt_streaming_means(service):
     with swanlab.eval.init(**dict(START, metrics=["ok", "large"])) as ev:
         values = {"ok": True, "large": sys.float_info.max}
-        assert not ev.log(values, sample_id="\0")
-        assert not ev.log(values, sample_id="测" * 22)
-        assert not ev.log({"undeclared": 1}, sample_id="a")
-        assert not ev.log(dict(values, large=float("inf")), sample_id="a")
-        assert ev.log(values, sample_id="a", flush=True)
-        assert not ev.log(values, sample_id="a")
-        assert ev.log(dict(values, ok=False), sample_id="b")
+        assert not ev.log_sample(values, sample_id="\0")
+        assert not ev.log_sample(values, sample_id="测" * 22)
+        assert not ev.log_sample({"undeclared": 1}, sample_id="a")
+        assert not ev.log_sample(dict(values, large=float("inf")), sample_id="a")
+        assert ev.log_sample(values, sample_id="a", flush=True)
+        assert not ev.log_sample(values, sample_id="a")
+        assert ev.log_sample(dict(values, ok=False), sample_id="b")
     assert ev.finish() and ev.dropped == 5 and ev.last_warning
     assert ev.summary["ok"].value == 0.5 and ev.summary["ok"].correct == ev.summary["ok"].incorrect == 1
     assert ev.summary["large"].value == sys.float_info.max and ev.summary["large"].unjudged == 2
-    assert not ev.log(values, sample_id="c")
+    assert not ev.log_sample(values, sample_id="c")
 
 
 def test_empty_or_missing_metric_fails_only_the_evaluation(service):
     with swanlab.eval.init(**CONNECTION, dataset=DATA) as empty:
-        assert not empty.report({})
+        assert not empty.log({})
     assert empty.error and not empty.finish()
     with swanlab.eval.init(**dict(START, metrics=["ok", "missing"])) as incomplete:
-        assert incomplete.report({"ok": 1})
+        assert incomplete.log({"ok": 1})
     assert incomplete.error and not incomplete.finish()
     assert not service.requests["aggregate"]
     assert service.bodies("status") == [dict(status="FAILED")] * 2
@@ -645,10 +645,23 @@ def test_empty_or_missing_metric_fails_only_the_evaluation(service):
 def test_metric_registration_failure_never_writes_unregistered_values(service):
     with swanlab.eval.init(**CONNECTION, dataset=DATA) as ev:
         service.offline.add(ev.eval_id)
-        assert not ev.log({"ok": True}, sample_id="a", flush=True)
+        assert not ev.log_sample({"ok": True}, sample_id="a", flush=True)
     assert not ev.finish() and ev.error and "private" not in ev.error
     assert not service.requests["samples"] and not service.requests["aggregate"]
     assert service.bodies("status") == [{"status": "FAILED"}]
+
+
+def test_log_rejects_sample_id_without_overwriting_the_summary(service, eval_warnings):
+    with swanlab.eval.init(**START) as evaluation:
+        ev: Any = evaluation
+        assert ev.log({"ok": 0.75}, count=100)
+        assert not ev.log({"ok": False}, sample_id="private-id")
+        assert ev.dropped == 1 and ev.last_warning == eval_warnings[-1]
+        assert "log_sample()" in ev.last_warning and "private-id" not in ev.last_warning
+        assert not service.requests["samples"] and not service.requests["aggregate"]
+        assert ev.log_sample({"ok": True}, sample_id="private-id", flush=True)
+        assert len(service.requests["samples"]) == 1
+    assert ev.finish() and ev.summary == {"ok": swanlab.eval.Aggregate(0.75, reported=100)}
 
 
 def test_binding_errors_on_running_eval_do_not_interrupt_reporting(service, monkeypatch, eval_warnings):
@@ -656,10 +669,10 @@ def test_binding_errors_on_running_eval_do_not_interrupt_reporting(service, monk
     monkeypatch.setattr(console, "warning", failing_console)
     with swanlab.eval.init(**START) as evaluation:
         ev: Any = evaluation
-        assert not ev.log() and not ev.finish(force=True)
+        assert not ev.log_sample() and not ev.finish(force=True)
         assert ev.dropped == 1 and ev.last_warning
-        assert not ev.report() and ev.dropped == 2
-        assert ev.log({"ok": True}, sample_id="x")
+        assert not ev.log() and ev.dropped == 2
+        assert ev.log_sample({"ok": True}, sample_id="x")
     assert ev.finish() and ev.dropped == 2
     assert failing_console.call_count == 3
 
@@ -667,7 +680,7 @@ def test_binding_errors_on_running_eval_do_not_interrupt_reporting(service, monk
 def test_checkpoint_paths_and_step_identity(service):
     weight = swanlab.Checkpoint("model", 1, ["s3://weights/a", "s3://weights/b"])
     with swanlab.eval.init(**START, checkpoint=weight) as ev:
-        assert ev.report({"ok": 1})
+        assert ev.log({"ok": 1})
     assert ev.finish()
     assert service.bodies("evals")[0]["checkpoint"] == dict(name="model", step=1, paths=weight.paths)
     invalid = swanlab.eval.init(**dict(START, step=2), checkpoint=weight)
@@ -678,7 +691,7 @@ def test_checkpoint_paths_and_step_identity(service):
 def test_optional_rule_response(service, missing_rule):
     service.override["scoringRuleRef"] = missing_rule
     with swanlab.eval.init(**CONNECTION, dataset=DATA) as ev:
-        assert ev.report({"loss": 1.0}, count=3)
+        assert ev.log({"loss": 1.0}, count=3)
     assert ev.finish() and "scoringRuleRef" not in service.bodies("evals")[0]
 
 
@@ -690,9 +703,9 @@ def test_explicit_host_is_distinct_from_the_default_during_private_training(serv
         assert ev.error and not ev.finish()
     assert not service.requests
     with swanlab.eval.init(**PROJECT, **OPTIONS) as private:
-        assert private.report({"ok": True})
+        assert private.log({"ok": True})
     with swanlab.eval.init(**PROJECT, **OPTIONS, settings={"api_host": public, "api_key": "test-key"}) as explicit:
-        assert explicit.report({"ok": False})
+        assert explicit.log({"ok": False})
     assert private.finish() and explicit.finish()
     assert [req.url for req in service.requests["api_key"]] == [
         HOST + "/api/login/api_key",
@@ -705,7 +718,7 @@ def test_environment_hosts_accept_the_same_defaults_as_settings(service, monkeyp
     monkeypatch.setenv("SWANLAB_WEB_HOST", "web.example.invalid")
     monkeypatch.setenv("SWANLAB_API_KEY", "test-key")
     with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
-        assert ev.report({"ok": 1})
+        assert ev.log({"ok": 1})
     assert ev.finish() and ev.url and ev.url.startswith("https://web.example.invalid/")
     with swanlab.eval.Client(**PROJECT) as api:
         assert api.project_id == "project"
@@ -716,7 +729,7 @@ def test_global_key_stays_with_the_original_default_when_environment_changes(ser
     swanlab.merge_settings({"api_key": "test-key"})
     monkeypatch.setenv("SWANLAB_API_HOST", HOST)
     with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
-        assert ev.report({"ok": 1})
+        assert ev.log({"ok": 1})
     assert ev.finish()
     assert [req.url for req in service.requests["api_key"]] == ["https://api.swanlab.cn/api/login/api_key"]
 
@@ -726,7 +739,7 @@ def test_merging_only_eval_options_keeps_the_api_and_web_hosts_together(service,
     monkeypatch.setenv("SWANLAB_API_HOST", HOST)
     monkeypatch.setenv("SWANLAB_API_KEY", "test-key")
     with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
-        assert ev.report({"ok": 1})
+        assert ev.log({"ok": 1})
     assert ev.finish() and ev.url and ev.url.startswith(HOST + "/")
 
 
@@ -734,7 +747,7 @@ def test_concurrent_metric_discovery_logging_and_finish(service):
     ev = swanlab.eval.init(**CONNECTION, dataset=DATA)
 
     def log(index):
-        return ev.log({"ok": index % 2 == 0, "loss": index}, sample_id=str(index))
+        return ev.log_sample({"ok": index % 2 == 0, "loss": index}, sample_id=str(index))
 
     with ThreadPoolExecutor(max_workers=8) as threads:
         assert all(threads.map(log, range(256)))
@@ -751,10 +764,10 @@ def test_forked_context_cannot_publish_or_finish_the_parent_evaluation(service, 
     with monkeypatch.context() as child:
         child.setattr(fork, "is_forked", lambda pid: True)
         with ev:
-            assert not ev.log({"ok": True}, sample_id="child")
-            assert not ev.report({"ok": False}) and not ev.finish()
+            assert not ev.log_sample({"ok": True}, sample_id="child")
+            assert not ev.log({"ok": False}) and not ev.finish()
     assert not service.requests["status"] and not service.requests["samples"]
-    assert ev.log({"ok": True}, sample_id="parent") and ev.finish()
+    assert ev.log_sample({"ok": True}, sample_id="parent") and ev.finish()
     assert ev.summary["ok"].reported == 1
 
 
@@ -762,8 +775,8 @@ def test_exact_mean_handles_cancellation_unequal_denominators_and_missing_scores
     values = [sys.float_info.max, 1.0, 1e-300, 0.125, -sys.float_info.max, -0.125]
     with swanlab.eval.init(**START) as ev:
         for i, number in enumerate(values):
-            assert ev.log({"ok": number}, sample_id=str(i))
-        assert ev.log({"ok": swanlab.eval.Score(None, judged="failed")}, sample_id="missing")
+            assert ev.log_sample({"ok": number}, sample_id=str(i))
+        assert ev.log_sample({"ok": swanlab.eval.Score(None, judged="failed")}, sample_id="missing")
     assert ev.finish()
     saved = ev.summary["ok"]
     assert saved.value == float(sum(map(Fraction, values)) / len(values))
@@ -775,7 +788,7 @@ def test_escaped_details_and_compact_scores_share_the_same_batch_limit(service):
     with swanlab.eval.init(**dict(START, metrics=[metric])) as ev:
         for i in range(100):
             value = 1 if i % 2 else swanlab.eval.Score(1, reason="\x00" * 4096)
-            assert ev.log({metric: value}, sample_id="🙂" * 15 + str(i))
+            assert ev.log_sample({metric: value}, sample_id="🙂" * 15 + str(i))
     assert ev.finish()
     assert len(service.requests["samples"]) > 1
     assert all(len(req.body) <= 512 * 1024 for req in service.requests["samples"])
