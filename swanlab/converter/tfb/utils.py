@@ -36,6 +36,14 @@ def find_tfevents(logdir: str, depth: int = 3) -> Dict[str, List[str]]:
     return tfevents_dict
 
 
+def _is_scalar_tensor(arr: Any) -> bool:
+    return arr.dtype.kind in ("f", "i", "u", "b") and arr.size == 1
+
+
+def _is_text_tensor(arr: Any) -> bool:
+    return arr.dtype.kind in ("U", "S", "O") and arr.size == 1
+
+
 def get_tf_events_tags_type(tf_event_path: str) -> Dict[str, str]:
     """Inspect a single TFEvent file and map each tag to its data type.
 
@@ -65,9 +73,9 @@ def get_tf_events_tags_type(tf_event_path: str) -> Dict[str, str]:
                 tags[value.tag] = "audio"
             elif value.HasField("tensor"):
                 arr = tensor_util.make_ndarray(value.tensor)
-                if arr.dtype.kind in ("U", "S", "O"):
+                if _is_text_tensor(arr):
                     tags[value.tag] = "text"
-                elif arr.dtype.kind in ("f", "i", "u", "b"):
+                elif _is_scalar_tensor(arr):
                     tags[value.tag] = "scalar"
 
     return tags
@@ -105,7 +113,8 @@ def get_tf_events_tags_data(tf_event_path: str, tags: Dict[str, str]) -> Dict[st
                     tag_data[value.tag].append((event.step, value.simple_value, wall_time))
                 elif value.HasField("tensor"):
                     arr = tensor_util.make_ndarray(value.tensor)
-                    tag_data[value.tag].append((event.step, float(arr.item()), wall_time))
+                    if _is_scalar_tensor(arr):
+                        tag_data[value.tag].append((event.step, float(arr.item()), wall_time))
 
             elif tag_type == "image" and value.HasField("image"):
                 img_bytes = value.image.encoded_image_string
@@ -120,11 +129,12 @@ def get_tf_events_tags_data(tf_event_path: str, tags: Dict[str, str]) -> Dict[st
 
             elif tag_type == "text" and value.HasField("tensor"):
                 arr = tensor_util.make_ndarray(value.tensor)
-                item = arr.item()
-                if isinstance(item, bytes):
-                    text = item.decode("utf-8")
-                else:
-                    text = str(item)
-                tag_data[value.tag].append((event.step, text, wall_time))
+                if _is_text_tensor(arr):
+                    item = arr.item()
+                    if isinstance(item, bytes):
+                        text = item.decode("utf-8")
+                    else:
+                        text = str(item)
+                    tag_data[value.tag].append((event.step, text, wall_time))
 
     return tag_data

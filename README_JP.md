@@ -385,6 +385,7 @@ SwanLab は AI 学習中に使用される**ハードウェアスペック**と*
 - [Ray](https://docs.swanlab.cn/en/guide_cloud/integration/integration-ray.html)
 - [Hydra](https://docs.swanlab.cn/en/guide_cloud/integration/integration-hydra.html)
 - [OmegaConf](https://docs.swanlab.cn/en/guide_cloud/integration/integration-omegaconf.html)
+- [Optuna](https://docs.swanlab.cn/en/guide_cloud/integration/integration-optuna.html)
 - [SpecForge](https://docs.swanlab.cn/en/guide_cloud/integration/integration-specforge.html)
 
 [その他の統合を見る](https://docs.swanlab.cn/en/guide_cloud/integration/integration-any-library.html)
