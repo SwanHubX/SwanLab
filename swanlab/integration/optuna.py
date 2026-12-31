@@ -44,10 +44,14 @@ class SwanLabCallback:
     """Pass to ``study.optimize`` callbacks: each finished trial becomes one SwanLab run.
 
     Same-study trials share a group (the study name by default); trial parameters go
-    into the run config and objective value(s) become metrics. All keyword arguments
+    into the run config and objective value(s) become metrics. Extra keyword arguments
     are forwarded to :func:`swanlab.init`. If a run is already active, the trial is
     recorded into it instead (state in config, since tags cannot be added post-init)
     and the run is left open. Failed trials only reach callbacks when ``catch`` includes them.
+
+    Set ``log_trial_duration=True`` to record Optuna's trial duration in seconds as
+    ``optuna/duration_seconds`` when available. An objective with this name takes precedence.
+
     Only serial optimization is supported: keep ``study.optimize(n_jobs=1)``, since
     swanlab runs are process-global and concurrent trials would collide.
     """
@@ -55,16 +59,20 @@ class SwanLabCallback:
     def __init__(
         self,
         *,
+        log_trial_duration: bool = False,
         metric_name: str = "value",
         metric_names: Optional[Sequence[str]] = None,
         **swanlab_init_kwargs: Any,
     ) -> None:
+        self._log_trial_duration = log_trial_duration
         self._metric_name = metric_name
         self._metric_names = list(metric_names) if metric_names is not None else None
         self._init_kwargs = swanlab_init_kwargs
 
     def __call__(self, study: "optuna.Study", trial: "optuna.trial.FrozenTrial") -> None:
         metrics = self._get_metrics(trial)
+        if self._log_trial_duration and (duration := trial.duration) is not None:
+            metrics.setdefault("optuna/duration_seconds", duration.total_seconds())
         tags = self._get_tags(trial)
 
         if swanlab.has_run():
