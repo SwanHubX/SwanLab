@@ -48,7 +48,7 @@ class MLFlowConverter(BaseConverter):
                 raise ValueError(
                     f'Could not find MLflow run with id "{run_id}" in experiment "{ex.name}"'
                 ) from e
-            if run.info.experiment_id != ex.experiment_id:
+            if run.info.experiment_id != ex.experiment_id or run.info.lifecycle_stage != "active":
                 raise ValueError(f'Could not find MLflow run with id "{run_id}" in experiment "{ex.name}"')
             runs = [run]
         else:

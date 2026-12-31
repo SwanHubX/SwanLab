@@ -23,10 +23,11 @@ class _MlflowException(Exception):
         self.error_code = error_code
 
 
-def _make_run(index, experiment_id="exp"):
+def _make_run(index, experiment_id="exp", lifecycle_stage="active"):
     run = MagicMock()
     run.info.run_id = f"run-{index}"
     run.info.experiment_id = experiment_id
+    run.info.lifecycle_stage = lifecycle_stage
     run.data.tags = {"mlflow.runName": f"run-{index}"}
     run.data.params = {}
     run.data.metrics = {}
@@ -39,8 +40,9 @@ def _patch_mlflow(monkeypatch, client):
     mlflow.exceptions.MlflowException = _MlflowException
     monkeypatch.setitem(vendor.__dict__, "mlflow", mlflow)
     init = MagicMock()
+    login = MagicMock()
     monkeypatch.setattr(swanlab, "init", init)
-    monkeypatch.setattr(swanlab, "login", MagicMock())
+    monkeypatch.setattr(swanlab, "login", login)
     return init
 
 
@@ -103,6 +105,19 @@ def test_requested_run_from_other_experiment_raises_value_error(monkeypatch):
 
     with pytest.raises(ValueError, match='Could not find MLflow run with id "run-7"'):
         MLFlowConverter(project="p").run(tracking_uri="uri", experiment="exp", run_id="run-7")
+
+
+def test_deleted_requested_run_raises_value_error(monkeypatch):
+    client = MagicMock()
+    client.get_experiment.return_value.experiment_id = "exp"
+    client.get_run.return_value = _make_run(7, lifecycle_stage="deleted")
+    init = _patch_mlflow(monkeypatch, client)
+
+    with pytest.raises(ValueError, match='Could not find MLflow run with id "run-7"'):
+        MLFlowConverter(project="p").run(tracking_uri="uri", experiment="exp", run_id="run-7")
+
+    swanlab.login.assert_not_called()
+    init.assert_not_called()
 
 
 def test_vendor_lazy_loads_mlflow_exceptions(monkeypatch):
