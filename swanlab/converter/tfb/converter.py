@@ -49,10 +49,12 @@ class TFBConverter(BaseConverter):
         for dir_name, paths in path_dict.items():
             for path in paths:
                 filename = os.path.basename(path)
-                type_by_tags = get_tf_events_tags_type(path)
+                type_by_tags = {
+                    tag: tag_type for tag, tag_type in get_tf_events_tags_type(path).items() if tag_type in self.types
+                }
 
                 if not type_by_tags:
-                    print(f"Skipping empty TFEvent file: {path}")
+                    print(f"Skipping TFEvent file with no matching tags: {path}")
                     continue
 
                 data_by_tags = get_tf_events_tags_data(path, type_by_tags)
@@ -70,8 +72,6 @@ class TFBConverter(BaseConverter):
                 times = []
                 for tag, data in data_by_tags.items():
                     tag_type = type_by_tags[tag]
-                    if tag_type not in self.types:
-                        continue
                     handler = handlers[tag_type]
                     for step, value, wall_time in data:
                         times.append(wall_time)
