@@ -13,6 +13,16 @@ import pytest
 
 from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnType
 from swanlab.sdk.internal.run.transforms.echarts import ECharts
+from swanlab.sdk.internal.run.transforms.echarts.components.metrics import confusion_matrix
+
+
+def test_confusion_matrix_uses_prediction_as_x_and_ground_truth_as_y():
+    chart = confusion_matrix([0, 0, 1], [0, 1, 1], ["cat", "dog"])
+    options = json.loads(ECharts(chart).json_content)
+    cells = {(x, y): value for x, y, value in options["series"][0]["data"]}
+
+    assert cells["dog", "cat"] == 0.5
+    assert cells["cat", "dog"] == 0.0
 
 
 class TestEChartsInit:
