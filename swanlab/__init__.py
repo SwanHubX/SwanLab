@@ -40,6 +40,8 @@ from swanlab.sdk import (
     require,
     save,
     sync,
+    unwatch,
+    watch,
 )
 
 from . import utils
@@ -65,6 +67,8 @@ __all__ = [
     "log_echarts",
     "log_html",
     "log_histogram",
+    "watch",
+    "unwatch",
     "log_object3d",
     "log_molecule",
     "define_metric",

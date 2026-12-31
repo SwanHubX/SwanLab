@@ -43,6 +43,7 @@ from swanlab.sdk.internal.pkg import adapter, console, fork, helper, safe, throt
 from swanlab.sdk.internal.run import greeting
 from swanlab.sdk.internal.run.components import Components
 from swanlab.sdk.internal.run.components.config import Config
+from swanlab.sdk.internal.run.components.watch import DEFAULT_MAX_SAMPLES
 from swanlab.sdk.internal.run.finish_retry import retry_finish_call
 from swanlab.sdk.internal.run.progress import run_with_progress
 from swanlab.sdk.internal.run.transforms import (
@@ -57,7 +58,15 @@ from swanlab.sdk.internal.run.transforms import (
     Video,
     normalize_media_input,
 )
-from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType
+from swanlab.sdk.typings.run import (
+    AsyncLogType,
+    FinishType,
+    ModeType,
+    SaveType,
+    WatchLogType,
+    WatchModelsType,
+    WatchPatternsType,
+)
 from swanlab.sdk.typings.run.transforms import CaptionsType
 from swanlab.sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
 from swanlab.sdk.typings.run.transforms.echarts import EChartsDatasType
@@ -190,8 +199,8 @@ class Run:
         self._api_lock = threading.RLock()
         # skip_store 下 live 策略降级为 now 的告警是否已发出（每 Run 一次）
         self._skip_store_live_warned = False
-        # 运行时组件
-        self._components = Components(ctx)
+        # watch 回调通过 Run 存活状态决定是否继续采集
+        self._components = Components(ctx, is_alive=lambda: self.alive)
         # 回调器
         self._callbacker = self._ctx.callbacker
         # 独立组件
@@ -619,15 +628,22 @@ class Run:
     def log(self, data: Mapping[str, Any], step: Optional[int] = None):
         """Log a dictionary of metrics for the current step.
 
+        Histograms collected by :meth:`watch` since the last log call are merged into the same
+        event, so they share this step. User-provided keys win over collected ones.
+
         :param data: A mapping of metric names to values. Nested dicts are flattened.
 
         :param step: Optional step index. If None, the step is auto-incremented.
         """
-        self._log_impl(data, step)
+        self._log_impl(data, step, flush_watch=True)
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
-    def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
-        """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。"""
+    def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None, *, flush_watch: bool = False):
+        """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。
+
+        :param flush_watch: 是否把 watch 缓冲中的直方图并入本次事件。只有 ``Run.log()``
+            传 ``True``；``async_log`` 不读取该缓冲，避免提前上报主训练循环尚未完成采集的数据。
+        """
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
             console.error(f"Log data must be a dict, but got {type(data).__name__}. SwanLab will ignore this log.")
@@ -647,9 +663,16 @@ class Run:
         ts = Timestamp()
         ts.GetCurrentTime()
 
-        # 3. 推送日志事件
-        # 展平字典并在内部进行合规性验证和截断
+        # 3. 展平字典并在内部进行合规性验证和截断
         flatten_data = fmt.flatten_dict(this_data)
+        if flush_watch:
+            # 4. 并入 watch 采集的直方图，共享同一个 step；
+            # watch 的 key 已在注册阶段按同一规则清洗校验，这里直接合并，用户显式指定的同名指标优先
+            pending = self._components.watcher.pop_pending()
+            if pending:
+                flatten_data = {**pending, **flatten_data}
+
+        # 5. 推送日志事件
         self._components.emitter.emit(MetricLogEvent(data=flatten_data, step=next_step, timestamp=ts))
 
     @with_api("run.async_log()")
@@ -926,6 +949,101 @@ class Run:
         num_bins = kwargs.pop("num_bins", None)
         self.log({key: Histogram(data, bins=bins, num_bins=num_bins)}, step=step)
 
+    @with_api("run.watch()")
+    def watch(
+        self,
+        models: WatchModelsType,
+        log: Optional[WatchLogType] = "gradients",
+        log_freq: int = 1000,
+        bins: Optional[int] = None,
+        prefix: Optional[str] = None,
+        *,
+        include: Optional[WatchPatternsType] = None,
+        exclude: Optional[WatchPatternsType] = None,
+        max_params: Optional[int] = None,
+        max_samples: Optional[int] = DEFAULT_MAX_SAMPLES,
+        **kwargs: Any,
+    ) -> None:
+        """Collect weight and gradient histograms of PyTorch models automatically.
+
+        Registers hooks on *models*; nothing is emitted until the next forward / backward.
+        Collected histograms are merged into the next ``log()`` event, so they share the
+        same step as the user's metrics and never advance the global step themselves.
+
+        Keys follow ``gradients/<prefix><param>`` and ``parameters/<prefix><param>``, so the
+        web UI groups them into two sections. A single model has no prefix by default;
+        several models get ``model_<n>`` (or the mapping key) to stay distinguishable.
+
+        :param models: One model, a sequence of models, or a ``{name: model}`` mapping.
+        :param log: ``"gradients"`` for gradients, ``"parameters"`` for weights, ``"all"`` for
+            both, ``None`` to register no histogram hook.
+        :param log_freq: Frequency in forward / backward calls, defaults to 1000.
+        :param bins: Number of histogram buckets, ``1..512``. ``None`` defaults to ``64``.
+        :param prefix: Optional custom prefix placed right after ``gradients/`` /
+            ``parameters/``. Leading and trailing ``/`` and whitespace are stripped.
+        :param include: Optional glob pattern or sequence of patterns matched against raw
+            parameter names (from ``named_parameters()``) before registering hooks.
+        :param exclude: Optional glob pattern or sequence of patterns excluded from watching.
+            Takes precedence over ``include``.
+        :param max_params: Optional maximum number of parameters registered by this ``watch()``
+            call. When more parameters match, an evenly spaced subset is selected at registration
+            time. ``None`` keeps all matched parameters.
+        :param max_samples: Maximum number of elements sampled per tensor before binning,
+            defaults to ``262_144``. Pass ``None`` to bin every element without subsampling.
+        :param log_graph: wandb-compatible flag. Model topology graphs are not supported yet, so it
+            is reported once via ``console.warning`` and ignored.
+        :param num_bins: wandb-compatible alias for ``bins``. Used when ``bins`` is ``None``;
+            when both are given and differ, ``bins`` wins with a warning.
+        :param idx: Starting index for the automatic ``model_<n>`` prefix. Ignored when ``prefix``
+            is given.
+        :param criterion: Accepted for wandb compatibility and ignored, exactly like wandb itself.
+        :param kwargs: Any other keyword is treated as an unsupported collection option: it is
+            reported once and ignored, so extra wandb arguments never break training.
+        :raises RuntimeError: If called without an active run.
+        :raises ValueError: If the model is already watched, its generated model prefix or
+            sanitized metric key is invalid or already in use, or ``log`` / ``log_freq`` /
+            ``bins`` / ``include`` / ``exclude`` / ``max_params`` / ``max_samples`` is invalid.
+        :raises TypeError: If ``models`` is not a ``torch.nn.Module`` or option types are invalid.
+        :raises ImportError: If ``torch`` or ``numpy`` is not installed. NumPy is available through
+            the ``swanlab[media]`` extra.
+
+        Examples:
+
+            >>> import swanlab, torch
+            >>> model = torch.nn.Linear(10, 2)
+            >>> run = swanlab.init(mode="offline")
+            >>> run.watch(model, log="all", log_freq=100)
+            >>> model(torch.randn(4, 10)).sum().backward()
+            >>> run.log({"loss": 0.5})
+        """
+        self._components.watcher.watch(
+            models,
+            log=log,
+            log_freq=log_freq,
+            bins=bins,
+            prefix=prefix,
+            include=include,
+            exclude=exclude,
+            max_params=max_params,
+            max_samples=max_samples,
+            **kwargs,
+        )
+
+    @with_api("run.unwatch()")
+    def unwatch(self, models: Optional[WatchModelsType] = None) -> None:
+        """Remove weight / gradient histogram hooks registered by :meth:`watch`.
+
+        :param models: Models to unwatch. ``None`` removes every hook registered by this run
+            and clears its model registry. Models that were never watched are a safe no-op.
+        :raises RuntimeError: If called without an active run.
+
+        Examples:
+
+            >>> run.unwatch(model)  # one model
+            >>> run.unwatch()       # every watched model
+        """
+        self._components.watcher.unwatch(models)
+
     @with_api("run.define_metric()")
     def define_metric(
         self,
@@ -1183,8 +1301,12 @@ class Run:
             self._sync_cloud_status()
         had_cloud_path = bool(self._path)
         greeting.goodbye(self._ctx, self)
-        # 2. 运行结束，清理组件
+        # 2. 先切换状态并关闭 watch（卸载 hook、停止缓冲写入），再上报剩余直方图，最后停止组件
         self._state = this_state
+        with safe.block(level="debug", message="watch close failed during run finish"):
+            self._components.watcher.close()
+        with safe.block(level="debug", message="watch flush failed during run finish"):
+            self._flush_watch()
         try:
             # 停止所有内部组件（async_log → terminal → config → consumer）
             self._components.stop(async_log_timeout=async_log_timeout)
@@ -1236,6 +1358,14 @@ class Run:
         console.debug("Clean & tidy! ciallo ( ∠・ω< ) ~ ★")
         # 释放日志，本次运行结束
         console.reset()
+
+    def _flush_watch(self) -> None:
+        """在 ``finish()`` 时上报剩余的 watch 直方图，step 使用自动自增值。"""
+        pending = self._components.watcher.pop_pending()
+        if not pending:
+            return
+        console.debug(f"Flushing {len(pending)} pending watch histogram(s) before finish.")
+        self._log_impl(pending, step=None)
 
 
 _current_run: Optional[Run] = None
