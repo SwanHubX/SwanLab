@@ -43,7 +43,14 @@ func LoadLocalRebuild(cfg config.Settings, run *runctx.RunContext) (*metrics.Reb
 	if info.IsDir() {
 		return nil, fmt.Errorf("%w: run path %q is a directory", ErrInvalidRunFile, runFile)
 	}
-	res, err := metrics.Rebuild(runFile)
+	var boundaries []store.Checkpoint
+	if cfg.NormalizedMode() == config.ModeOnline {
+		boundaries, err = recoveryBoundaries(run, runFile)
+		if err != nil {
+			return nil, fmt.Errorf("start: read recovery boundaries: %w", err)
+		}
+	}
+	res, err := metrics.Rebuild(runFile, boundaries...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: rebuild local store %q: %w", ErrInvalidRunFile, runFile, err)
 	}

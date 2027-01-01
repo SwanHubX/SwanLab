@@ -25,6 +25,9 @@ import (
 	savev1 "github.com/swanhubx/swanlab/core/proto/swanlab/save/v1"
 )
 
+// ErrResumeCreated 表示服务端未满足必须续跑的约束，不能再次自动启动。
+var ErrResumeCreated = api.ErrResumeCreated
+
 type cloudBootstrap struct {
 	apiHost    string
 	http       *client.Client
@@ -206,8 +209,18 @@ func (m *Manager) DeliverRunStart(
 	if cfg.RecoverOnline {
 		return m.deliverRecoverStart(ctx, cfg, rec, run, resumeMode, local)
 	}
+	var recovery resume.Recovery
+	if resumeMode != api.ResumeNever {
+		recovery, err = resume.OpenRecovery(run, local, false)
+		if err != nil {
+			return nil, fmt.Errorf("start: read recovery boundary: %w", err)
+		}
+	}
 	boot, err := m.bootstrapCloud(ctx, cfg, rec, resumeMode, local)
 	if err != nil {
+		return nil, err
+	}
+	if err = recovery.Clear(); err != nil {
 		return nil, err
 	}
 	cfg.APIHost = boot.apiHost
@@ -362,7 +375,12 @@ func (m *Manager) deliverRecoverStart(
 
 	// 必须在注册会话前拍下本地水位，此后训练线程会继续推进 s.metrics。
 	var initial metrics.ResumeWatermarks
+	var recovery resume.Recovery
 	if resumeMode != api.ResumeNever {
+		recovery, err = resume.OpenRecovery(run, local, true)
+		if err != nil {
+			return nil, fmt.Errorf("start: save recovery boundary: %w", err)
+		}
 		initial = local.BeginResume()
 	}
 	s, globalStep, globalSystemStep, newExperiment := newRunSession(cfg, run, local)
@@ -402,6 +420,7 @@ func (m *Manager) deliverRecoverStart(
 		localStart: localStart,
 		resumeMode: resumeMode,
 		initial:    initial,
+		recovery:   recovery,
 		timing:     m.attachTiming,
 	})
 
@@ -468,6 +487,9 @@ func restoreMetrics(
 	}
 	res, err := metrics.MergeSummary(local, cloud)
 	if err != nil {
+		if errors.Is(err, metrics.ErrReplayConflict) {
+			return nil, fmt.Errorf("%w: cannot safely resume: %w", client.ErrInvalidResponse, err)
+		}
 		// 只映射已知的摘要错误，保留其他错误的分类。
 		if cloud != nil && (errors.Is(err, metrics.ErrColumnExists) || errors.Is(err, metrics.ErrEmptyKey) ||
 			errors.Is(err, metrics.ErrStepLimit) || errors.Is(err, metrics.ErrTypeMismatch)) {

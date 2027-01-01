@@ -509,6 +509,7 @@ func TestDeliverRunStartMapsCloudErrors(t *testing.T) {
 		want rpcstatus.Code
 	}{
 		{"auth", client.ErrNotAuthenticated, rpcstatus.Unauthenticated},
+		{"unexpected creation", fmt.Errorf("start: %w", manager.ErrResumeCreated), rpcstatus.FailedPrecondition},
 		{"bad request", &client.APIError{StatusCode: 400}, rpcstatus.Unavailable},
 		{"not found", &client.APIError{StatusCode: 404}, rpcstatus.Unavailable},
 		{"request timeout", &client.APIError{StatusCode: 408}, rpcstatus.Unavailable},

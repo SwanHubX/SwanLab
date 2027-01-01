@@ -14,10 +14,14 @@
 
 后台续接已有实验时，[逐列比较](../../core/internal/metrics/resume.go) 云端摘要与断网续跑前的本地记录。云端日志行号或指标步数领先、云端列缺少本地历史、列类型冲突或断网期间补写的步数与云端历史重叠，都会阻止自动上传。校验全部通过后才更新写入下界。
 
+断网续跑接受首条新记录前，Go Core 将[原始文件边界](../../core/internal/manager/resume/recovery.go)保存到运行文件旁的 `.recovery.json`。它标识断网前已有的历史，上传断点则标识服务端已确认的记录。重启时在同一次文件扫描中核对记录序号和偏移，按最后一个有效边界还原各列步数和日志行号。正常启动与后台重连沿用同一套校验，校验通过才解除保护。旧文件没有该标记时无法还原过去的断网边界。
+
+`resume="must"` 要求后端先读到可识别的实验对象。若提交后服务端仍返回表示新建的 201，SDK 停止上传和自动重试，避免把刚创建的空实验当作原实验。服务端可能已创建空实验，SDK 不会自行删除。
+
 ## 取舍
 
 后台发现归属或历史冲突时将云端状态标记为 `CLOUD_STATE_FAILED`，训练仍可继续写本地。`finish()` 会停止尚未完成的接入。用户可在核对归属和历史后用 `swanlab sync` 补传。
 
 ## 验证
 
-[启动策略测试](../../tests/unit/sdk/cmd/init/test_init_e2e.py) 验证错误分类与降级。[端到端测试](../../tests/unit/sdk/internal/core_go/test_init_recover_e2e.py) 覆盖断网恢复和结束时取消重试。[Go 续跑测试](../../core/internal/manager/start_recover_test.go) 验证工作区冲突、异常摘要和稀疏步数重叠时的保护。
+[启动策略测试](../../tests/unit/sdk/cmd/init/test_init_e2e.py)验证错误分类与降级。[端到端测试](../../tests/unit/sdk/internal/core_go/test_init_recover_e2e.py)覆盖断网恢复、重启后拒绝冲突补传和结束时取消重试。[Go 续跑测试](../../core/internal/manager/start_recover_test.go)验证工作区冲突、异常摘要和稀疏步数重叠时的保护。

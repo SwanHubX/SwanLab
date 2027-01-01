@@ -9,9 +9,11 @@ import asyncio
 import sys
 import time
 import warnings
+from concurrent.futures import wait
 
 import pytest
 
+from swanlab.sdk.internal.bus import worker
 from swanlab.sdk.internal.run.components.asynctask import AsyncTaskManager
 
 
@@ -130,6 +132,91 @@ class TestSubmit:
         # 无事件循环时提交 asyncio 模式应抛 RuntimeError
         with pytest.raises(RuntimeError):
             mgr.submit(lambda: 1, mode="asyncio")
+
+    def test_asyncio_child_outlives_worker_scope(self, mgr):
+        async def exercise():
+            released = asyncio.Event()
+
+            async def child():
+                await released.wait()
+                return worker.current()
+
+            async def compute():
+                assert worker.current() == worker.ASYNC_LOG
+                assert await asyncio.to_thread(worker.current) == worker.ASYNC_LOG
+                return asyncio.create_task(child())
+
+            task = await asyncio.wrap_future(mgr.submit(compute, mode="asyncio"))
+            released.set()
+            assert await task is None
+
+        asyncio.run(exercise())
+
+    def test_asyncio_cancel_before_start(self, mgr):
+        called = []
+
+        async def compute():
+            called.append("started")
+
+        async def exercise():
+            job = mgr.submit(compute, mode="asyncio", on_error=lambda: called.append("error"))
+            assert job.cancel()
+            await asyncio.wait_for(asyncio.to_thread(mgr.shutdown), timeout=3)
+            assert job.cancelled()
+            assert wait([job], timeout=0).done == {job}
+
+        asyncio.run(exercise())
+        assert not called
+
+    def test_asyncio_cancel_waits_for_cleanup(self, mgr):
+        called = []
+
+        async def exercise():
+            started, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def compute():
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cleaning.set()
+                    await release.wait()
+                    called.append("cleaned")
+
+            job = mgr.submit(compute, mode="asyncio", on_error=lambda: called.append("error"))
+            await started.wait()
+            assert await asyncio.to_thread(job.cancel)
+            try:
+                await asyncio.wait_for(cleaning.wait(), timeout=2)
+                with pytest.raises(RuntimeError, match="asyncio.to_thread"):
+                    mgr.check_can_wait()
+            finally:
+                release.set()
+            await asyncio.wait_for(asyncio.to_thread(mgr.shutdown), timeout=3)
+            assert job.cancelled()
+            assert not mgr._handles
+
+        asyncio.run(exercise())
+        assert called == ["cleaned"]
+
+    def test_asyncio_cancel_before_queued_wakeup(self, mgr):
+        async def exercise():
+            started, release = asyncio.Event(), asyncio.Event()
+            resumed = []
+
+            async def compute():
+                started.set()
+                await release.wait()
+                resumed.append(True)
+
+            job = mgr.submit(compute, mode="asyncio")
+            await started.wait()
+            release.set()
+            assert job.cancel()
+            await asyncio.wait_for(asyncio.to_thread(mgr.shutdown), timeout=3)
+            assert resumed == []
+
+        asyncio.run(exercise())
 
     def test_invalid_mode(self, mgr):
         with pytest.raises(ValueError, match="Invalid mode"):

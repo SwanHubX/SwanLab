@@ -453,6 +453,102 @@ func TestRecoverOnlineRejectsUnsafeHistoryBeforeUpload(t *testing.T) {
 	}
 }
 
+func TestRecoverOnlineDetectsOverlapAcrossRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sparse     bool
+		crashEarly bool
+		ahead      bool
+	}{
+		{name: "overlap"},
+		{name: "cloud ahead without overlapping steps", ahead: true},
+		{name: "crash before checking cloud ahead", ahead: true, crashEarly: true},
+		{name: "sparse history", sparse: true},
+		{name: "crash before cloud check", crashEarly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud, uploaded := setupResumeCloud(t)
+			var up atomic.Bool
+			cloud.ServeHealth(&up, nil, http.StatusBadGateway)
+			cloud.ServeExperiment(clienttest.ExperimentSpec{Status: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z"})
+			cloudStep := int64(2)
+			if tc.ahead {
+				cloudStep = 4
+			}
+			cloud.ServeSummary("", "", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: cloudStep}}})
+			cfg := fastRecoverSettings(t, cloud, "run-1", filepath.Join(t.TempDir(), "run"))
+			path := runFilePath(t, cfg)
+			want := []int64{2, 6}
+			if tc.ahead {
+				seedLocalRunFile(t, cfg, "local", "#abcdef", 3, 4)
+				want = []int64{5, 6}
+			} else if tc.sparse {
+				writeTestRecords(t, path, makeStartRecord(cfg.RunID, "", "demo"), makeScalarRecord(1, "loss", 5, 0.5))
+				want = []int64{2, 5, 6}
+			} else {
+				seedLocalRunFile(t, cfg, "local", "#abcdef", 1, 2)
+			}
+			req := &runv1.StartRecord{Id: cfg.RunID, Project: "demo", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW}
+			ctx := context.Background()
+			// 两次启动之间只执行 Shutdown，模拟进程被中断且没有写入 FinishRecord。
+			for attempt := range 2 {
+				mgr := newInstantTestManager()
+				cfg.RecoverOnline = true
+				up.Store(false)
+				res, err := mgr.DeliverRunStart(ctx, cfg, req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s, err := mgr.session(res.SessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if attempt == 0 {
+					upsertScalars(t, mgr, res.SessionID, scalarInput(6, 0.6), scalarInput(want[0], 0.2))
+				}
+				if attempt != 0 || !tc.crashEarly {
+					up.Store(true)
+					waitAttachDone(t, s)
+					state, _, failure := s.cloudStatus()
+					if state != operationv1.CloudState_CLOUD_STATE_FAILED || failure == nil || s.uploader() != nil {
+						t.Fatalf("attempt %d: state=%v failure=%v, want blocked replay", attempt, state, failure)
+					}
+				}
+				if err := mgr.Shutdown(ctx); err != nil {
+					t.Fatal(err)
+				}
+				// 网络正常时直接启动也不能将上一次拒绝的点视作已确认历史。
+				up.Store(true)
+				cfg.RecoverOnline = false
+				direct := newInstantTestManager()
+				if _, err := direct.DeliverRunStart(ctx, cfg, req); !errors.Is(err, metrics.ErrReplayConflict) {
+					_ = direct.Shutdown(ctx)
+					t.Fatalf("direct restart after attempt %d: got %v, want replay conflict", attempt, err)
+				}
+				if got := cloud.CountFor(http.MethodPost, "/api/house/metrics"); got != 0 {
+					t.Fatalf("conflict uploaded %d batches", got)
+				}
+			}
+			// 云端历史更正后，应允许原目录继续使用，只补传真正未确认的记录。
+			cloud.ServeSummary("", "", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: 1}}})
+			mgr := newInstantTestManager()
+			res, err := mgr.DeliverRunStart(ctx, cfg, req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { closeStartedSession(t, mgr, res.SessionID) })
+			waitForScalarCount(t, uploaded, len(want))
+			uploaded.mu.Lock()
+			got := slices.Clone(uploaded.scalarSteps)
+			uploaded.mu.Unlock()
+			slices.Sort(got)
+			if !slices.Equal(got, want) {
+				t.Fatalf("safe replay = %v, want %v", got, want)
+			}
+		})
+	}
+}
+
 func TestRecoverOnlineSparseLocalSteps(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

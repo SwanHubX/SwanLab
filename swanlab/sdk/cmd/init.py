@@ -8,17 +8,14 @@
 init函数执行时被视为init之前
 """
 
-import json
 import os
 import socket
 import time
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NoReturn, Optional, Tuple, Union
+from typing import Any, Callable, List, NoReturn, Optional, Tuple, Union
 
-import requests
-import yaml
 from google.protobuf.message import DecodeError
 from google.protobuf.timestamp_pb2 import Timestamp
 
@@ -47,6 +44,7 @@ from swanlab.sdk.typings.cmd import ConfigLike
 from swanlab.utils.experiment import generate_color, generate_id, generate_name
 
 from ..internal.run import Run, get_run, has_run
+from ..internal.run.setup import load_config, send_webhook
 from ..internal.settings import Settings, create_settings
 from ..typings.run import ModeType, OnlineErrorPolicy, ParallelType, ResumeType
 from . import utils
@@ -56,6 +54,7 @@ __all__ = [
     "init",
     "compatible_kwargs",
     "load_config",
+    "send_webhook",
     "prompt_init_mode",
     "set_nested_value",
     "ensure_run_dir",
@@ -264,74 +263,8 @@ def init(
     if run_settings.mode == "online":
         generate_ctx = utils.with_loading_animation()(_init)
     ctx, path, fallback_error = generate_ctx(run_settings, callbacks)
-    # 初始化run
-    try:
-        run = Run(ctx, path, fallback_error=fallback_error)
-    except BaseException as exc:
-        # Run.__init__ 内部已回滚自身副作用；这里兜底回收构造早期失败时已启动的 Core
-        with safe.block(message="core abort failed during init"):
-            ctx.core.abort(exc)
-        raise
-    try:
-        # 发送webhook回调，在除了disabled模式外，都会触发；尚未绑定云端路径时不拼接假链接
-        success = send_webhook(ctx, path=path)
-        if not success:
-            webhook_url = ctx.config.settings.integration.webhook.url
-            console.warning(
-                f"Failed to send webhook, maybe due to network issues or invalid webhook URL: {webhook_url}."
-            )
-        # 加载配置并合并到 run.config
-        config_data = load_config(run_settings, config)
-        if config_data:
-            run.config.update(config_data)
-        return run
-    except BaseException as exc:
-        # Run 构造完成后的失败：回滚已启动的 Core、组件与全局 hook
-        run._abort_init(exc)
-        raise
 
-
-def load_config(run_settings: Settings, config: Optional[ConfigLike]) -> Dict[str, Any]:
-    """
-    优雅地加载配置：支持字典直接返回，或从 JSON/YAML 文件加载。
-    """
-    config = config or run_settings.run.config
-    # 1. 如果 config 为 None，则返回空字典
-    if config is None:
-        return {}
-
-    # 2. 如果 config 是字典，则直接返回
-    if isinstance(config, dict):
-        return config
-
-    # 3. 处理路径类型（包括字符串字面量）
-    if isinstance(config, (str, os.PathLike)):
-        path = Path(config)
-
-        if not path.exists():
-            raise FileNotFoundError(f"Config file not found: {path}")
-
-        # 根据后缀名选择加载器
-        suffix = path.suffix.lower()
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                if suffix == ".json":
-                    return json.load(f)
-                elif suffix in (".yaml", ".yml"):
-                    # 使用 safe_load 保证安全
-                    return yaml.safe_load(f)
-                else:
-                    # 如果没有后缀或者后缀未知，尝试先按 JSON 读，失败再按 YAML 读
-                    content = f.read()
-                    try:
-                        return json.loads(content)
-                    except json.JSONDecodeError:
-                        return yaml.safe_load(content)
-        except Exception as e:
-            raise ValueError(f"Error parsing config file {path}: {e}")
-
-    # 4. 如果 config 不是上述类型，直接报错
-    raise ValueError(f"Invalid config type: {type(config).__name__}. Expected dict, str, or PathLike.")
+    return Run(ctx, path, fallback_error=fallback_error, config=config)
 
 
 def prompt_init_mode(settings: Settings) -> ModeType:
@@ -410,56 +343,6 @@ def _login_or_fallback(login_func: Callable[[], bool], settings: Settings) -> Mo
         _warn_fallback(target_mode, auth_error=is_auth)
         return target_mode
     return "online"
-
-
-@safe.decorator(message="Failed to send webhook")
-def send_webhook(ctx: RunContext, path: Optional[str]) -> Tuple[bool, bool]:
-    """
-    发送 webhook 回调，仅在非 disabled 模式下触发。
-
-    请求体结构 (JSON):
-    {
-      "value": "string",  // 即 SWANLAB_WEBHOOK_VALUE 的值
-      "swanlab": {
-        "version": "string",     // swanlab 版本号
-        "mode": "online" | "local", // swanlab 运行模式
-        "run_dir": "string",  // 日志存储路径
-        "exp_url": "string"       // 云端实验路径
-      }
-    }
-
-    :param ctx: 运行上下文
-    :param path: 已绑定的云端实验路径；为空表示尚未接入，不输出未生效的云端链接
-    :return: (是否发送，是否成功)
-    """
-    if ctx.config.settings.mode == "disabled":
-        console.debug("Skipping webhook because mode is disabled.")
-        return False, False
-    settings = ctx.config.settings
-    webhook = settings.integration.webhook
-    webhook_url = webhook.url
-    if not webhook_url:
-        console.debug("Skipping webhook because SWANLAB_WEBHOOK is not set.")
-        return False, False
-    webhook_value = webhook.value
-    webhook_timeout = webhook.timeout
-    # path 为空说明仍在等待后台恢复，不输出未生效的云端链接
-    exp_url = f"{settings.web_host}{helper.fmt_run_path(path)}" if path else None
-    # 发送请求
-    requests.post(
-        webhook_url,
-        timeout=webhook_timeout,
-        json={
-            "value": webhook_value,
-            "swanlab": {
-                "version": helper.get_swanlab_version(),
-                "mode": ctx.config.settings.mode,
-                "run_dir": str(ctx.run_dir),
-                "exp_url": exp_url,
-            },
-        },
-    )
-    return True, True
 
 
 def ensure_run_dir(

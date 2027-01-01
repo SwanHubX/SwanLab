@@ -73,6 +73,7 @@ type attachParams struct {
 	localStart *runv1.StartRecord
 	resumeMode api.ResumeMode
 	initial    metrics.ResumeWatermarks
+	recovery   resume.Recovery
 	timing     attachTiming
 	// 名称和颜色在第一次拿到项目信息后确定，后续重试复用，避免被重新生成。
 	name  string
@@ -327,6 +328,9 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 		return ctx.Err()
 	}
 
+	if err = params.recovery.Clear(); err != nil {
+		return err
+	}
 	res, err := s.buildCloudResources(cloudAttachParams{
 		http:           httpClient,
 		api:            apiClient,

@@ -123,6 +123,37 @@ func (c *Client) getProject(ctx context.Context, path string) (*Project, error) 
 // 实验
 // ---------------------------------------------------------------------------
 
+// ErrResumeCreated 表示要求续跑已有实验时服务端却创建了新实验。重试会误把新建实验当成历史实验。
+var ErrResumeCreated = errors.New("resume=must: server created a new experiment instead of resuming the existing one; refusing to upload")
+
+func (c *Client) requireExistingExperiment(ctx context.Context, params CreateExperimentParams) error {
+	if params.RunID == "" {
+		return errors.New("api: run_id is required when resume is \"must\"")
+	}
+	path := projectPath(params.Username, params.Project) + "/runs/" + pathSegment(params.RunID)
+	res, err := c.http.Do(ctx, client.Request{Method: http.MethodGet, Path: path})
+	if err != nil {
+		if client.IsNotFound(err) {
+			return fmt.Errorf("experiment %s does not exist in project %s: %w", params.RunID, params.Project, err)
+		}
+		return err
+	}
+	// 历史服务端只返回部分实验字段。至少要能识别实验对象，不能仅凭 2xx 就执行创建请求。
+	var existing struct {
+		Experiment
+		Code    json.RawMessage `json:"code"`
+		Message json.RawMessage `json:"message"`
+	}
+	if err := res.Decode(&existing); err != nil {
+		return err
+	}
+	if (existing.Code != nil && existing.Message != nil) ||
+		(existing.CUID == "" && existing.Slug == "" && existing.Name == "" && existing.CreatedAt == "") {
+		return client.NewProtocolError(res.Method, res.Endpoint, "invalid_experiment", "expected an existing experiment", nil)
+	}
+	return nil
+}
+
 // CreateOrResumeExperiment 创建或恢复实验，返回实验信息以及是否为新建实验。
 //
 // resume=must 时先校验实验存在（404 即报错，避免静默新建出第二个实验）；
@@ -133,15 +164,7 @@ func (c *Client) CreateOrResumeExperiment(
 	params CreateExperimentParams,
 ) (*Experiment, bool, error) {
 	if params.Resume == ResumeMust {
-		if params.RunID == "" {
-			return nil, false, errors.New("api: run_id is required when resume is \"must\"")
-		}
-		runPath := projectPath(params.Username, params.Project) + "/runs/" + pathSegment(params.RunID)
-		if _, err := c.http.Do(ctx, client.Request{Method: http.MethodGet, Path: runPath}); err != nil {
-			if client.IsNotFound(err) {
-				return nil, false, fmt.Errorf(
-					"experiment %s does not exist in project %s: %w", params.RunID, params.Project, err)
-			}
+		if err := c.requireExistingExperiment(ctx, params); err != nil {
 			return nil, false, err
 		}
 	}
@@ -170,6 +193,9 @@ func (c *Client) CreateOrResumeExperiment(
 	})
 	if err != nil {
 		return nil, false, err
+	}
+	if res.Status == http.StatusCreated && params.Resume == ResumeMust {
+		return nil, false, ErrResumeCreated
 	}
 	if res.Status != http.StatusOK && res.Status != http.StatusCreated {
 		return nil, false, client.NewProtocolError(

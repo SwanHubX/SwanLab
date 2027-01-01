@@ -19,13 +19,14 @@
 import copy
 import re
 import threading
-from collections.abc import MutableMapping
+from collections.abc import Iterator, MutableMapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
 
-from swanlab.sdk.internal.bus import ConfigEvent
+from swanlab.sdk.internal.bus import CallbackQueueFull, ConfigEvent, worker
 
 from .helper import revert_config
 from .parse import parse
@@ -83,6 +84,30 @@ class Config(MutableMapping):
     # ------------------------------------------------------------------
     # 内部辅助（NOT 线程安全，调用方须持锁）
     # ------------------------------------------------------------------
+
+    @contextmanager
+    def _write(self) -> Iterator[None]:
+        """写锁覆盖内存、落盘和事件入队，保证并发写入的快照顺序一致。"""
+        callback = worker.current() == worker.CONSUMER
+        if callback and self is _global_config:
+            raise RuntimeError("Cannot change global config from a callback after the Run has stopped")
+        # 普通写入可能正持锁等待队列空位，消费者必须返回才能继续排空。
+        if not _lock.acquire(blocking=not callback):
+            raise RuntimeError("Cannot update config from a callback while another config write is in progress")
+        try:
+            # 回调入队会快速失败。各写方法只替换顶层键，保留旧映射即可回滚。
+            previous = (self._config.copy(), self._sort.copy(), self._seq) if callback and self._bound else None
+            try:
+                yield
+            except CallbackQueueFull:
+                if previous is not None:
+                    cfg, sort, seq = previous
+                    self.__dict__.update({"_config": cfg, "_sort": sort, "_seq": seq})
+                    if self._file is not None and not self._skip_store:
+                        write_config(self._file, dump_config(format_config(cfg, sort)))
+                raise
+        finally:
+            _lock.release()
 
     def _set_value(self, key: str, value: Any) -> None:
         """解析并写入单个 key，自动维护 sort 序号。"""
@@ -144,7 +169,7 @@ class Config(MutableMapping):
     # ------------------------------------------------------------------
 
     def __setitem__(self, key: str, value: Any) -> None:
-        with _lock:
+        with self._write():
             self._set_value(str(key), value)
             if self._bound:
                 self._flush()
@@ -158,7 +183,7 @@ class Config(MutableMapping):
             raise KeyError(key)
 
     def __delitem__(self, key: str) -> None:
-        with _lock:
+        with self._write():
             if key not in self._config:
                 raise KeyError(key)
             del self._config[key]
@@ -214,7 +239,7 @@ class Config(MutableMapping):
             >>> config.update({"lr": 0.01, "epochs": 100})
             >>> config.update(lr=0.01, batch_size=32)
         """
-        with _lock:
+        with self._write():
             if __m is not None:
                 for k, v in parse(__m).items():
                     self._set_value(k, v)
@@ -271,7 +296,7 @@ class Config(MutableMapping):
             >>> config.pop("missing_key", "default")
             'default'
         """
-        with _lock:
+        with self._write():
             if key not in self._config:
                 if args:
                     return args[0]
@@ -293,7 +318,7 @@ class Config(MutableMapping):
             >>> len(config)
             0
         """
-        with _lock:
+        with self._write():
             self._config.clear()
             self._sort.clear()
             self.__dict__["_seq"] = 0
@@ -311,7 +336,8 @@ class _ConfigProxy:
 
     @property
     def _target(self) -> Config:
-        return _active_run_config if _active_run_config is not None else _global_config
+        active = _active_run_config
+        return active if active is not None else _global_config
 
     def __getitem__(self, key):
         return self._target[key]

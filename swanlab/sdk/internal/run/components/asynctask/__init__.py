@@ -114,7 +114,7 @@ class AsyncTaskManager:
             kwargs = {}
 
         if mode == "asyncio":
-            future = self._submit_asyncio(func, args, kwargs)
+            future = Future()
         elif mode == "threading":
             future = self._ensure_thread_pool().submit(func, *args, **kwargs)
         elif mode == "spawn":
@@ -134,6 +134,8 @@ class AsyncTaskManager:
             raise ValueError(f"Invalid mode: {mode!r}, expected one of 'asyncio', 'threading', 'spawn', 'fork'")
 
         handle = _TaskHandle(future, asyncio.get_running_loop() if mode == "asyncio" else None)
+        if mode == "asyncio":
+            self._submit_asyncio(func, args, kwargs, handle)
         with self._handles_lock:
             self._handles.append(handle)
         future.add_done_callback(lambda f: self._on_done(f, step, on_success, on_error, handle))
@@ -197,25 +199,53 @@ class AsyncTaskManager:
     # asyncio 桥接
     # ----------------------------------
 
-    @staticmethod
-    def _submit_asyncio(func: Callable, args: tuple, kwargs: dict) -> Future:
-        """将协程函数提交到当前事件循环，桥接为 concurrent.futures.Future。"""
-        loop = asyncio.get_running_loop()
-        bridge = Future()
+    def _submit_asyncio(self, func: Callable, args: tuple, kwargs: dict, handle: _TaskHandle) -> None:
+        """桥接双方的取消。Future 取消只代表收到请求，Task 退出后才能让 finish 放行。"""
+        loop = handle.loop
+        assert loop is not None
+        bridge = handle.future
 
         async def _run():
             with worker.async_task():
-                try:
-                    result = await func(*args, **kwargs)
-                    bridge.set_result(result)
-                except asyncio.CancelledError:
-                    bridge.cancel()
-                    raise
-                except Exception as e:
-                    bridge.set_exception(e)
+                if not bridge.cancelled():
+                    return await func(*args, **kwargs)
 
-        loop.create_task(_run())
-        return bridge
+        task = loop.create_task(_run())
+
+        def cancel_task(future: Future) -> None:
+            if not future.cancelled() or task.done():
+                return
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is loop:
+                # 同一循环中立即取消，避免已经排队的唤醒回调抢先恢复协程。
+                task.cancel()
+            else:
+                loop.call_soon_threadsafe(task.cancel)
+
+        @worker.async_task()
+        def complete(done: asyncio.Task) -> None:
+            try:
+                if done.cancelled():
+                    bridge.cancel()
+                    # Future.cancel() 不唤醒 concurrent.futures.wait / as_completed 的等待者。
+                    bridge.set_running_or_notify_cancel()
+                    return
+                # 即使调用者已取消，也要取走异常，避免事件循环报告未处理异常。
+                error = done.exception()
+                if bridge.set_running_or_notify_cancel():
+                    if error is None:
+                        bridge.set_result(done.result())
+                    else:
+                        bridge.set_exception(error)
+            finally:
+                if bridge.cancelled():
+                    self._release(handle)
+
+        bridge.add_done_callback(cancel_task)
+        task.add_done_callback(complete)
 
     # ----------------------------------
     # 回调（在 api-lock 之外运行）
@@ -229,6 +259,11 @@ class AsyncTaskManager:
         on_error: Optional[Callable[[], None]],
         handle: _TaskHandle,
     ) -> None:
+        if future.cancelled():
+            # 已取消的排队任务不触发业务回调。协程可能尚在执行 finally，由 complete 清理。
+            if handle.loop is None:
+                self._release(handle)
+            return
         # noinspection PyBroadException
         try:
             result = future.result()
@@ -238,7 +273,9 @@ class AsyncTaskManager:
             if on_error is not None:
                 on_error()
         finally:
-            # 从 _handles 中移除已完成的 handle，防止无限增长
-            with self._handles_lock:
-                self._handles.remove(handle)
-            handle.callback_done.set()
+            self._release(handle)
+
+    def _release(self, handle: _TaskHandle) -> None:
+        with self._handles_lock:
+            self._handles.remove(handle)
+        handle.callback_done.set()

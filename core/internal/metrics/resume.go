@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/builder"
@@ -41,6 +42,7 @@ type ResumeResult struct {
 // ResumeWatermarks 保存恢复启动前各列已落盘的最高 step 和终端行号。
 // 断网期间新写的记录不能证明之前已追平云端。
 type ResumeWatermarks struct {
+	records int64
 	epoch   int64
 	columns map[string]columnWatermark
 }
@@ -58,13 +60,25 @@ func checkResumeKind(key string, local, cloud Kind) error {
 	return nil
 }
 
+// HasRecovery 表示本次重建需要恢复前一次未完成的云端核验。
+func (r *RebuildResult) HasRecovery() bool {
+	return r != nil && r.recovery != nil
+}
+
 // BeginResume 在接受新记录前保存各列最高 step，并开始跟踪新增记录的最低 step。
-// 只跟踪已有列，云端出现本地原先没有的列时始终拒绝自动补传。
+// 重启时复用首次断网前的快照，保留重建过程中已发现的待核验记录。
 func (r *RebuildResult) BeginResume() ResumeWatermarks {
 	if r == nil || r.Metrics == nil {
 		return ResumeWatermarks{}
 	}
-	w := ResumeWatermarks{epoch: r.Epoch, columns: make(map[string]columnWatermark, r.Metrics.Len())}
+	if r.recovery != nil {
+		return *r.recovery
+	}
+	return r.snapshot()
+}
+
+func (r *RebuildResult) snapshot() ResumeWatermarks {
+	w := ResumeWatermarks{records: r.Records, epoch: r.Epoch, columns: make(map[string]columnWatermark, r.Metrics.Len())}
 	for key, m := range r.Metrics.metrics {
 		step := m.minStep
 		if !m.steps.IsEmpty() {
@@ -114,8 +128,12 @@ func (w ResumeWatermarks) ApplyResume(current *RunMetrics, cloud *ResumeResult) 
 //
 // 摘要中出现重复 key 视为云端数据异常，返回错误。
 func NewFromSummary(s *Summary) (*ResumeResult, error) {
-	return MergeSummary(nil, s)
+	res := &ResumeResult{Metrics: New(), GlobalStep: -1, GlobalSystemStep: -1}
+	return mergeSummary(res, s)
 }
+
+// ErrReplayConflict 表示断网期间保存的记录无法安全补传到已有云端历史。
+var ErrReplayConflict = errors.New("cannot safely replay unverified local records")
 
 // MergeSummary 把本地 Rebuild 结果与可选云端摘要合并：
 //
@@ -132,6 +150,22 @@ func MergeSummary(local *RebuildResult, s *Summary) (*ResumeResult, error) {
 		res.GlobalStep = local.GlobalStep
 		res.GlobalSystemStep = local.GlobalSystemStep
 	}
+	if s != nil && local.HasRecovery() && local.recovery.records < local.Records {
+		// 正常联网重启也必须先核验上次断网写入的记录。云端不能领先或新增列，
+		// 因此检查通过后全局步数和日志行号沿用本地值即可。
+		cloud, err := NewFromSummary(s)
+		if err != nil {
+			return nil, err
+		}
+		if err := local.recovery.ApplyResume(res.Metrics, cloud); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrReplayConflict, err)
+		}
+		return res, nil
+	}
+	return mergeSummary(res, s)
+}
+
+func mergeSummary(res *ResumeResult, s *Summary) (*ResumeResult, error) {
 	if s == nil {
 		return res, nil
 	}

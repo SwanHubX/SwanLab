@@ -125,6 +125,30 @@ def test_malformed_experiment_response_raises_api_error(monkeypatch, data, stage
         get.assert_not_called()
 
 
+@pytest.mark.parametrize("data", [{}, {"code": "not_found", "message": "no run"}, {"cuid": 42}, {"ok": True}])
+def test_resume_must_rejects_invalid_lookup_before_post(monkeypatch, data):
+    post = MagicMock()
+    monkeypatch.setattr(experiment_api.client, "get", MagicMock(return_value=SimpleNamespace(data=data)))
+    monkeypatch.setattr(experiment_api.client, "post", post)
+    with pytest.raises(ApiError, match="existing experiment"):
+        _call_create_or_resume(resume="must")
+    post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "lookup", [{"cuid": "experiment-id"}, {"name": "legacy"}, {"createdAt": "2024-07-01T00:00:00Z"}]
+)
+def test_resume_must_accepts_partial_lookup_but_rejects_creation(monkeypatch, lookup):
+    monkeypatch.setattr(experiment_api.client, "get", MagicMock(return_value=SimpleNamespace(data=lookup)))
+    data = _experiment_data(createdAt="2024-07-01T00:00:00Z")
+    post = MagicMock(side_effect=[_post_resp(data, 200), _post_resp({}, 201)])
+    monkeypatch.setattr(experiment_api.client, "post", post)
+    assert _call_create_or_resume(resume="must") == (data, False)
+    with pytest.raises(RuntimeError, match="resume=must"):
+        _call_create_or_resume(resume="must")
+    assert post.call_count == 2
+
+
 def test_missing_experiment_cuid_does_not_request_detail(monkeypatch):
     get = MagicMock()
     monkeypatch.setattr(experiment_api.client, "post", MagicMock(return_value=_post_resp({"name": "test"}, 200)))

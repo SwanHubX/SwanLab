@@ -70,6 +70,16 @@ def create_or_resume_experiment(
         # 本地缺少 run_id 仍由上面的 ValueError 直接报错。
         existing = client.get(f"/project/{username}/{project}/runs/{run_id}", retries=retries)
         _require_experiment_object(existing.data, "GET")
+        # 旧服务端可只返回部分实验字段，不能把网关的空对象或错误响应当作存在证明。
+        fields = [existing.data.get(key) for key in ("cuid", "slug", "name", "createdAt")]
+        if (
+            ("code" in existing.data and "message" in existing.data)
+            or not any(fields)
+            or any(value is not None and not isinstance(value, str) for value in fields)
+        ):
+            raise ApiError(
+                method="GET", code="invalid_experiment", message="Expected an existing experiment.", retryable=False
+            )
     labels = [{"name": tag} for tag in tags] if tags else []
     current_ts = Timestamp()
     current_ts.GetCurrentTime()
@@ -92,11 +102,16 @@ def create_or_resume_experiment(
     # 200代表实验已存在，开启更新模式
     # 201代表实验不存在，新建实验
     # NOTE: 后端返回值没有携带createdAt字段，如果实验不存在则使用上报的 createdAt（当前时刻）作为实验创建时间，否则再请求一次获取实验创建时间
+    is_new_experiment = resp.raw.status_code == 201
+    if resume == "must" and is_new_experiment:
+        # 实验已在服务端创建，重试会把刚创建的空实验当成已有历史。
+        raise RuntimeError(
+            "resume=must: server created a new experiment instead of resuming the existing one; refusing to upload"
+        )
     _require_experiment_object(resp.data, "POST")
     experiment: InitExperimentType = resp.data
     if not isinstance(experiment.get("cuid"), str) or not experiment["cuid"]:
         raise ApiError(method="POST", code="invalid_experiment", message="Missing experiment cuid.", retryable=False)
-    is_new_experiment = resp.raw.status_code == 201
     if is_new_experiment:
         experiment["createdAt"] = reported_at
     elif not experiment.get("createdAt"):
@@ -116,7 +131,7 @@ def create_or_resume_experiment(
                 retryable=False,
             )
         experiment["createdAt"] = created_at_for_response
-    return resp.data, resp.raw.status_code == 201
+    return resp.data, is_new_experiment
 
 
 def _validate_summary(data: object) -> None:

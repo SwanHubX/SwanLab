@@ -519,6 +519,9 @@ func (s *CoreService) validateLifecycleEpoch(sessionID string, epoch uint64, all
 // 服务端响应/协议/网络错误统一映射为 Unavailable，让 SDK 进入 on_online_error
 // 的恢复或降级路径，而不是因服务端状态中断训练；本地配置/参数错误仍沿用 managerStatus。
 func managerStartStatus(err error) error {
+	if errors.Is(err, manager.ErrResumeCreated) {
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
+	}
 	if client.IsAuthenticationError(err) {
 		return rpcstatus.Error(rpcstatus.Unauthenticated, err.Error())
 	}

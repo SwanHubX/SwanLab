@@ -3,6 +3,7 @@
 import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Iterator, Optional
 
 from swanlab.sdk.internal.pkg import fork
@@ -12,11 +13,20 @@ ASYNC_LOG = "async_log worker"
 
 # copy_context().run 可以切换协程上下文，不能让它覆盖专用线程的身份。
 _thread = threading.local()
-_task: ContextVar[Optional[str]] = ContextVar("swanlab_worker", default=None)
+
+
+@dataclass
+class _AsyncScope:
+    # 子任务与 to_thread 会复制上下文。共享有效期，让它们在原任务结束后解除限制。
+    active: bool = True
+
+
+_task: ContextVar[Optional[_AsyncScope]] = ContextVar("swanlab_worker", default=None)
 
 
 def current() -> Optional[str]:
-    return getattr(_thread, "role", None) or _task.get()
+    scope = _task.get()
+    return getattr(_thread, "role", None) or (ASYNC_LOG if scope and scope.active else None)
 
 
 def mark_async_worker() -> None:
@@ -44,8 +54,10 @@ def consumer_thread() -> Iterator[None]:
 
 @contextmanager
 def async_task() -> Iterator[None]:
-    token = _task.set(ASYNC_LOG)
+    scope = _AsyncScope()
+    token = _task.set(scope)
     try:
         yield
     finally:
+        scope.active = False
         _task.reset(token)

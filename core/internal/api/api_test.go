@@ -192,6 +192,42 @@ func TestCreateExperimentResumeMustRequiresExisting(t *testing.T) {
 	}
 }
 
+func TestResumeMustChecksLookupBeforePost(t *testing.T) {
+	for _, body := range []string{"", "<html>bad gateway</html>", "null", "[]", "{}", `{"cuid":42}`, `{"ok":true}`, `{"code":"not_found","message":"no run"}`} {
+		t.Run(body, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.Handle(http.MethodGet, "/api/project/alice/demo/runs/r", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, body)
+			})
+			svc, _ := newTestClient(t, cloud, client.Options{})
+			_, _, err := svc.CreateOrResumeExperiment(context.Background(), CreateExperimentParams{
+				Username: "alice", Project: "demo", Name: "demo", RunID: "r", Resume: ResumeMust,
+			})
+			if !client.IsInvalidResponse(err) || cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment") != 0 {
+				t.Fatalf("lookup %q: got %v, want protocol error before POST", body, err)
+			}
+		})
+	}
+}
+
+func TestResumeMustAllowsPartialLookupButRejectsCreation(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	svc, _ := newTestClient(t, cloud, client.Options{})
+	params := CreateExperimentParams{Username: "alice", Project: "demo", Name: "demo", RunID: "r", Resume: ResumeMust}
+	cloud.ServeExperiment(clienttest.ExperimentSpec{Cuid: "r", Status: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z"})
+	for _, data := range []map[string]string{{"cuid": "r"}, {"name": "legacy"}, {"createdAt": "2026-01-02T00:00:00Z"}} {
+		cloud.ServeJSON(http.MethodGet, "/api/project/alice/demo/runs/r", http.StatusOK, data)
+		if _, created, err := svc.CreateOrResumeExperiment(context.Background(), params); err != nil || created {
+			t.Fatalf("lookup %v: created=%t err=%v", data, created, err)
+		}
+	}
+	// 即便新建响应体为空，也不能将其归类为允许重试的普通协议错误。
+	cloud.ServeJSON(http.MethodPost, "/api/project/alice/demo/experiment", http.StatusCreated, nil)
+	if _, _, err := svc.CreateOrResumeExperiment(context.Background(), params); !errors.Is(err, ErrResumeCreated) {
+		t.Fatalf("unexpected creation: got %v, want ErrResumeCreated", err)
+	}
+}
+
 // TestCreateExperimentResumeMustRequiresRunID 覆盖 resume=must 时缺少 run_id。
 func TestCreateExperimentResumeMustRequiresRunID(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
