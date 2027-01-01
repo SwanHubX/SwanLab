@@ -10,7 +10,6 @@ import swanlab
 
 
 def _start_run(callback):
-    swanlab.require("core_python")
     settings = swanlab.Settings.model_validate(
         {"probe": {"hardware": False, "monitor": False, "git": False, "requirements": False}}
     )
@@ -80,9 +79,17 @@ def _finish_during_flush():
     assert not swanlab.has_run()
 
 
+def _exercise(scenario, backend):
+    swanlab.require(backend)
+    scenario()
+
+
+@pytest.mark.parametrize("backend", ["core_python", "core"])
 @pytest.mark.parametrize("scenario", [_reenter_on_flush, _finish_during_flush])
-def test_log_flush_callback_does_not_deadlock(scenario):
-    proc = multiprocessing.get_context("spawn").Process(target=scenario)
+def test_log_flush_callback_does_not_deadlock(scenario, backend, request):
+    if backend == "core":
+        request.getfixturevalue("require_core_binary")
+    proc = multiprocessing.get_context("spawn").Process(target=_exercise, args=(scenario, backend))
     proc.start()
     try:
         proc.join(timeout=20)
