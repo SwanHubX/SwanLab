@@ -1,0 +1,50 @@
+{
+  "skills": {
+    "go-concurrency-patterns": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "2e5700b01f07d3469f99a60651a7205a819816145920fed75ad79256aae2345e",
+      "installMode": "copy",
+      "ref": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "skillPath": "plugins/systems-programming/skills/go-concurrency-patterns/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "improve-codebase-architecture": {
+      "commit": "7afa86d3a5dd96edde06ffa014e16c64e733681e",
+      "computedHash": "965b446a23b7a3d12bdeb8208fbf72be3dfd2f217ca4724a2078d9849a1bacd8",
+      "installMode": "copy",
+      "ref": "7afa86d3a5dd96edde06ffa014e16c64e733681e",
+      "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "python-performance-optimization": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "81a1369058d4089e208104bbfc384cd73eb6b62d654bda87cf33cb97ea296ccd",
+      "installMode": "copy",
+      "ref": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "skillPath": "plugins/python-development/skills/python-performance-optimization/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "python-testing-patterns": {
+      "commit": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "computedHash": "8113c05a831d4872c9294b0df26a335c09af423ee2e23d8b9b6817b300d96796",
+      "installMode": "copy",
+      "ref": "6bd882757248cbe78282d8625b61fec169bf3045",
+      "skillPath": "plugins/python-development/skills/python-testing-patterns/SKILL.md",
+      "source": "wshobson/agents",
+      "sourceType": "github"
+    },
+    "systematic-debugging": {
+      "commit": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "computedHash": "14693affd1af7c3c480d49856f25f3315dd19c418d9ec554da4890f533825153",
+      "installMode": "copy",
+      "ref": "522986dabe61efd8bee711a6ffe30df679cf6195",
+      "skillPath": "skills/systematic-debugging/SKILL.md",
+      "source": "obra/superpowers",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
