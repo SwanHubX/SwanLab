@@ -17,6 +17,7 @@ import threading
 import time
 import traceback
 from concurrent.futures import Future
+from contextlib import contextmanager
 from functools import cached_property, wraps
 from pathlib import Path
 from types import TracebackType
@@ -43,6 +44,7 @@ from swanlab.sdk.internal.pkg import adapter, console, fork, helper, safe, throt
 from swanlab.sdk.internal.run import greeting
 from swanlab.sdk.internal.run.components import Components
 from swanlab.sdk.internal.run.components.config import Config
+from swanlab.sdk.internal.run.components.consumer import in_consumer_thread
 from swanlab.sdk.internal.run.finish_retry import retry_finish_call
 from swanlab.sdk.internal.run.progress import run_with_progress
 from swanlab.sdk.internal.run.transforms import (
@@ -95,25 +97,31 @@ def _finish_on_signal(run: "Run", message: str, error: str) -> None:
         run.finish(state="aborted", error=error, async_log_timeout=0)
 
 
-def with_api(cmd: str, must_alive: bool = True):
-    """Run API 装饰器，统一处理：fork 检测、存活校验、线程安全
+@contextmanager
+def _api_scope(run: "Run", cmd: str, must_alive: bool = True):
+    # 子进程可能继承了其他线程持有的锁，必须先检查 fork。
+    if fork.is_forked(run._init_pid):
+        raise RuntimeError(
+            "SwanLab Run does not support fork yet. Use `multiprocessing.set_start_method('spawn')` "
+            "or call `swanlab.init()` in the child process."
+        )
+    with run._api_lock:
+        # 与 finish 的状态转换互斥，避免检查后才拿到锁时消费者已经停止。
+        if must_alive and not run.alive:
+            raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
+        yield
 
-    :param cmd: API 命令名，用于错误信息
-    :param must_alive: True 时要求 Run 存活，False 时仅做线程安全（如 finish 允许在非存活状态调用）
-    """
+
+def with_api(cmd: str, must_alive: bool = True, *, validate_only: bool = False):
+    """校验 Run 状态。转调 log() 的便捷方法只做入口校验，由 log() 负责加锁。"""
 
     def decorator(f):
         @wraps(f)
         def wrapper(self: "Run", *args, **kwargs):
-            if fork.is_forked(self._init_pid):
-                raise RuntimeError(
-                    "SwanLab Run does not support fork yet. Use `multiprocessing.set_start_method('spawn')` "
-                    "or call `swanlab.init()` in the child process."
-                )
-            if must_alive and not self.alive:
-                raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
-            with self._api_lock:
-                return f(self, *args, **kwargs)
+            with _api_scope(self, cmd, must_alive):
+                if not validate_only:
+                    return f(self, *args, **kwargs)
+            return f(self, *args, **kwargs)
 
         return wrapper
 
@@ -615,7 +623,6 @@ class Run:
     # ----------------------------------
     # 公开 API：只负责验证输入并发事件
     # ----------------------------------
-    @with_api("run.log()")
     def log(self, data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[bool] = None):
         """Log a dictionary of metrics for the current step.
 
@@ -629,7 +636,10 @@ class Run:
             deterministic rejections follow the existing drop-with-warning behavior. Flush failures
             never raise from ``log()``.
         """
-        self._log_impl(data, step)
+        with _api_scope(self, "run.log()"):
+            self._log_impl(data, step)
+        # consumer 在线程内同步执行用户回调，回调可能再次调用 define_metric 等 Run API。
+        # 等待 flush 时不能持有 _api_lock。
         with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
             if flush is None:
                 flush = self._ctx.config.settings.flush
@@ -638,7 +648,7 @@ class Run:
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
-        """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。"""
+        """log 的无锁内部实现，供 async_log 回调在 finish 等待异步任务时继续提交。"""
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
             console.error(f"Log data must be a dict, but got {type(data).__name__}. SwanLab will ignore this log.")
@@ -754,7 +764,7 @@ class Run:
             on_error=lambda: console.trace("swanlab.async_log run error"),
         )
 
-    @with_api("run.log_scalar()")
+    @with_api("run.log_scalar()", validate_only=True)
     def log_scalar(self, *, key: str, value: Union[float, int], step: Optional[int] = None):
         """
         Log a scalar value.
@@ -765,7 +775,7 @@ class Run:
         """
         self.log({key: value}, step=step)
 
-    @with_api("run.log_text()")
+    @with_api("run.log_text()", validate_only=True)
     def log_text(self, *, key: str, data: TextDatasType, caption: CaptionsType = None, step: Optional[int] = None):
         """
         A syntactic sugar for logging text data.
@@ -778,7 +788,7 @@ class Run:
         normalized_data = normalize_media_input(Text, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_image()")
+    @with_api("run.log_image()", validate_only=True)
     def log_image(
         self,
         *,
@@ -804,7 +814,7 @@ class Run:
         normalized_data = normalize_media_input(Image, data, mode=mode, caption=caption, size=size, file_type=file_type)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_audio()")
+    @with_api("run.log_audio()", validate_only=True)
     def log_audio(
         self,
         *,
@@ -826,7 +836,7 @@ class Run:
         normalized_data = normalize_media_input(Audio, data, caption=caption, sample_rate=sample_rate)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_video()")
+    @with_api("run.log_video()", validate_only=True)
     def log_video(
         self,
         *,
@@ -857,7 +867,7 @@ class Run:
         normalized_data = normalize_media_input(Video, data, caption=caption, fps=fps, format=format)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_echarts()")
+    @with_api("run.log_echarts()", validate_only=True)
     def log_echarts(
         self, *, key: str, data: EChartsDatasType, caption: CaptionsType = None, step: Optional[int] = None
     ):
@@ -872,7 +882,7 @@ class Run:
         normalized_data = normalize_media_input(ECharts, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_object3d()")
+    @with_api("run.log_object3d()", validate_only=True)
     def log_object3d(
         self, *, key: str, data: Object3DDatasType, caption: CaptionsType = None, step: Optional[int] = None
     ):
@@ -887,7 +897,7 @@ class Run:
         normalized_data = normalize_media_input(Object3D, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_molecule()")
+    @with_api("run.log_molecule()", validate_only=True)
     def log_molecule(
         self, *, key: str, data: MoleculeDatasType, caption: CaptionsType = None, step: Optional[int] = None
     ):
@@ -902,7 +912,7 @@ class Run:
         normalized_data = normalize_media_input(Molecule, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_html()")
+    @with_api("run.log_html()", validate_only=True)
     def log_html(self, *, key: str, data: HtmlDatasType, caption: CaptionsType = None, step: Optional[int] = None):
         """
         A syntactic sugar for logging HTML data.
@@ -915,7 +925,7 @@ class Run:
         normalized_data = normalize_media_input(Html, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_histogram()")
+    @with_api("run.log_histogram()", validate_only=True)
     def log_histogram(
         self,
         *,
@@ -1165,7 +1175,6 @@ class Run:
             results.append(str(rel_path))
         return results
 
-    @with_api("run.finish()", must_alive=False)
     def finish(
         self,
         state: FinishType = "success",
@@ -1178,24 +1187,28 @@ class Run:
         :param error: Optional error message, required when ``state`` is ``"crashed"``.
         :param async_log_timeout: Optional timeout for async_log tasks. None means no timeout.
         """
-        # 1. 状态校验
-        if not self.alive:
-            console.warning("SwanLab Run has already finished or has not started.")
-            return
-        state = state.lower()  # type: ignore
-        if not (this_state := fmt.safe_validate_state(cast(FinishType, state))):
-            console.error(f"Invalid state: {state}, allowed values are {get_args(FinishType)}")
-            return
-        if state == "crashed" and error is None:
-            console.warning("Crashed reason has been set to 'unknown' due to missing error message.")
-            error = "unknown"
-        self._stop_status_monitor()
-        if self.mode == "online" and not self._path:
-            self._sync_cloud_status()
-        had_cloud_path = bool(self._path)
-        greeting.goodbye(self._ctx, self)
-        # 2. 运行结束，清理组件
-        self._state = this_state
+        if in_consumer_thread():
+            raise RuntimeError("Cannot finish a Run from its background consumer thread")
+        # 锁内完成状态转换，拒绝后续提交。等待消费者退出时释放锁，让在途回调能检查状态。
+        with _api_scope(self, "run.finish()", must_alive=False):
+            # 1. 状态校验
+            if not self.alive:
+                console.warning("SwanLab Run has already finished or has not started.")
+                return
+            state = state.lower()  # type: ignore
+            if not (this_state := fmt.safe_validate_state(cast(FinishType, state))):
+                console.error(f"Invalid state: {state}, allowed values are {get_args(FinishType)}")
+                return
+            if state == "crashed" and error is None:
+                console.warning("Crashed reason has been set to 'unknown' due to missing error message.")
+                error = "unknown"
+            self._stop_status_monitor()
+            if self.mode == "online" and not self._path:
+                self._sync_cloud_status()
+            had_cloud_path = bool(self._path)
+            greeting.goodbye(self._ctx, self)
+            # 2. 运行结束，清理组件
+            self._state = this_state
         try:
             # 停止所有内部组件（async_log → terminal → config → consumer）
             self._components.stop(async_log_timeout=async_log_timeout)
@@ -1267,7 +1280,8 @@ def has_run() -> bool:
         ... else:
         ...     print("No active run")
     """
-    return _current_run is not None and _current_run.alive
+    run = _current_run
+    return run is not None and run.alive
 
 
 def get_run() -> Run:
@@ -1287,9 +1301,10 @@ def get_run() -> Run:
         >>> print(run.id)
         >>> swanlab.finish()
     """
-    if _current_run is None:
+    run = _current_run
+    if run is None:
         raise RuntimeError("No active Run. Call swanlab.init() first.")
-    return _current_run
+    return run
 
 
 def set_run(run: Run) -> None:

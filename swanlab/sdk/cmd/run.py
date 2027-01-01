@@ -13,25 +13,39 @@ _make_run_cmd 将 Run 上的方法包装为顶层 cmd 函数：
 并同步更新 swanlab/__init__.pyi 中的函数声明。
 """
 
+from functools import wraps
 from typing import Any, Callable
 
 from swanlab.sdk.cmd.guard import with_cmd_lock, with_run
 from swanlab.sdk.internal.run import Run, get_run
+from swanlab.sdk.internal.run.components.consumer import in_consumer_thread
 
 
 def _make_run_cmd(method_name: str) -> Callable:
     run_method = getattr(Run, method_name)
-    allow_finished = method_name == "finish"
 
-    @with_cmd_lock
-    @with_run(method_name, allow_finished=allow_finished)
+    @with_run(method_name)
+    def resolve() -> Callable:
+        return getattr(get_run(), method_name)
+
+    resolve_locked = with_cmd_lock(resolve)
+
+    @wraps(run_method)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return getattr(get_run(), method_name)(*args, **kwargs)
+        # 普通调用仅在绑定 Run 时与 init / reinit 互斥，等待 flush 时不持有命令锁。
+        # 消费者回调不能等待命令锁：finish 可能正在持锁等待它退出。
+        method = resolve() if in_consumer_thread() else resolve_locked()
+        return method(*args, **kwargs)
 
-    wrapper.__name__ = method_name
-    wrapper.__wrapped__ = run_method  # type: ignore[attr-defined]
-    wrapper.__doc__ = run_method.__doc__
     return wrapper
+
+
+# 生命周期命令仍与 init / reinit 串行执行。
+@wraps(Run.finish)
+@with_cmd_lock
+@with_run("finish", allow_finished=True)
+def finish(*args: Any, **kwargs: Any) -> None:
+    return get_run().finish(*args, **kwargs)
 
 
 # ── 每新增一个公开方法，在此追加一行 ──────────────────────────────────────────
@@ -47,5 +61,4 @@ log_html = _make_run_cmd("log_html")
 log_histogram = _make_run_cmd("log_histogram")
 async_log = _make_run_cmd("async_log")
 define_metric = _make_run_cmd("define_metric")
-finish = _make_run_cmd("finish")
 save = _make_run_cmd("save")
