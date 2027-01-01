@@ -355,8 +355,10 @@ def test_resume_without_local_file_falls_back_to_offline(
     assert state.exp_creates == 0
 
 
-def _seed_unfinished_run(log_dir: Path, url: Optional[str] = None) -> tuple[str, Path]:
-    """模拟训练中断，留下已写入 step 1 到 3 的本地实验。"""
+def _seed_unfinished_run(
+    log_dir: Path, url: Optional[str] = None, *, steps: tuple[int, ...] = (1, 2, 3)
+) -> tuple[str, Path]:
+    """模拟训练中断，保留指定步数的本地实验。"""
     seed_run = swanlab.init(
         mode="online" if url else "offline",
         project="resume-recover",
@@ -367,7 +369,7 @@ def _seed_unfinished_run(log_dir: Path, url: Optional[str] = None) -> tuple[str,
     if url:
         assert seed_run.path == f"/@alice/resume-recover/{seed_run.id}"
     run_dir = Path(seed_run.dir)
-    for step in range(1, 4):
+    for step in steps:
         swanlab.log({"loss": float(step)}, step=step)
     # 排空前端消费线程并中止 Core，不写 finish 记录。
     seed_run._abort_init()
@@ -471,16 +473,32 @@ def test_existing_run_resume_respects_cloud_steps(
 
 
 @pytest.mark.parametrize("restart_offline", [False, True], ids=["online", "background-recovery"])
+@pytest.mark.parametrize(
+    "steps, cloud_step, pending_step, conflict",
+    [
+        ((1, 2, 3), 4, 4, "cloud step 4 exceeds local step 3"),
+        ((1, 3), 3, 2, "pending step 2 overlaps cloud history through step 3"),
+    ],
+    ids=["cloud-ahead", "sparse-overlap"],
+)
 def test_resume_conflict_survives_restart(
-    tmp_path, require_core_binary, start_mock_cloud, assert_no_owned_core_process, restart_offline
+    tmp_path,
+    require_core_binary,
+    start_mock_cloud,
+    assert_no_owned_core_process,
+    restart_offline,
+    steps,
+    cloud_step,
+    pending_step,
+    conflict,
 ):
-    """断网时新增的 step 4 与云端冲突。进程重启后也不能把它视为已核验的历史。"""
+    """重启后仍按首次断网前的逐列水位拒绝冲突，禁止把断网写入当成已核验的历史。"""
     log_dir = tmp_path / "logs"
-    run_id, run_dir = _seed_unfinished_run(log_dir)
+    run_id, run_dir = _seed_unfinished_run(log_dir, steps=steps)
     with start_mock_cloud(
         server_status=502,
         existing_cuids={run_id: run_id},
-        summary={"scalar": [{"key": "loss", "step": 4}]},
+        summary={"scalar": [{"key": "loss", "step": cloud_step}]},
     ) as cloud:
         state = cloud.state
 
@@ -497,11 +515,12 @@ def test_resume_conflict_survives_restart(
         interrupted = resume()
         try:
             assert not interrupted._path
-            interrupted.log({"loss": 4.0}, step=4, flush=True)
+            interrupted.log({"loss": float(pending_step)}, step=pending_step, flush=True)
             with state.lock:
                 state.server_status = 200
             _wait_for_cloud_resolution(interrupted)
             assert interrupted._cloud_state == CLOUD_STATE_FAILED
+            assert conflict in (interrupted._cloud_error or "")
             assert not interrupted._path
         finally:
             interrupted._abort_init()
@@ -524,12 +543,13 @@ def test_resume_conflict_survives_restart(
         assert state.stop_states == []
         assert restarted._cloud_state == CLOUD_STATE_FAILED
         assert not restarted._path
-        assert "overlap cloud history" in (restarted._cloud_error or "")
+        assert conflict in (restarted._cloud_error or "")
     assert_no_owned_core_process()
     with closing(DataStoreReader()) as reader:
         reader.open(run_dir / f"run-{run_id}.swanlab")
         records = (Record.FromString(data) for data in reader)
-        assert [r.scalar.step for r in records if r.HasField("scalar") and r.scalar.key == "loss"] == [1, 2, 3, 4, 5]
+        local_steps = [r.scalar.step for r in records if r.HasField("scalar") and r.scalar.key == "loss"]
+        assert local_steps == [*steps, pending_step, 5]
 
 
 def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
