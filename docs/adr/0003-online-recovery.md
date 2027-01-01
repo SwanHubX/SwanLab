@@ -2,71 +2,90 @@
 
 ## 背景
 
-训练可以在网络中断时继续写本地。此时 SDK 还无法证明目标工作区正确，也不知道云端已经收到哪些记录。若在恢复连接后直接补传，可能覆盖已有指标，或把记录发到另一个实验。
+在线训练需要在服务中断时保留记录，也要避免恢复后把记录写进错误的实验。断网期间本地步数继续增长，单看最新步数无法判断断网前是否已与云端对齐。
 
 ## 决策
 
-按故障发生的阶段决定处理方式。[`on_online_error`](../../swanlab/sdk/cmd/init.py) 只控制 `swanlab.init(mode="online")` 遇到云端故障时的行为。显式调用 [`swanlab.login()`](../../swanlab/sdk/cmd/login.py)、后台接入、已接入后的上传和退出各自处理错误。
+Python Core 提供进程内的基础实现。Go Core 是默认的增强实现，增加了后台接入、运行文件续写、跨重启历史校验和断点补传。两者独立实现 [CoreProtocol](../../swanlab/sdk/protocol/core.py)，由[后端工厂](../../swanlab/sdk/internal/context/components/core/__init__.py)选择。共同协议约定了操作和返回结果，重试与恢复能力由实现决定。
 
-### 在线启动策略
+例如，使用 API Key 启动新实验，登录持续返回 HTTP 502。默认策略下，Python Core 转为 `offline`，训练结束后可手动同步。Go Core 保持 `online`，先写本地，服务在训练结束前恢复时可以自动补传。若因二进制不可用而[回退到 Python](0001-core-backend-selection.md)，本次运行按 Python Core 的规则处理。
 
-| `on_online_error` | 遇到可按策略处理的云端故障 | 调用方可观察到的结果 |
+### 两端共用的启动规则
+
+[`on_online_error`](../../swanlab/sdk/cmd/init.py) 只控制 `swanlab.init(mode="online")` 遇到云端故障时的行为。显式调用 [`swanlab.login()`](../../swanlab/sdk/cmd/login.py)、已接入后的上传和退出各有独立的错误处理规则。
+
+| 策略 | Python Core | Go Core |
 | --- | --- | --- |
-| `"raise"` | 抛出异常，清理已启动的资源 | `init()` 不返回 Run。要求训练开始前已成功接入云端时选用 |
-| `"disabled"` | 转为禁用模式，不启动后台接入 | `run.mode == "disabled"`，后续日志不记录，没有可补传的数据 |
-| `"offline"`（默认） | 符合后台恢复条件时先写本地并尝试接入，否则转为离线模式 | 等待接入时 `run.mode == "online"`。转为 `"offline"` 后只保留本地记录，本次运行不会自行转回在线 |
+| `"offline"`（默认） | 转为离线，后续只记录到本地 | 符合恢复条件时保持在线并尝试后台接入，否则转为离线 |
+| `"disabled"` | 禁用记录，没有可供补传的新数据 | 同左，不启动后台接入 |
+| `"raise"` | 抛出异常，`init()` 不返回 Run | 同左，不启动后台接入 |
 
-后台恢复需要同时满足以下条件。
+进入离线模式或后台恢复时，SDK 关闭 `core.skip_store`，确保本次运行有本地存储。若切换模式后仍无法启动，SDK 抛出异常并清理启动资源。
 
-- 实际运行的是 [Go Core](0001-core-backend-selection.md)，配置了 API Key，策略为 `"offline"`。
-- 新实验使用 `resume="never"`。采用其他续跑策略时，指定的运行目录在首次启动 Core **之前**就要有非空的 `run-*.swanlab`，且能通过身份和文件校验。
-- 故障属于下表中允许后台接入的情况。交互式登录引导失败后直接按策略处理，不启动后台接入。
-
-进入后台恢复或离线模式时，SDK 关闭 `core.skip_store` 并准备本地目录。第一次在线尝试生成的文件不能用来取得续跑资格。若切换模式后启动仍失败，SDK 抛出异常，避免反复切换。
-
-### 首次启动如何分类
-
-以下结果以默认策略为准。标为「可后台接入」的错误在不满足上述条件时转为离线。选择 `"raise"` 或 `"disabled"` 时按策略表执行，标为「直接抛错」的错误除外。
-
-| 阶段与错误 | 处理 | 原因和处置 |
-| --- | --- | --- |
-| 参数、地址或本地文件错误 | 直接抛错 | 例如没有可用凭据且无法交互登录、地址或协议无效、`resume="must"` 缺少 ID、运行目录无权限、同一目录存在多个运行文件。先修正参数或目录 |
-| 登录或 Core 启动返回 401、403 | 转为离线，不启动后台接入 | 检查 API Key、工作区及项目权限。选择 `"raise"` 时报告 `AuthenticationError` |
-| 登录返回 2xx，但正文不是有效 JSON，或缺少有效的 `sid`、`expiredAt`、`userInfo.username` | 转为离线，不启动后台接入 | 无法建立可信会话。检查服务地址和网关响应，避免将错误页面当成登录成功 |
-| 连接中断、请求超时、主服务不可达、429、5xx | 可后台接入 | 先保留本地记录。只有指标服务不可用时，Go Core 仍可绑定实验，上传是否暂停取决于本地副本是否可用 |
-| 其他未处理的 HTTP 错误，包括 400、408、422 | 可后台接入 | 允许训练开始。后台再次收到这些状态时停止接入。HTTP 408 与本机等待响应超时的重试规则不同 |
-| 项目、实验或历史摘要响应无效 | 可后台接入 | 例如缺少实验标识、创建时间无效、摘要是错误对象、指标名重复或步数越界。后台再次校验失败时停止，不能把坏摘要当成空历史 |
-| 本地运行 ID、项目或显式工作区与历史不符 | 直接抛错 | 保留原文件，检查实验归属。Python Core 无法向已有运行文件追加，续接云端实验时须用新的本地目录 |
-| Core 进程启动、配置或本地通信初始化失败 | 直接抛错 | 检查二进制、启动日志和本地环境。只有运行启动请求阶段的特定 RPC 错误会进入云端故障分类 |
-
-[登录分类](../../swanlab/sdk/internal/pkg/client/__init__.py)查看首次认证异常的底层原因。网络和响应解析错误也可能由 `AuthenticationError` 包装，仅凭外层异常名无法判断凭据是否无效。[Go Core](../../swanlab/sdk/internal/core_go/config/errors.py) 在运行启动阶段把 `UNAUTHENTICATED` 归为认证失败，把 `UNAVAILABLE` 和 `DEADLINE_EXCEEDED` 交给启动策略。[Python Core](../../swanlab/sdk/internal/core_python/pkg/errors/__init__.py) 根据 HTTP 状态和异常类型分类，降级后不做后台接入。
-
-### 404 和 201 取决于请求目的
-
-| 请求 | 处理方式 |
+| 首次启动遇到的错误 | 两端的处理原则 |
 | --- | --- |
-| 查询项目返回 404 | 尝试创建项目并重新查询。创建接口返回 404 时可尝试兼容接口 |
-| `resume="must"` 查询实验返回 404，或返回 HTML、空对象、数组等无法识别的内容 | 本次尝试不发送创建实验请求。按启动策略处理，若后台复查仍失败则停止。降级后不能认为已续接指定实验 |
-| `resume="must"` 预检查成功，提交时却收到表示新建的 201 | 同步启动直接抛错，后台接入则标记失败。两种情况均停止上传和自动重试。服务端可能已经留下空实验，SDK 不会自行删除 |
-| 允许新建时收到 201，或续接已有实验时收到 200 | 新建时可采用上报的创建时间。已有实验缺少创建时间时再向服务端查询，不能用本机当前时间替代历史时间 |
+| 缺少凭据且无法交互登录、地址配置无效、强制续跑缺少 ID、目录不可写或本地文件身份不符 | 直接抛错。先检查参数、文件权限和实验归属 |
+| 登录或启动最终确认 401、403 | 按策略降级或抛出 `AuthenticationError`，首次认证失败不进入后台恢复。检查 API Key、工作区和项目权限 |
+| SDK 首次登录返回 2xx，但正文无法解析，或 `sid`、`expiredAt`、`userInfo.username` 无效 | 按策略降级或抛错，不启动后台接入。检查服务地址和网关响应。登录异常可能包装了网络或解析错误，[分类时检查底层原因](../../swanlab/sdk/internal/pkg/client/__init__.py) |
+| 连接中断、超时、未处理的非认证 HTTP 错误、项目或实验响应缺少必需字段、摘要格式错误 | 交给启动策略。采用默认策略时，按下文各后端的恢复规则执行 |
 
-请求顺序及响应校验见 [Go 实验接口](../../core/internal/api/api.go)和 [Python 实验接口](../../swanlab/sdk/internal/core_python/api/experiment.py)。
+相同的状态码在不同请求中含义不同。[Python 实验接口](../../swanlab/sdk/internal/core_python/api/experiment.py)和 [Go 实验接口](../../core/internal/api/api.go)都要保护已有实验。
 
-### 后台接入何时停止
+- **项目查询返回 404** 时尝试创建项目并重新查询。新建项目的接口返回 404 时，可以尝试兼容接口。
+- **`resume="must"` 查询实验返回 404 或无效内容** 时，本次尝试不提交创建请求。HTML、数组、空对象都不能证明实验存在。按启动策略处理，转为离线后不能认为已续接云端实验。
+- **强制续跑预检查通过，提交却返回 201** 时，服务端可能已经创建了空实验。同步启动直接抛错，后台接入则标记失败。两种情况均停止自动重试和上传，SDK 不自行删除该实验。
+- **允许新建时返回 201** 可使用上报的创建时间。已有实验返回 200 却缺少创建时间时，重新向服务端查询，避免用当前时间替代历史时间。摘要中重复的指标名、越界步数或错误对象不能作为有效历史。
 
-[后台接入](../../core/internal/manager/attach.go)依次完成认证、项目归属校验、实验创建或续接、历史核对。等待期间 `run.path` 和 `run.url` 会抛出 `ValueError`。接入成功后才能使用云端路径。接入失败后训练仍可写本地，`run.mode` 可能仍为 `"online"`。
+## Python Core
 
-| 接入时的结果 | 下一步 |
+[Python Core](../../swanlab/sdk/internal/core_python/core.py) 在训练进程中运行。它使用进程内的上传线程，不需要独立的可执行文件。写入 Core 时发生异常，协议层记录错误。已交付给上传线程的记录由线程单独处理网络重试。
+
+### 启动与续跑
+
+- 首次登录、项目和实验初始化对可重试请求采用[有限重试](../../swanlab/sdk/internal/pkg/client/session.py)，每个请求最多重试两次。请求结束后按[启动错误分类](../../swanlab/sdk/internal/core_python/pkg/errors/__init__.py)返回结果。例如 400、408、422、429 和 5xx 都可触发启动降级。
+- 转为 `offline` 后，`run.mode` 保持 `"offline"`，网络恢复也不会在该 Run 中重新接入。保存运行目录，待连接恢复后手动同步。
+- 可以在新日志目录中按 ID 续接已有云端实验。SDK 读取云端摘要，恢复指标步数和终端日志行号。显式指定的目录已有 `run-*.swanlab` 时，Python Core 无法追加写入，启动会报错。此时可换新目录续接云端实验，原目录中的未上传记录仍需单独核对。
+
+### 运行期上传与退出
+
+[上传线程](../../swanlab/sdk/internal/core_python/transport/worker/__init__.py)只处理已经接入的实验。以下规则针对[普通指标和日志上传](../../swanlab/sdk/internal/core_python/api/upload.py)。
+
+| 结果 | 处理 |
 | --- | --- |
-| 主服务健康检查失败 | 等待服务恢复，再随机错开重连时间 |
-| 网络中断、请求超时、429 或 5xx | 退避后重试。默认从 0.5 秒开始逐次加倍，最多 30 秒。较长的 `Retry-After` 可延长等待，仍受上限约束 |
-| 401 或 403 | 连续三次认证失败后停止。中间出现其他可重试错误会重置认证失败计数 |
-| 其他 4xx、响应协议错误、归属或历史冲突 | 停止接入，记录失败原因并标记 `CLOUD_STATE_FAILED`。保留运行目录供核对 |
-| `finish()` 时仍未接入 | 本地收尾后取消待接入任务，不再等待服务恢复。后续需由用户确认数据并决定是否同步 |
+| 网络异常、超时或 5xx | 保留待上传记录并退避重试，默认从 1 秒开始，带随机抖动，单次最多等待 10 秒 |
+| 4xx，包括 401、403、408 和 429 | 按[确定性失败](../../swanlab/exceptions.py)处理，对应记录不再重投，后续批次继续 |
+| 指标服务返回 202 | 通用 HTTP 客户端按成功处理。若服务端用 202 表示会话失效、数据未写入，Python Core 无法识别这次拒收 |
 
-### 续跑如何防止覆盖历史
+`finish()` 通知上传线程排空积压。提交结束记录失败时仍进入确认阶段以回收资源。正常排空后，SDK 上报实验终态。终态上报失败时，本地有完整记录才能据此恢复。开启 `skip_store` 且没有落盘时，云端终态可能未确认，也没有本地副本可供补传。
 
-Go Core [核对首条启动记录](../../core/internal/manager/resume/resume.go)中的运行 ID、项目和工作区。离线或恢复启动时省略工作区会沿用历史值。后台取到云端项目后，在创建或续接实验前复核归属，允许补齐旧记录中的空工作区。
+## Go Core
+
+[Go Core](../../swanlab/sdk/internal/core_go/core.py) 在独立进程中运行。多个训练进程可以共享同一个 Core 进程。SDK 通过本地通信提交批次，可携带幂等键。写入失败时，[消费者](../../swanlab/sdk/internal/run/components/consumer/__init__.py)依据结构化错误决定重试、拆批或终止该批。批次幂等键用于 SDK 与 Core 之间的重投，无法保证云端已逐条入库。
+
+### 启动与后台接入
+
+Go Core 启动前已选定后端。进程拉起或本地通道初始化失败时直接报错。[运行启动请求](../../swanlab/sdk/internal/core_go/config/errors.py)收到 `UNAUTHENTICATED` 时按认证失败处理，收到 `UNAVAILABLE` 或 `DEADLINE_EXCEEDED` 时交给启动策略。
+
+[鉴权探测](../../core/internal/client/auth.go)返回 401、403、404，或 200 但用户信息无效时，Go Core 会尝试兼容的 Cookie 登录。若登录成功，仍可继续在线运行。认证失败次数按完整接入尝试计算，单次探测返回 401 不会直接消耗一次失败额度。
+
+进入[后台接入](../../core/internal/manager/attach.go)需要同时满足以下条件。
+
+1. 实际使用 Go Core，已配置 API Key，使用默认的 `on_online_error="offline"`。
+2. 新实验使用 `resume="never"`。其他续跑策略需要在首次启动 Core 之前就有非空且可复用的本地运行文件。首次尝试生成的文件不能作为续跑依据。
+3. 失败来自可交给后台处理的云端请求。首次认证失败、SDK 登录响应无效或交互式登录引导失败时，直接按策略降级或抛错。
+
+等待接入时，训练继续写本地。`run.mode` 仍为 `"online"`，但 `run.path` 和 `run.url` 在接入成功前会抛出 `ValueError`。
+
+| 后台接入结果 | 下一步 |
+| --- | --- |
+| 主服务健康检查失败 | 等待服务恢复，随机错开重连时间。仅指标服务不可用时仍可绑定实验 |
+| 网络中断、请求超时、429、5xx | 默认从 0.5 秒开始指数退避，单次最多等待 30 秒。较长的 `Retry-After` 可延长等待，仍受上限约束 |
+| 最终认证失败 401 或 403 | 连续三次后停止。中间出现其他可重试错误会重置认证失败计数 |
+| 其他 4xx、协议错误、归属或历史冲突 | 停止自动接入，标记 `CLOUD_STATE_FAILED`，保留本地记录。例如 HTTP 408 在此阶段停止重试，本机请求超时则继续重试 |
+
+### 断网续跑和跨重启保护
+
+Go Core 可以通过 `run.dir` 复用未完成的运行目录。先[核对首条启动记录](../../core/internal/manager/resume/resume.go)中的运行 ID、项目和工作区。离线或恢复启动时省略工作区会沿用历史值。后台取得云端项目后，在创建或续接实验前复核归属，允许补齐旧记录中的空工作区。
 
 正常联网续跑可以按云端摘要推进步数。断网时若已接受新记录，SDK 必须先[逐列核对](../../core/internal/metrics/resume.go)断网前的历史和断网期间的新写入。云端存在本地原先没有的列、列类型冲突、云端日志行号或某列步数领先、补写的步数与云端历史重叠，都会阻止自动补传。
 
@@ -75,33 +94,32 @@ Go Core [核对首条启动记录](../../core/internal/manager/resume/resume.go)
 
 Go Core 在断网续跑接受新记录前，将[原始文件边界](../../core/internal/manager/resume/recovery.go)原子写入 `run-*.swanlab.recovery.json`。该文件标记断网前的历史，上传断点标记上传器已处理完的连续记录。重启时在同一次文件扫描中校验序号和偏移，使用最后一个有效边界还原各列步数和日志行号。边界损坏且上传断点无效时，从文件头核验。普通联网重启和再次断网重启都要复查，校验通过后才解除保护。没有恢复标记的旧文件无法追溯过去的断网边界。
 
-### 已接入后的上传与退出
+### 运行期上传与退出
 
-`on_online_error` 不会在训练中途切换模式。普通指标上传由 [Go 上传器](../../core/internal/uploader/dispatch.go)或 [Python 上传线程](../../swanlab/sdk/internal/core_python/transport/worker/__init__.py)处理。下表描述请求结束后，哪些记录还会进入下一轮上传。
+已接入后的[上传重试](../../core/internal/uploader/dispatch.go)独立于后台接入。连续三次认证失败的上限只适用于后台接入。普通指标和日志按以下规则处理。
 
-| 上传结果 | Go Core | Python Core |
-| --- | --- | --- |
-| 网络异常、超时、5xx | 保留待上传记录并退避重试 | 同左 |
-| HTTP 429 | 保留记录并重试 | 普通指标上传按确定性失败处理，该批记录不再重投 |
-| 401、403、408 及其他非 429 的 4xx | 鉴权兼容处理后仍失败则告警，停止重投对应记录，后续批次继续 | 停止重投对应记录，后续批次继续 |
-| 指标服务返回 202，表示会话无效、记录未写入 | 只有 200 算成功，202 按拒收处理 | [指标写入](../../swanlab/sdk/internal/core_python/api/upload.py)沿用通用 HTTP 成功判断，无法据此发现 202 拒收 |
+| 结果 | 处理 |
+| --- | --- |
+| 网络异常、请求超时、429、5xx | 保留记录并退避重试，默认从 1 秒开始，带随机抖动，单次最多等待 10 秒 |
+| 鉴权兼容处理后仍返回 401、403，或返回其他非 429 的 4xx | 告警并停止重投对应记录，后续批次继续 |
+| 指标服务返回 202 | 指标写入只接受 HTTP 200。202 视为服务端未写入，记录 `session_rejected` 并停止重投对应记录。排查时检查 Core 诊断日志 |
+| 站点健康检查发现服务不可用 | 有可靠本地副本时暂停上传，恢复后补传。仅出现写入失败告警时仍继续重试。开启 `skip_store` 或本地存储出错时，不依赖本地副本暂停上传 |
 
-两端对可重试记录采用带随机抖动的指数退避，默认从 1 秒开始，单次等待最长 10 秒。Go Core 的[站点健康检查](../../core/internal/manager/health.go)发现服务不可用且本地副本可靠时，可以暂停上传，恢复后补传。仅有写入失败告警时仍继续重试。使用 `skip_store` 或本地存储已经出错时，不能依靠本地副本暂停上传。
-
-已经绑定实验时，[`finish()`](../../core/internal/manager/finish.go) 等待积压记录处理完毕，再上报终态。持续断网时排空队列没有默认总超时。SDK 对提交终态和确认完成两个调用[分别最多尝试三次](../../swanlab/sdk/internal/run/finish_retry.py)，仅在本次调用产生新的可重试错误时重试，间隔 1 秒。此限制不约束上传轮数和整个退出耗时。
+[`finish()`](../../core/internal/manager/finish.go)先提交结束记录并完成本地收尾。接入仍在等待时，停止后台接入并保留本地记录。已经接入时，等待积压补传和上传排空，再上报终态。若提交结束记录最终失败，SDK 跳过确认阶段并关闭 Core。
 
 ## 取舍与恢复
 
-- 默认策略允许训练在云端不可用时继续。要求训练开始前确认实验存在时，同时指定 `resume="must"` 和 `on_online_error="raise"`，并提供目标实验 ID。
-- 上传进度和断点可能包含已经停止重试的记录。实验状态为 `FINISHED` 只说明终态已更新。需要验证数据完整性时，按实验 ID 读回关键指标的步数、值和日志。
-- 接入失败或终态未确认时，保留整个运行目录。检查凭据、工作区、实验 ID 和云端历史，确认本地副本完整且没有冲突后，再执行 `swanlab sync <运行目录>`。若开启了 `skip_store` 且没有落盘，或本地文件写入失败，不能保证能补回缺失记录。
+- 需要在训练开始前确认原实验存在时，提供实验 ID，同时指定 `resume="must"` 和 `on_online_error="raise"`。
+- 两端已接入后的上传排空都没有默认总超时，持续断网可能使 `finish()` 一直等待。SDK 对提交结束记录和确认完成[分别最多调用三次](../../swanlab/sdk/internal/run/finish_retry.py)，仅在本次调用产生新的可重试错误时重试，间隔 1 秒。此限制不约束上传轮数和整个退出耗时。
+- 上传进度和断点可能包含已经停止重试的记录。指标服务返回 202 后，两端仍可能显示 `Upload complete`，实验也可能进入 `FINISHED`。这两项分别表示上传队列已处理完、实验终态已更新。需要验证数据完整性时，按实验 ID 读回关键指标的步数、值和日志。
+- 接入失败或终态未确认时，保留整个运行目录。检查凭据、工作区、实验 ID 和云端历史，确认本地副本完整且没有冲突后，再执行 `swanlab sync <运行目录>`。若没有落盘或本地文件写入失败，无法保证补回缺失记录。
 
 ## 验证
 
-| 场景 | 测试 |
+| 范围 | 测试 |
 | --- | --- |
-| 登录响应异常、401/403、三种启动策略及本地配置错误 | [SDK 初始化](../../tests/unit/sdk/cmd/init/test_init_e2e.py) |
-| 强制续跑预检查、异常 201、摘要字段校验 | [Go API](../../core/internal/api/api_test.go)、[Python API](../../tests/unit/sdk/internal/core_python/api/test_experiment.py) |
-| 后台退避、认证失败次数、不可重试错误 | [后台接入](../../core/internal/manager/attach_test.go) |
-| 跨重启保留冲突记录、阻止上传、云端历史更正后恢复 | [SDK 端到端](../../tests/unit/sdk/internal/core_go/test_init_recover_e2e.py)、[Go 续跑](../../core/internal/manager/start_recover_test.go)、[边界校验](../../core/internal/manager/resume/recovery_test.go) |
-| 上传暂停与恢复、结束时停止接入、收尾调用重试 | [站点健康](../../core/internal/manager/health_test.go)、[Go 收尾](../../core/internal/manager/finish_test.go)、[SDK 重试](../../tests/unit/sdk/internal/run/test_finish_retry.py) |
+| 共用启动策略和退出重试 | [SDK 初始化](../../tests/unit/sdk/cmd/init/test_init_e2e.py)、[SDK 收尾](../../tests/unit/sdk/internal/run/test_finish_retry.py) |
+| Python Core 的实验校验、启动失败和终态上报 | [实验接口](../../tests/unit/sdk/internal/core_python/api/test_experiment.py)、[运行生命周期](../../tests/unit/sdk/internal/core_python/test_core_python.py) |
+| Go Core 的兼容登录、状态分类及强制续跑 | [鉴权协商](../../core/internal/client/auth_legacy_cookie_test.go)、[重试分类](../../core/internal/client/errors_test.go)、[实验接口](../../core/internal/api/api_test.go) |
+| Go Core 的后台接入、运行期暂停与退出 | [后台接入](../../core/internal/manager/attach_test.go)、[站点健康](../../core/internal/manager/health_test.go)、[Go 收尾](../../core/internal/manager/finish_test.go) |
+| Go Core 的跨重启冲突保护与历史更正后的恢复 | [SDK 端到端](../../tests/unit/sdk/internal/core_go/test_init_recover_e2e.py)、[Go 续跑](../../core/internal/manager/start_recover_test.go)、[边界校验](../../core/internal/manager/resume/recovery_test.go) |
