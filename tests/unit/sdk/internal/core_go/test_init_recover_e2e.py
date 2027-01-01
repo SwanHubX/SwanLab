@@ -302,18 +302,22 @@ def test_auth_401_degrades_offline_and_attach_three_401_reports_sync(
             state2.house_status = 200
             state2.login_status = 401
 
+        # verify 返回 401 后还会尝试 Cookie 登录，等 Core 处理完最后一次登录失败再结束 Run。
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
-            with state2.lock:
-                if state2.auth_verify_calls >= 3:
-                    break
+            run._sync_cloud_status()
+            if run._cloud_state == CLOUD_STATE_FAILED:
+                break
             time.sleep(0.05)
+        assert run._cloud_state == CLOUD_STATE_FAILED
         assert state2.auth_verify_calls >= 3
+        assert state2.exp_creates == 0
 
         run.log({"loss": 0.3}, step=1)
         run.finish()
-        with pytest.raises(ValueError, match="bad api key"):
+        with pytest.raises(ValueError, match="login status 401") as exc_info:
             _ = run.path
+        assert "probe_status=401" in str(exc_info.value)
 
     assert_no_owned_core_process()
     assert any("swanlab sync" in msg for msg in warnings)
