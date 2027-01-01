@@ -201,7 +201,7 @@ func (s *CoreService) DeliverRunStart(
 	}
 	result, err := s.runs.DeliverRunStart(ctx, settings, record)
 	if err != nil {
-		return nil, managerStatus(err)
+		return nil, managerStartStatus(err)
 	}
 	if result.Path == "" && settings.NormalizedMode() == config.ModeOnline && !settings.RecoverOnline {
 		s.cleanupDisconnectedSessions([]string{result.SessionID})
@@ -512,6 +512,24 @@ func (s *CoreService) validateLifecycleEpoch(sessionID string, epoch uint64, all
 		)
 	}
 	return nil
+}
+
+// managerStartStatus 将启动阶段错误映射为 RPC 状态码。
+//
+// 服务端响应/协议/网络错误统一映射为 Unavailable，让 SDK 进入 on_online_error
+// 的恢复或降级路径，而不是因服务端状态中断训练；本地配置/参数错误仍沿用 managerStatus。
+func managerStartStatus(err error) error {
+	if errors.Is(err, manager.ErrResumeCreated) {
+		return rpcstatus.Error(rpcstatus.FailedPrecondition, err.Error())
+	}
+	if client.IsAuthenticationError(err) {
+		return rpcstatus.Error(rpcstatus.Unauthenticated, err.Error())
+	}
+	var apiErr *client.APIError
+	if errors.As(err, &apiErr) || client.IsInvalidResponse(err) || errors.Is(err, manager.ErrServerUnreachable) {
+		return rpcstatus.Error(rpcstatus.Unavailable, err.Error())
+	}
+	return managerStatus(err)
 }
 
 // managerStatus 将 manager 层的领域错误转换为对应的 RPC 状态码。

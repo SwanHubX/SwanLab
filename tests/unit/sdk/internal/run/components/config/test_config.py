@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 
-from swanlab.sdk.internal.bus import ConfigEvent
+from swanlab.sdk.internal.bus import ConfigEvent, RunEmitter, worker
 from swanlab.sdk.internal.run.components.config import (
     Config,
     config,
@@ -40,6 +40,74 @@ def bound_config(tmp_path: Path) -> tuple[Config, MagicMock, Path]:
     config_file = tmp_path / "config.yaml"
     getattr(cfg, "_bindctx")(config_file, emit)
     return cfg, emit, config_file
+
+
+def test_callback_cannot_wait_for_writer_blocked_on_full_queue(tmp_path):
+    emitter = RunEmitter(maxsize=1)
+    emitting, rejected = threading.Event(), threading.Event()
+
+    def emit(event):
+        if "first" in event.content:
+            emitting.set()
+        emitter.emit(event)
+
+    cfg = create_run_config(tmp_path / "config.yaml", emit)
+
+    def callback():
+        with worker.consumer_thread():
+            try:
+                config.update({"late": 1})
+            except RuntimeError:
+                rejected.set()
+
+    writer = threading.Thread(target=cfg.set, args=("first", 1))
+    consumer = threading.Thread(target=callback)
+    writer.start()
+    try:
+        assert emitting.wait(2)
+        consumer.start()
+        assert rejected.wait(2)
+    finally:
+        initial = emitter.queue.get(timeout=2)
+        writer.join(timeout=2)
+        if consumer.ident is not None:
+            consumer.join(timeout=2)
+    assert not writer.is_alive() and not consumer.is_alive()
+    assert isinstance(initial, ConfigEvent) and initial.content == {}
+    first = emitter.queue.get(timeout=2)
+    assert isinstance(first, ConfigEvent) and list(first.content) == ["first"]
+    with worker.consumer_thread():
+        config["second"] = 2
+    second = emitter.queue.get(timeout=2)
+    assert isinstance(second, ConfigEvent) and list(second.content) == ["first", "second"]
+
+
+@pytest.mark.parametrize("skip_store", [False, True])
+def test_callback_full_queue_keeps_config_unchanged(tmp_path, skip_store):
+    emitter = RunEmitter(maxsize=1)
+    path = tmp_path / "config.yaml"
+    config["keep"] = 1
+    cfg = create_run_config(path, emitter.emit, skip_store=skip_store)
+    with worker.consumer_thread():
+        for operation in (lambda: cfg.set("late", 2), lambda: config.pop("keep"), cfg.clean):
+            with pytest.raises(RuntimeError, match="queue is full"):
+                operation()
+            assert dict(cfg) == {"keep": 1}
+    initial = emitter.queue.get_nowait()
+    assert isinstance(initial, ConfigEvent)
+    if skip_store:
+        assert not path.exists()
+    else:
+        assert yaml.safe_load(path.read_text()) == initial.content
+
+
+def test_late_callback_cannot_mutate_global_defaults():
+    create_unbound_run_config()
+    deactivate_run_config()
+    with worker.consumer_thread(), pytest.raises(RuntimeError):
+        config["late"] = True
+    config["default"] = 1
+    assert dict(create_unbound_run_config()) == {"default": 1}
 
 
 # ============================================================

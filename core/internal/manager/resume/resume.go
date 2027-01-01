@@ -17,6 +17,7 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/runctx"
 	"github.com/swanhubx/swanlab/core/internal/store"
 	recordv1 "github.com/swanhubx/swanlab/core/proto/swanlab/record/v1"
+	runv1 "github.com/swanhubx/swanlab/core/proto/swanlab/run/v1"
 )
 
 // ErrInvalidRunFile 表示已有的本地 run 文件不合法（如路径是目录、文件损坏或已完成运行）。
@@ -42,7 +43,14 @@ func LoadLocalRebuild(cfg config.Settings, run *runctx.RunContext) (*metrics.Reb
 	if info.IsDir() {
 		return nil, fmt.Errorf("%w: run path %q is a directory", ErrInvalidRunFile, runFile)
 	}
-	res, err := metrics.Rebuild(runFile)
+	var boundaries []store.Checkpoint
+	if cfg.NormalizedMode() == config.ModeOnline {
+		boundaries, err = recoveryBoundaries(run, runFile)
+		if err != nil {
+			return nil, fmt.Errorf("start: read recovery boundaries: %w", err)
+		}
+	}
+	res, err := metrics.Rebuild(runFile, boundaries...)
 	if err != nil {
 		return nil, fmt.Errorf("%w: rebuild local store %q: %w", ErrInvalidRunFile, runFile, err)
 	}
@@ -76,11 +84,19 @@ func ValidateStart(local *metrics.RebuildResult, target StartIdentity) error {
 		return fmt.Errorf("%w: existing run id %q does not match %q",
 			ErrInvalidRunFile, local.Start.GetId(), target.RunID)
 	}
-	if local.Start.GetProject() != target.Project {
-		return fmt.Errorf("%w: existing project %q does not match %q",
-			ErrInvalidRunFile, local.Start.GetProject(), target.Project)
+	return ValidateProject(local.Start, target)
+}
+
+// ValidateProject 对照历史记录检查项目归属。延迟接入时须在解析出云端项目后再次校验。
+func ValidateProject(start *runv1.StartRecord, target StartIdentity) error {
+	if start == nil {
+		return nil
 	}
-	existingSpace := local.Start.GetWorkspace()
+	if start.GetProject() != target.Project {
+		return fmt.Errorf("%w: existing project %q does not match %q",
+			ErrInvalidRunFile, start.GetProject(), target.Project)
+	}
+	existingSpace := start.GetWorkspace()
 	if existingSpace != target.Workspace && (!target.AllowEmptyWorkspace || existingSpace != "") {
 		return fmt.Errorf("%w: existing workspace %q does not match %q",
 			ErrInvalidRunFile, existingSpace, target.Workspace)

@@ -16,7 +16,7 @@ from swanlab.proto.swanlab.record.v1.record_pb2 import Record
 from swanlab.sdk.internal.core_python.api.upload import upload_resource
 from swanlab.sdk.internal.core_python.context import CoreContext
 from swanlab.sdk.internal.core_python.pkg.mime import guess_type
-from swanlab.sdk.internal.core_python.utils import get_buffer_size
+from swanlab.sdk.internal.core_python.pkg.stream import get_buffer_size
 from swanlab.sdk.internal.pkg import adapter, console
 from swanlab.sdk.internal.pkg.client.session import SessionWithRetry
 from swanlab.sdk.typings.core_python.api.upload import UploadMedia

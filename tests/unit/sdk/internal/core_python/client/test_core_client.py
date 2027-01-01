@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from swanlab.sdk.internal import runtime_client
 from swanlab.sdk.internal.core_python.client import (
     _get_client,
     exists,
@@ -66,12 +67,14 @@ def test_global_proxy_functions(mock_login, mock_base_url, mock_api_url):
     # 2. 正确初始化
     global_client = new("global-key", mock_base_url)
     assert exists() is True
+    assert runtime_client.exists()
+    assert runtime_client.current_api_key() == "global-key"
     assert global_client._api_key == "global-key"
     assert global_username() == "test-user"
 
     # 3. 重复初始化应该报错
     with pytest.raises(RuntimeError, match="already exists"):
-        new("another-key", mock_base_url)
+        runtime_client.new("another-key", mock_base_url)
 
     # 4. 测试全局快捷方法 (如 swanlab.client.get)
     global_client._expired_at = datetime.now(timezone.utc) + timedelta(days=30)
@@ -94,7 +97,7 @@ def test_global_proxy_functions(mock_login, mock_base_url, mock_api_url):
     )
 
     # 5. 销毁并验证
-    reset()
+    runtime_client.reset()
     assert exists() is False
     with pytest.raises(RuntimeError, match="not initialized"):
         reset()  # 再次销毁应报错

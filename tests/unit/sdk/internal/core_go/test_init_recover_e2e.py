@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import atexit
 import socket
 import time
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -13,10 +13,11 @@ import pytest
 import swanlab
 from swanlab.exceptions import AuthenticationError
 from swanlab.proto.swanlab.operation.v1.operation_pb2 import CLOUD_STATE_FAILED
+from swanlab.proto.swanlab.record.v1.record_pb2 import Record
 from swanlab.sdk.internal.core_python import client as py_client
 from swanlab.sdk.internal.pkg import console
-from swanlab.sdk.internal.run import clear_run
 from swanlab.sdk.internal.settings import Settings, set_global_settings
+from swanlab.sdk.internal.store import DataStoreReader
 
 
 @pytest.fixture(autouse=True)
@@ -58,17 +59,20 @@ def _base_settings(
     return Settings.model_validate(data)
 
 
-def _wait_for_cloud_attach(run: Any, timeout: float = 8.0) -> None:
-    """等待 Go Core 在后台恢复完成云端接入，再继续后续训练/结束流程。"""
+def _wait_for_cloud_resolution(run: Any, timeout: float = 8.0) -> None:
+    """等待后台接入成功或明确失败，避免在前端状态仍未同步时下结论。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         run._sync_cloud_status()
-        if run._path:
+        if run._path or run._cloud_state == CLOUD_STATE_FAILED:
             return
-        if run._cloud_state == CLOUD_STATE_FAILED:
-            pytest.fail(f"run {run.id} failed to attach: {run._cloud_error}")
         time.sleep(0.05)
-    pytest.fail(f"run {run.id} did not attach to mock cloud within {timeout}s")
+    pytest.fail(f"run {run.id} did not resolve cloud status within {timeout}s")
+
+
+def _wait_for_cloud_attach(run: Any, timeout: float = 8.0) -> None:
+    _wait_for_cloud_resolution(run, timeout)
+    assert run._path, f"run {run.id} failed to attach: {run._cloud_error}"
 
 
 def test_online_init_502_recovers_and_keeps_url_after_context_exit(
@@ -104,6 +108,34 @@ def test_online_init_502_recovers_and_keeps_url_after_context_exit(
     assert state.stop_states == ["FINISHED"]
 
 
+@pytest.mark.parametrize("status", [400, 408, 422])
+def test_online_startup_server_status_enters_recovery(
+    tmp_path: Path, status, require_core_binary, start_mock_cloud, assert_no_owned_core_process
+):
+    """正常启动时项目接口返回非认证 4xx，Go core 应进入恢复而非抛错中断训练。"""
+    if py_client.exists():
+        py_client.reset()
+    # 登录与 /api/auth/verify 正常，项目接口返回服务端状态
+    with start_mock_cloud(server_status=status, house_status=200, login_status=200) as cloud:
+        state = cloud.state
+        run = swanlab.init(
+            mode="online",
+            on_online_error="offline",
+            project="server-status-recover",
+            settings=_base_settings(cloud.url, tmp_path / "logs"),
+        )
+        assert run.mode == "online"
+        run.log({"loss": 0.5}, step=1)
+        started = time.monotonic()
+        run.finish()
+        assert time.monotonic() - started < 3.0
+        run_files = list(Path(run.dir).glob("run-*.swanlab"))
+        assert run_files and run_files[0].stat().st_size > 0
+
+    assert_no_owned_core_process()
+    assert state.exp_creates == 0
+
+
 @pytest.mark.parametrize(
     "cloud_kwargs",
     [
@@ -112,6 +144,7 @@ def test_online_init_502_recovers_and_keeps_url_after_context_exit(
             {"server_status": 200, "house_status": 200, "login_status": 500},
             id="retrying_cloud_attach",
         ),
+        pytest.param({"server_status": 400, "house_status": 400}, id="login_4xx_enters_recovery"),
     ],
 )
 def test_online_finish_abandons_pending_cloud_recovery(
@@ -273,18 +306,22 @@ def test_auth_401_degrades_offline_and_attach_three_401_reports_sync(
             state2.house_status = 200
             state2.login_status = 401
 
+        # verify 返回 401 后还会尝试 Cookie 登录，等 Core 处理完最后一次登录失败再结束 Run。
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
-            with state2.lock:
-                if state2.auth_verify_calls >= 3:
-                    break
+            run._sync_cloud_status()
+            if run._cloud_state == CLOUD_STATE_FAILED:
+                break
             time.sleep(0.05)
+        assert run._cloud_state == CLOUD_STATE_FAILED
         assert state2.auth_verify_calls >= 3
+        assert state2.exp_creates == 0
 
         run.log({"loss": 0.3}, step=1)
         run.finish()
-        with pytest.raises(ValueError, match="bad api key"):
+        with pytest.raises(ValueError, match="login status 401") as exc_info:
             _ = run.path
+        assert "probe_status=401" in str(exc_info.value)
 
     assert_no_owned_core_process()
     assert any("swanlab sync" in msg for msg in warnings)
@@ -318,6 +355,203 @@ def test_resume_without_local_file_falls_back_to_offline(
     assert state.exp_creates == 0
 
 
+def _seed_unfinished_run(
+    log_dir: Path, url: Optional[str] = None, *, steps: tuple[int, ...] = (1, 2, 3)
+) -> tuple[str, Path]:
+    """模拟训练中断，保留指定步数的本地实验。"""
+    seed_run = swanlab.init(
+        mode="online" if url else "offline",
+        project="resume-recover",
+        settings=_base_settings(url, log_dir)
+        if url
+        else Settings.model_validate({"log_dir": str(log_dir), "probe": {"monitor": False}}),
+    )
+    if url:
+        assert seed_run.path == f"/@alice/resume-recover/{seed_run.id}"
+    run_dir = Path(seed_run.dir)
+    for step in steps:
+        swanlab.log({"loss": float(step)}, step=step)
+    # 排空前端消费线程并中止 Core，不写 finish 记录。
+    seed_run._abort_init()
+    return seed_run.id, run_dir
+
+
+@pytest.mark.parametrize("policy", ["offline", "disabled", "raise"])
+def test_duplicate_cloud_summary_obeys_startup_policy(
+    tmp_path, require_core_binary, start_mock_cloud, assert_no_owned_core_process, policy
+):
+    """云端摘要重复定义同一指标是服务端响应错误，本地没有记录时按用户策略处理。"""
+    with start_mock_cloud(
+        existing_cuids={"existing": "existing"},
+        summary={"scalar": [{"key": "loss", "step": 1}, {"key": "loss", "step": 2}]},
+    ) as cloud:
+
+        def start():
+            return swanlab.init(
+                mode="online",
+                project="resume-recover",
+                resume="allow",
+                id="existing",
+                on_online_error=policy,
+                settings=_base_settings(cloud.url, tmp_path / "logs"),
+            )
+
+        if policy == "raise":
+            with pytest.raises(RuntimeError, match="metric already defined"):
+                start()
+        else:
+            with start() as run:
+                assert run.mode == policy
+                run.log({"loss": 1.0})
+
+        assert cloud.state.scalar_steps == []
+    assert_no_owned_core_process()
+
+
+@pytest.mark.parametrize(
+    "scenario", ["normal", "invalid_timestamp", "cloud_ahead", "outage", "kind_conflict", "error_body"]
+)
+def test_existing_run_resume_respects_cloud_steps(
+    tmp_path, require_core_binary, start_mock_cloud, assert_no_owned_core_process, scenario
+):
+    """正常续跑采用云端水位。断网时沿用本地工作区和步数，历史无法核实时只能写入本地。"""
+    log_dir = tmp_path / "logs"
+    if scenario in {"outage", "kind_conflict", "error_body"}:
+        # 模拟已在线建档的进程崩溃。重启请求不显式指定 workspace。
+        with start_mock_cloud() as seed:
+            run_id, run_dir = _seed_unfinished_run(log_dir, seed.url)
+        if py_client.exists():
+            py_client.reset()
+        set_global_settings(Settings())
+    else:
+        run_id, run_dir = _seed_unfinished_run(log_dir)
+    run_file = run_dir / f"run-{run_id}.swanlab"
+    initial_size = run_file.stat().st_size
+    outage = scenario in {"cloud_ahead", "outage"}
+    with start_mock_cloud(
+        server_status=502 if outage else 200,
+        existing_cuids={run_id: run_id},
+        summary={"scalar": [{"key": "loss", "step": 3 if scenario == "outage" else 100}]},
+    ) as cloud:
+        state = cloud.state
+        if scenario == "invalid_timestamp":
+            state.experiment_created_at = "invalid-timestamp"
+        elif scenario == "kind_conflict":
+            state.summary = {"media": [{"key": "loss", "step": 1}]}
+        elif scenario == "error_body":
+            state.summary = {"code": "server_error", "message": "summary unavailable"}
+        with swanlab.init(
+            mode="online",
+            on_online_error="offline",
+            resume="allow",
+            id=run_id,
+            project="resume-recover",
+            settings=_base_settings(cloud.url, log_dir, extra={"run": {"dir": run_dir.name}}),
+        ) as run:
+            run.log({"loss": 4.0})
+            if outage:
+                assert not run._path
+                with state.lock:
+                    state.server_status = 200
+            if scenario == "outage":
+                _wait_for_cloud_attach(run)
+                assert run.path == f"/@alice/resume-recover/{run_id}"
+            elif scenario == "normal":
+                assert run.path.endswith("/" + run_id)
+            else:
+                _wait_for_cloud_resolution(run)
+                assert run._cloud_state == CLOUD_STATE_FAILED
+                assert not run._path
+        if scenario in {"normal", "outage"}:
+            assert max(state.scalar_steps) == (101 if scenario == "normal" else 4)
+            assert state.stop_states == ["FINISHED"]
+        else:
+            assert state.scalar_steps == []
+            assert not state.stop_states
+            assert run_file.stat().st_size > initial_size
+    assert_no_owned_core_process()
+
+
+@pytest.mark.parametrize("restart_offline", [False, True], ids=["online", "background-recovery"])
+@pytest.mark.parametrize(
+    "steps, cloud_step, pending_step, conflict",
+    [
+        ((1, 2, 3), 4, 4, "cloud step 4 exceeds local step 3"),
+        ((1, 3), 3, 2, "pending step 2 overlaps cloud history through step 3"),
+    ],
+    ids=["cloud-ahead", "sparse-overlap"],
+)
+def test_resume_conflict_survives_restart(
+    tmp_path,
+    require_core_binary,
+    start_mock_cloud,
+    assert_no_owned_core_process,
+    restart_offline,
+    steps,
+    cloud_step,
+    pending_step,
+    conflict,
+):
+    """重启后仍按首次断网前的逐列水位拒绝冲突，禁止把断网写入当成已核验的历史。"""
+    log_dir = tmp_path / "logs"
+    run_id, run_dir = _seed_unfinished_run(log_dir, steps=steps)
+    with start_mock_cloud(
+        server_status=502,
+        existing_cuids={run_id: run_id},
+        summary={"scalar": [{"key": "loss", "step": cloud_step}]},
+    ) as cloud:
+        state = cloud.state
+
+        def resume():
+            return swanlab.init(
+                mode="online",
+                on_online_error="offline",
+                resume="allow",
+                id=run_id,
+                project="resume-recover",
+                settings=_base_settings(cloud.url, log_dir, extra={"run": {"dir": run_dir.name}}),
+            )
+
+        interrupted = resume()
+        try:
+            assert not interrupted._path
+            interrupted.log({"loss": float(pending_step)}, step=pending_step, flush=True)
+            with state.lock:
+                state.server_status = 200
+            _wait_for_cloud_resolution(interrupted)
+            assert interrupted._cloud_state == CLOUD_STATE_FAILED
+            assert conflict in (interrupted._cloud_error or "")
+            assert not interrupted._path
+        finally:
+            interrupted._abort_init()
+
+        assert state.scalar_steps == []
+        if restart_offline:
+            with state.lock:
+                state.server_status = 502
+        with resume() as restarted:
+            if restart_offline:
+                assert not restarted._path
+                with state.lock:
+                    state.server_status = 200
+            _wait_for_cloud_resolution(restarted)
+            restarted.log({"loss": 5.0}, step=5)
+
+        assert state.scalar_steps == []
+        assert state.series_keys == []
+        assert state.uploaded_files == 0
+        assert state.stop_states == []
+        assert restarted._cloud_state == CLOUD_STATE_FAILED
+        assert not restarted._path
+        assert conflict in (restarted._cloud_error or "")
+    assert_no_owned_core_process()
+    with closing(DataStoreReader()) as reader:
+        reader.open(run_dir / f"run-{run_id}.swanlab")
+        records = (Record.FromString(data) for data in reader)
+        local_steps = [r.scalar.step for r in records if r.HasField("scalar") and r.scalar.key == "loss"]
+        assert local_steps == [*steps, pending_step, 5]
+
+
 def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
     tmp_path: Path, require_core_binary, start_mock_cloud, assert_no_owned_core_process
 ):
@@ -326,23 +560,7 @@ def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
         py_client.reset()
 
     log_dir = tmp_path / "logs"
-    seed_run = swanlab.init(
-        mode="offline",
-        project="resume-recover",
-        settings=Settings.model_validate({"log_dir": str(log_dir), "probe": {"monitor": False}}),
-    )
-    run_id = seed_run.id
-    run_dir = Path(seed_run.dir)
-    for step in range(1, 4):
-        swanlab.log({"loss": float(step)}, step=step)
-    # 先停掉前端消费线程让离线标量真正落盘，再强行中止 Core 以模拟未 finish 的断电现场
-    seed_run._components.stop()
-    seed_core = seed_run._ctx.core
-    if seed_run._atexit_registered:
-        atexit.unregister(seed_run._handle_atexit)
-        seed_run._atexit_registered = False
-    clear_run()
-    seed_core.abort()
+    run_id, run_dir = _seed_unfinished_run(log_dir)
 
     with start_mock_cloud(server_status=502, house_status=502) as cloud:
         state = cloud.state

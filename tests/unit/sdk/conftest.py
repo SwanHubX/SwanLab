@@ -36,6 +36,7 @@ class MockCloudState:
         self.total_http_requests = 0
         self.auth_verify_calls = 0
         self.exp_creates = 0
+        self.experiment_created_at = "2026-01-02T00:00:00.000Z"
         self.exp_requests: List[Dict[str, Any]] = []
         self.created_cuids: Dict[str, str] = dict(existing_cuids or {})
         self.last_create_body: Dict[str, Any] = {}
@@ -171,7 +172,7 @@ def _create_mock_cloud(
                                 "cuid": exp_id,
                                 "slug": exp_id,
                                 "name": body.get("name", ""),
-                                "createdAt": "2026-01-02T00:00:00.000Z",
+                                "createdAt": state.experiment_created_at,
                             },
                         )
                         return

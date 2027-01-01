@@ -14,11 +14,12 @@
 >>> is_interactive()
 """
 
-from . import client, console, constraints, executor, fork, fs, helper, nrc, safe, scope, throttle, timer
+from . import client, console, constraints, env, executor, fork, fs, helper, nrc, safe, scope, throttle, timer
 
 __all__ = [
     "scope",
     "console",
+    "env",
     "helper",
     "safe",
     "nrc",

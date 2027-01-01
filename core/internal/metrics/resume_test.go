@@ -111,6 +111,39 @@ func TestResumeWatermarkRejectsHistory(t *testing.T) {
 	}
 }
 
+func TestApplyResumeRejectsOverlapWithoutChangingOtherColumns(t *testing.T) {
+	local := &RebuildResult{Metrics: New()}
+	m := local.Metrics
+	if _, err := m.CommitMedia(mediaRec("image", 5), &columnv1.ColumnRecord{ColumnType: columnv1.ColumnType_COLUMN_TYPE_IMAGE}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CommitHistogram(histogramRec("weights", 8), &columnv1.ColumnRecord{ColumnType: columnv1.ColumnType_COLUMN_TYPE_HISTOGRAM}); err != nil {
+		t.Fatal(err)
+	}
+	initial := local.BeginResume()
+	if ok, err := m.CommitMedia(mediaRec("image", 3), nil); !ok || err != nil {
+		t.Fatalf("pending image step 3 = (%v, %v)", ok, err)
+	}
+	if ok, err := m.CommitHistogram(histogramRec("weights", 0), nil); !ok || err != nil {
+		t.Fatalf("pending weights step 0 = (%v, %v)", ok, err)
+	}
+	cloud, err := NewFromSummary(&Summary{
+		Media:     []SummaryItem{{Key: "image", Step: 2}},
+		Histogram: []SummaryItem{{Key: "weights", Step: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.ApplyResume(m, cloud); err == nil {
+		t.Fatal("accepted a pending histogram point below the cloud watermark")
+	}
+	for _, key := range []string{"image", "weights"} {
+		if step, _ := m.MinStep(key); step != -1 {
+			t.Fatalf("MinStep(%q) after failure = %d, want -1", key, step)
+		}
+	}
+}
+
 func TestNewFromSummaryHistogram(t *testing.T) {
 	res, err := NewFromSummary(&Summary{Histogram: []SummaryItem{{Key: "weights", Step: 30}}})
 	if err != nil {
@@ -213,6 +246,33 @@ func TestMergeSummaryCombinesLocalAndCloud(t *testing.T) {
 	}
 	if pre := res.Metrics.PrecheckHistogram(histogramRec("weights", 7)); pre.NeedsColumn || pre.Decision != DecisionAccept {
 		t.Fatalf("precheck weights step 7 = %+v, want Accept", pre)
+	}
+}
+
+func TestMergeSummaryChecksKindAndPreservesMediaType(t *testing.T) {
+	local := &RebuildResult{Metrics: New()}
+	for _, typ := range []columnv1.ColumnType{
+		columnv1.ColumnType_COLUMN_TYPE_IMAGE,
+		columnv1.ColumnType_COLUMN_TYPE_UNSPECIFIED,
+	} {
+		key := typ.String()
+		col := &columnv1.ColumnRecord{ColumnKey: key, ColumnType: typ}
+		if err := local.Metrics.DefineMedia(key, col, 2); err != nil {
+			t.Fatal(err)
+		}
+		items := []SummaryItem{{Key: key, Step: 5}}
+		if _, err := MergeSummary(local, &Summary{Histogram: items}); !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("merging histogram into %v: %v, want ErrTypeMismatch", typ, err)
+		}
+		if step, _ := local.Metrics.MinStep(key); step != 2 {
+			t.Fatalf("conflict advanced %q to %d", key, step)
+		}
+		if _, err := MergeSummary(local, &Summary{Media: items}); err != nil {
+			t.Fatal(err)
+		}
+		if mt := local.Metrics.metrics[key]; mt.minStep != 5 || mt.column.GetColumnType() != typ {
+			t.Fatalf("unexpected merged metric: %+v", mt)
+		}
 	}
 }
 

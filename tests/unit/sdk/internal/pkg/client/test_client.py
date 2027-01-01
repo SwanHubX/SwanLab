@@ -113,6 +113,20 @@ def test_init_malformed_login_response_is_transient(mock_base_url):
     assert isinstance(exc.value.__cause__, ApiError)
 
 
+@pytest.mark.parametrize("field", ["username", "sid"])
+@pytest.mark.parametrize("value", [None, 42, "", "  "])
+def test_init_rejects_invalid_login_fields(mock_base_url, mock_login, field, value):
+    payload = mock_login.return_value
+    target = payload["userInfo"] if field == "username" else payload
+    target[field] = value
+
+    with pytest.raises(AuthenticationError, match="Invalid login response") as exc:
+        Client(api_key="test-key", base_url=mock_base_url)
+
+    assert isinstance(exc.value.__cause__, ApiError)
+    assert exc.value.__cause__.code == "invalid_login_response"
+
+
 def test_runtime_refresh_tolerates_connection_error(client):
     """运行中刷新鉴权失败时保持容错，不打断训练。"""
     client._expired_at = datetime.now(timezone.utc)

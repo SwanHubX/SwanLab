@@ -18,6 +18,7 @@ from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnRecord
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, MediaRecord, ScalarRecord, ScalarValue
 from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogRecord
+from swanlab.sdk.internal.bus import worker
 from swanlab.sdk.internal.bus.emitter import RunQueue
 from swanlab.sdk.internal.bus.events import (
     ConfigEvent,
@@ -424,6 +425,7 @@ class BackgroundConsumer(ConsumerProtocol):
             if wait_for > 0:
                 self._sleep(wait_for)
 
+    @worker.consumer_thread()
     def _run(self) -> None:
         stopping = False
         while True:

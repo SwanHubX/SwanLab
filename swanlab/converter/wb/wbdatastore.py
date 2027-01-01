@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import IO, Optional, Tuple, Union
 
 from swanlab.exceptions import DataStoreError
-from swanlab.sdk.internal.core_python.store import (
+from swanlab.sdk.internal.store import (
     LEVELDBLOG_BLOCK_LEN,
     LEVELDBLOG_FIRST,
     LEVELDBLOG_FULL,

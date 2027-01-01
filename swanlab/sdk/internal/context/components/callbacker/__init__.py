@@ -8,8 +8,7 @@
 from typing import TYPE_CHECKING, Dict, List, Optional
 
 from swanlab.sdk.internal.pkg import console, safe
-from swanlab.sdk.protocol import Callback
-from swanlab.sdk.typings.context import CallbacksType
+from swanlab.sdk.protocol.callbacker import Callback, CallbacksType
 
 
 class _CallbackManager:

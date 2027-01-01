@@ -11,6 +11,8 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/api"
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/cron/health"
+	"github.com/swanhubx/swanlab/core/internal/manager/resume"
+	"github.com/swanhubx/swanlab/core/internal/metrics"
 	"github.com/swanhubx/swanlab/core/internal/pkg/builder"
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 	"github.com/swanhubx/swanlab/core/internal/runctx"
@@ -68,7 +70,10 @@ func (t attachTiming) withDefaults() attachTiming {
 type attachParams struct {
 	factory    *client.Factory
 	start      *runv1.StartRecord
+	localStart *runv1.StartRecord
 	resumeMode api.ResumeMode
+	initial    metrics.ResumeWatermarks
+	recovery   resume.Recovery
 	timing     attachTiming
 	// 名称和颜色在第一次拿到项目信息后确定，后续重试复用，避免被重新生成。
 	name  string
@@ -264,6 +269,11 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 	if err = requireProjectMetadata(workspace, projectName, project.CUID, project.Path); err != nil {
 		return err
 	}
+	if err = resume.ValidateProject(params.localStart, resume.StartIdentity{
+		Workspace: workspace, Project: projectName, AllowEmptyWorkspace: true,
+	}); err != nil {
+		return fmt.Errorf("attach: cannot safely resume: %w", err)
+	}
 
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -280,7 +290,7 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 	}
 	runID := firstNonEmpty(params.start.GetId(), s.cfg.RunID)
 
-	experiment, _, err := apiClient.CreateOrResumeExperiment(attemptCtx, api.CreateExperimentParams{
+	experiment, isNew, err := apiClient.CreateOrResumeExperiment(attemptCtx, api.CreateExperimentParams{
 		Username:    workspace,
 		Project:     projectName,
 		Name:        params.name,
@@ -301,11 +311,26 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 			client.ErrInvalidResponse, experiment.CUID, experiment.Name,
 		)
 	}
+	if !isNew && params.resumeMode != api.ResumeNever {
+		// 在锁外查询云端历史，再与提交批次互斥地检查新增记录并设置后续写入下界。
+		cloud, resumeErr := restoreMetrics(attemptCtx, apiClient, project.CUID, experiment, params.resumeMode, isNew, nil)
+		if resumeErr == nil {
+			s.mu.Lock()
+			resumeErr = params.initial.ApplyResume(s.metrics, cloud)
+			s.mu.Unlock()
+		}
+		if resumeErr != nil {
+			return fmt.Errorf("attach: cannot safely resume: %w; check cloud history before running swanlab sync", resumeErr)
+		}
+	}
 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 
+	if err = params.recovery.Clear(); err != nil {
+		return err
+	}
 	res, err := s.buildCloudResources(cloudAttachParams{
 		http:           httpClient,
 		api:            apiClient,

@@ -12,6 +12,7 @@ from typing import IO, Any, cast
 
 import pytest
 
+from swanlab.sdk.internal import store
 from swanlab.sdk.internal.core_python.store import (
     LEVELDBLOG_BLOCK_LEN,
     LEVELDBLOG_DATA_LEN,
@@ -24,6 +25,12 @@ from swanlab.sdk.internal.core_python.store import (
     DataStoreWriter,
     NullDataStoreWriter,
 )
+
+
+def test_store_compatibility():
+    assert DataStoreReader is store.DataStoreReader
+    assert DataStoreWriter is store.DataStoreWriter
+
 
 # ---------------------------------------------------------------------------
 # helpers

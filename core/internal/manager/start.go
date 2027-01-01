@@ -25,6 +25,9 @@ import (
 	savev1 "github.com/swanhubx/swanlab/core/proto/swanlab/save/v1"
 )
 
+// ErrResumeCreated 表示服务端未满足必须续跑的约束，不能再次自动启动。
+var ErrResumeCreated = api.ErrResumeCreated
+
 type cloudBootstrap struct {
 	apiHost    string
 	http       *client.Client
@@ -206,8 +209,18 @@ func (m *Manager) DeliverRunStart(
 	if cfg.RecoverOnline {
 		return m.deliverRecoverStart(ctx, cfg, rec, run, resumeMode, local)
 	}
+	var recovery resume.Recovery
+	if resumeMode != api.ResumeNever {
+		recovery, err = resume.OpenRecovery(run, local, false)
+		if err != nil {
+			return nil, fmt.Errorf("start: read recovery boundary: %w", err)
+		}
+	}
 	boot, err := m.bootstrapCloud(ctx, cfg, rec, resumeMode, local)
 	if err != nil {
+		return nil, err
+	}
+	if err = recovery.Clear(); err != nil {
 		return nil, err
 	}
 	cfg.APIHost = boot.apiHost
@@ -315,6 +328,23 @@ func newRunSession(cfg config.Settings, run *runctx.RunContext, local *metrics.R
 	return s, globalStep, globalSystemStep, newExperiment
 }
 
+// prepareLocalStart 在无法在线解析默认工作区时沿用历史归属。显式指定的工作区仍须严格校验。
+func prepareLocalStart(cfg config.Settings, rec *runv1.StartRecord, local *metrics.RebuildResult) (*runv1.StartRecord, error) {
+	start := proto.Clone(rec).(*runv1.StartRecord)
+	if start.Workspace == "" && local != nil {
+		start.Workspace = local.Start.GetWorkspace()
+	}
+	if err := resume.ValidateStart(local, resume.StartIdentity{
+		RunID:               firstNonEmpty(start.GetId(), cfg.RunID),
+		Workspace:           start.GetWorkspace(),
+		Project:             start.GetProject(),
+		AllowEmptyWorkspace: cfg.NormalizedMode() == config.ModeOnline,
+	}); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidStartRecord, err)
+	}
+	return start, nil
+}
+
 // deliverRecoverStart 在云端暂不可用时先装配本地在线会话，并启动后台异步接入任务。
 func (m *Manager) deliverRecoverStart(
 	ctx context.Context,
@@ -328,13 +358,9 @@ func (m *Manager) deliverRecoverStart(
 		return nil, fmt.Errorf("%w: recover_online with resume=%s requires an existing local run file",
 			ErrInvalidStartRecord, resumeMode)
 	}
-	if err := resume.ValidateStart(local, resume.StartIdentity{
-		RunID:               firstNonEmpty(rec.GetId(), cfg.RunID),
-		Workspace:           rec.GetWorkspace(),
-		Project:             rec.GetProject(),
-		AllowEmptyWorkspace: true,
-	}); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidStartRecord, err)
+	start, err := prepareLocalStart(cfg, rec, local)
+	if err != nil {
+		return nil, err
 	}
 	normalizedHost, err := client.NormalizeHost(cfg.APIHost)
 	if err != nil {
@@ -347,6 +373,16 @@ func (m *Manager) deliverRecoverStart(
 	serverOK, houseOK := probe.Startup(ctx, serverProbe, houseProbe)
 	healthOpts := buildHealthOpts(cfg, serverProbe, houseProbe, !serverOK, serverOK && !houseOK)
 
+	// 必须在注册会话前拍下本地水位，此后训练线程会继续推进 s.metrics。
+	var initial metrics.ResumeWatermarks
+	var recovery resume.Recovery
+	if resumeMode != api.ResumeNever {
+		recovery, err = resume.OpenRecovery(run, local, true)
+		if err != nil {
+			return nil, fmt.Errorf("start: save recovery boundary: %w", err)
+		}
+		initial = local.BeginResume()
+	}
 	s, globalStep, globalSystemStep, newExperiment := newRunSession(cfg, run, local)
 	s.initDeferredAttach()
 
@@ -361,14 +397,15 @@ func (m *Manager) deliverRecoverStart(
 		return nil, fmt.Errorf("start: assemble recover session: %w", err)
 	}
 
-	start := proto.Clone(rec).(*runv1.StartRecord)
-	if local != nil && local.Start != nil {
+	var localStart *runv1.StartRecord
+	if local != nil {
+		localStart = local.Start
 		// 本地已有未完成的 StartRecord 时优先使用它的名称和颜色，保证恢复前后一致。
-		if local.Start.GetName() != "" {
-			start.Name = local.Start.GetName()
+		if localStart.GetName() != "" {
+			start.Name = localStart.GetName()
 		}
-		if local.Start.GetColor() != "" {
-			start.Color = local.Start.GetColor()
+		if localStart.GetColor() != "" {
+			start.Color = localStart.GetColor()
 		}
 	}
 	// 会话是否注册成功只能在 install 中确认。如果先启动连接任务，install 失败后
@@ -380,7 +417,10 @@ func (m *Manager) deliverRecoverStart(
 	s.startAttach(attachParams{
 		factory:    m.factory,
 		start:      proto.Clone(start).(*runv1.StartRecord),
+		localStart: localStart,
 		resumeMode: resumeMode,
+		initial:    initial,
+		recovery:   recovery,
 		timing:     m.attachTiming,
 	})
 
@@ -403,21 +443,17 @@ func (m *Manager) deliverLocalStart(
 	run *runctx.RunContext,
 	local *metrics.RebuildResult,
 ) (*StartResult, error) {
-	if err := resume.ValidateStart(local, resume.StartIdentity{
-		RunID:     firstNonEmpty(rec.GetId(), cfg.RunID),
-		Workspace: rec.GetWorkspace(),
-		Project:   rec.GetProject(),
-	}); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidStartRecord, err)
+	start, err := prepareLocalStart(cfg, rec, local)
+	if err != nil {
+		return nil, err
 	}
 	s, globalStep, globalSystemStep, newExperiment := newRunSession(cfg, run, local)
 
-	if err := s.open(sessionInit{cfg: cfg, run: run, resume: local}); err != nil {
+	if err = s.open(sessionInit{cfg: cfg, run: run, resume: local}); err != nil {
 		s.rollback()
 		return nil, fmt.Errorf("start: assemble local session: %w", err)
 	}
 
-	start := proto.Clone(rec).(*runv1.StartRecord)
 	sessionID, err := m.commitStartAndInstall(ctx, s, start, local)
 	if err != nil {
 		return nil, err
@@ -434,7 +470,7 @@ func (m *Manager) deliverLocalStart(
 // restoreMetrics 依据 resume 语义合并本地重建结果与云端摘要；两者均无时返回空状态。
 func restoreMetrics(
 	ctx context.Context,
-	client *api.Client,
+	apiClient *api.Client,
 	projectID string,
 	experiment *api.Experiment,
 	mode api.ResumeMode,
@@ -443,21 +479,22 @@ func restoreMetrics(
 ) (*metrics.ResumeResult, error) {
 	var cloud *metrics.Summary
 	if !isNew && mode != api.ResumeNever {
-		summary, err := client.ExperimentSummary(ctx, projectID, experiment.CUID, experiment.CreatedAt)
+		summary, err := apiClient.ExperimentSummary(ctx, projectID, experiment.CUID, experiment.CreatedAt)
 		if err != nil {
 			return nil, fmt.Errorf("start: fetch experiment summary: %w", err)
 		}
 		cloud = summaryFromAPI(summary)
 	}
-	if local != nil {
-		res, err := metrics.MergeSummary(local, cloud)
-		if err != nil {
-			return nil, fmt.Errorf("start: merge metrics: %w", err)
-		}
-		return res, nil
-	}
-	res, err := metrics.NewFromSummary(cloud)
+	res, err := metrics.MergeSummary(local, cloud)
 	if err != nil {
+		if errors.Is(err, metrics.ErrReplayConflict) {
+			return nil, fmt.Errorf("%w: cannot safely resume: %w", client.ErrInvalidResponse, err)
+		}
+		// 只映射已知的摘要错误，保留其他错误的分类。
+		if cloud != nil && (errors.Is(err, metrics.ErrColumnExists) || errors.Is(err, metrics.ErrEmptyKey) ||
+			errors.Is(err, metrics.ErrStepLimit) || errors.Is(err, metrics.ErrTypeMismatch)) {
+			return nil, fmt.Errorf("%w: invalid experiment summary: %w", client.ErrInvalidResponse, err)
+		}
 		return nil, fmt.Errorf("start: restore metrics: %w", err)
 	}
 	return res, nil

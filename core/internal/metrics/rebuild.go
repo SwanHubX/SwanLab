@@ -29,6 +29,7 @@ type RebuildResult struct {
 	Records          int64
 	EndOffset        int64
 	Finished         bool
+	recovery         *ResumeWatermarks
 }
 
 // Rebuild 从文件头顺序扫描本地 store 文件，一次构建 RunMetrics、Counter、
@@ -36,7 +37,8 @@ type RebuildResult struct {
 //
 // 遇到 ErrTruncated、ErrCorrupt 或损坏的 protobuf 载荷时在最后一条完整记录处停止，
 // 告警一次并保留可信前缀；文件无法打开或文件头无效时返回错误。
-func Rebuild(path string) (*RebuildResult, error) {
+// 若提供恢复边界，在同一次扫描中以最后一个序号与偏移均匹配的边界为准。
+func Rebuild(path string, boundaries ...store.Checkpoint) (*RebuildResult, error) {
 	r, err := store.Open(path)
 	if err != nil {
 		return nil, err
@@ -49,6 +51,10 @@ func Rebuild(path string) (*RebuildResult, error) {
 		GlobalStep:       -1,
 		GlobalSystemStep: -1,
 		EndOffset:        store.HeaderLen,
+	}
+	if len(boundaries) > 0 {
+		// 所有边界均无效时，不能把文件中任何一条记录视作已确认历史。
+		res.recovery = &ResumeWatermarks{}
 	}
 
 	base := filepath.Base(path)
@@ -78,6 +84,13 @@ func Rebuild(path string) (*RebuildResult, error) {
 		res.EndOffset = r.Position()
 		res.Index.Record(res.Records, r.RecordStart(), res.EndOffset)
 		applyRebuiltRecord(res, rec)
+		for i := range boundaries {
+			if res.Records == boundaries[i].StoreSeq && res.EndOffset == boundaries[i].Offset {
+				snapshot := res.snapshot()
+				res.recovery = &snapshot
+				break
+			}
+		}
 	}
 }
 

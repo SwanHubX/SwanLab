@@ -40,9 +40,16 @@ def setup_mocks(monkeypatch):
 
     # 模拟 console.debug
     mock_console = MagicMock()
-    monkeypatch.setattr("swanlab.sdk.cmd.init.console", mock_console)
+    monkeypatch.setattr("swanlab.sdk.internal.run.setup.console", mock_console)
 
     return mock_console
+
+
+def test_webhook_connection_error_does_not_abort_run(mock_ctx, monkeypatch):
+    post = MagicMock(side_effect=ConnectionError("webhook unavailable"))
+    monkeypatch.setattr("swanlab.sdk.internal.run.setup.requests.post", post)
+    assert send_webhook(mock_ctx, path=None) is None
+    post.assert_called_once()
 
 
 def test_send_webhook_disabled(mock_ctx, setup_mocks):

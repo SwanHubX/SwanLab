@@ -509,9 +509,24 @@ func TestDeliverRunStartMapsCloudErrors(t *testing.T) {
 		want rpcstatus.Code
 	}{
 		{"auth", client.ErrNotAuthenticated, rpcstatus.Unauthenticated},
-		{"not found", &client.APIError{StatusCode: 404}, rpcstatus.NotFound},
+		{"unexpected creation", fmt.Errorf("start: %w", manager.ErrResumeCreated), rpcstatus.FailedPrecondition},
+		{"bad request", &client.APIError{StatusCode: 400}, rpcstatus.Unavailable},
+		{"not found", &client.APIError{StatusCode: 404}, rpcstatus.Unavailable},
+		{"request timeout", &client.APIError{StatusCode: 408}, rpcstatus.Unavailable},
+		{"unprocessable", &client.APIError{StatusCode: 422}, rpcstatus.Unavailable},
+		{"rate limited", &client.APIError{StatusCode: 429, Retryable: true}, rpcstatus.Unavailable},
 		{"unavailable", &client.APIError{StatusCode: 503, Retryable: true}, rpcstatus.Unavailable},
+		{
+			"invalid response",
+			client.NewProtocolError(http.MethodGet, "/api/project/alice/demo", "invalid_project", "missing cuid", nil),
+			rpcstatus.Unavailable,
+		},
+		{"wrapped invalid response", fmt.Errorf("start: %w", client.ErrInvalidResponse), rpcstatus.Unavailable},
+		{"server unreachable", fmt.Errorf("%w: /api/health", manager.ErrServerUnreachable), rpcstatus.Unavailable},
 		{"invalid start", fmt.Errorf("start: %w", manager.ErrInvalidStartRecord), rpcstatus.InvalidArgument},
+		{"invalid settings", fmt.Errorf("start: %w", manager.ErrInvalidSettings), rpcstatus.InvalidArgument},
+		{"missing key", client.ErrMissingAPIKey, rpcstatus.InvalidArgument},
+		{"local error", fmt.Errorf("local store unavailable"), rpcstatus.Internal},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

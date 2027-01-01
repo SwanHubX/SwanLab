@@ -7,7 +7,7 @@
 
 from swanlab.sdk.cmd.guard import with_cmd_lock, without_run
 from swanlab.sdk.internal.context.components.callbacker import global_callbacker
-from swanlab.sdk.typings.context import CallbacksType
+from swanlab.sdk.protocol.callbacker import CallbacksType
 
 __all__ = ["merge_callbacks"]
 

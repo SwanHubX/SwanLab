@@ -7,6 +7,7 @@
 
 from pathlib import Path, PurePosixPath
 
+from .. import fs
 from .env import DEBUG, is_interactive, is_jupyter
 from .impl import apply_requirement, get_core_impl, get_probe_impl, set_core_impl, set_probe_impl
 from .metric import fmt_system_key, is_custom_x, is_system_key
@@ -81,13 +82,11 @@ def mkdir_and_append_gitignore(path: Path):
     """
     创建目录并添加 .gitignore 文件
     """
-    from swanlab.sdk.internal.pkg.fs import safe_mkdir, safe_write
-
-    safe_mkdir(path)
+    fs.safe_mkdir(path)
     if not any(path.iterdir()):
         gitignore_path = path / ".gitignore"
         if gitignore_path.exists():
             return
         # 忽略目录下所有文件
         ignore_content = "*"
-        safe_write(gitignore_path, ignore_content)
+        fs.safe_write(gitignore_path, ignore_content)

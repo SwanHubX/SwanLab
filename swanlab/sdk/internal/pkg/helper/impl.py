@@ -10,7 +10,7 @@ NOTE: this is a transition module.
 import os
 from typing import Callable, Dict, Literal, Optional, Tuple
 
-from swanlab.sdk.protocol import CoreEnum, ProbeEnum
+from swanlab.sdk.typings.backend import CoreEnum, ProbeEnum
 
 require_env = os.environ.get("SWANLAB_REQUIRE", "")
 # probe 默认使用 Python
