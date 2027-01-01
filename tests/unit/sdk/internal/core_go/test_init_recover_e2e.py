@@ -351,20 +351,13 @@ def test_resume_without_local_file_falls_back_to_offline(
     assert state.exp_creates == 0
 
 
-def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
-    tmp_path: Path, require_core_binary, start_mock_cloud, assert_no_owned_core_process
-):
-    """已有未完成本地记录且后端暂不可达时，以 resume 恢复在线并在恢复后禁用探针采集。"""
-    if py_client.exists():
-        py_client.reset()
-
-    log_dir = tmp_path / "logs"
+def _seed_unfinished_run(log_dir: Path) -> tuple[str, Path]:
+    """模拟训练中断，留下已写入 step 1 到 3 的本地实验。"""
     seed_run = swanlab.init(
         mode="offline",
         project="resume-recover",
         settings=Settings.model_validate({"log_dir": str(log_dir), "probe": {"monitor": False}}),
     )
-    run_id = seed_run.id
     run_dir = Path(seed_run.dir)
     for step in range(1, 4):
         swanlab.log({"loss": float(step)}, step=step)
@@ -376,6 +369,98 @@ def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
         seed_run._atexit_registered = False
     clear_run()
     seed_core.abort()
+    return seed_run.id, run_dir
+
+
+@pytest.mark.parametrize("policy", ["offline", "disabled", "raise"])
+def test_duplicate_cloud_summary_obeys_startup_policy(
+    tmp_path, require_core_binary, start_mock_cloud, assert_no_owned_core_process, policy
+):
+    """云端摘要重复定义同一指标是服务端响应错误，本地没有记录时按用户策略处理。"""
+    with start_mock_cloud(
+        existing_cuids={"existing": "existing"},
+        summary={"scalar": [{"key": "loss", "step": 1}, {"key": "loss", "step": 2}]},
+    ) as cloud:
+
+        def start():
+            return swanlab.init(
+                mode="online",
+                project="resume-recover",
+                resume="allow",
+                id="existing",
+                on_online_error=policy,
+                settings=_base_settings(cloud.url, tmp_path / "logs"),
+            )
+
+        if policy == "raise":
+            with pytest.raises(RuntimeError, match="metric already defined"):
+                start()
+        else:
+            with start() as run:
+                assert run.mode == policy
+                run.log({"loss": 1.0})
+
+        assert cloud.state.scalar_steps == []
+    assert_no_owned_core_process()
+
+
+@pytest.mark.parametrize("scenario", ["normal", "invalid_timestamp", "cloud_ahead"])
+def test_existing_run_resume_respects_cloud_steps(
+    tmp_path, require_core_binary, start_mock_cloud, assert_no_owned_core_process, scenario
+):
+    """云端已到 100。本地仅到 3 时，应从 101 继续；无法确认水位时不得在线提交 step 4。"""
+    log_dir = tmp_path / "logs"
+    run_id, run_dir = _seed_unfinished_run(log_dir)
+    run_file = run_dir / f"run-{run_id}.swanlab"
+    initial_size = run_file.stat().st_size
+    with start_mock_cloud(
+        server_status=502 if scenario == "cloud_ahead" else 200,
+        existing_cuids={run_id: run_id},
+        summary={"scalar": [{"key": "loss", "step": 100}]},
+    ) as cloud:
+        state = cloud.state
+        if scenario == "invalid_timestamp":
+            state.experiment_created_at = "invalid-timestamp"
+        with swanlab.init(
+            mode="online",
+            on_online_error="offline",
+            resume="allow",
+            id=run_id,
+            project="resume-recover",
+            settings=_base_settings(cloud.url, log_dir, extra={"run": {"dir": run_dir.name}}),
+        ) as run:
+            run.log({"loss": 4.0})
+            if scenario == "normal":
+                assert run.path.endswith("/" + run_id)
+            else:
+                with state.lock:
+                    state.server_status = 200
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline:
+                    run._sync_cloud_status()
+                    if run._cloud_state == CLOUD_STATE_FAILED or run._path:
+                        break
+                    time.sleep(0.05)
+                assert run._cloud_state == CLOUD_STATE_FAILED
+                assert not run._path
+        if scenario == "normal":
+            assert max(state.scalar_steps) == 101
+        else:
+            assert state.scalar_steps == []
+            assert not state.stop_states
+            assert run_file.stat().st_size > initial_size
+    assert_no_owned_core_process()
+
+
+def test_resume_with_existing_local_run_recovers_online_and_disables_probes(
+    tmp_path: Path, require_core_binary, start_mock_cloud, assert_no_owned_core_process
+):
+    """已有未完成本地记录且后端暂不可达时，以 resume 恢复在线并在恢复后禁用探针采集。"""
+    if py_client.exists():
+        py_client.reset()
+
+    log_dir = tmp_path / "logs"
+    run_id, run_dir = _seed_unfinished_run(log_dir)
 
     with start_mock_cloud(server_status=502, house_status=502) as cloud:
         state = cloud.state
