@@ -10,6 +10,7 @@
 - CorePython 通过基类走的路径不受影响。
 """
 
+from types import SimpleNamespace
 from typing import List, Optional, cast
 
 import pytest
@@ -24,6 +25,7 @@ from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
     DeliverRunStartRequest,
     DeliverRunStartResponse,
     GetOperationStatsResponse,
+    ResumeRunSessionResponse,
 )
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, ScalarRecord
 from swanlab.sdk.internal.core_go import core as core_module
@@ -93,6 +95,149 @@ def test_terminal_error_propagates():
     assert caught.value.retryable is False
 
 
+def test_session_not_found_is_absorbed(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+    error = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "gone")
+    rpc = FakeRpc(error)
+    core = _running_core(rpc)
+    record = ScalarRecord(key="loss", step=1)
+
+    core.upsert_scalars([record])
+
+    assert core.last_error is error
+    assert core._session_lost is True  # noqa: SLF001
+    assert len(rpc.calls) == 1
+    assert len(warnings) == 1
+
+    core.upsert_scalars([record])
+    assert len(rpc.calls) == 1
+    assert len(warnings) == 1
+
+
+def test_upsert_absorbs_unrecoverable_session_resume(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+
+    class RpcWithControl(FakeRpc):
+        def __init__(self, error: Optional[BaseException] = None) -> None:
+            super().__init__(error)
+            self._channel = SimpleNamespace(_control_conn=object())
+
+    rpc = RpcWithControl(CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost"))
+    core = _running_core(rpc)
+    core._resume_token = "resume-token"  # noqa: SLF001
+    expired = CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "session expired")
+
+    def recover(_epoch: int) -> bool:
+        raise expired
+
+    monkeypatch.setattr(core, "_recover_session", recover)
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+
+    assert core._session_lost is True  # noqa: SLF001
+    assert core.last_error is expired
+    assert len(warnings) == 1
+    assert len(rpc.calls) == 1
+
+
+def test_upsert_retries_once_after_successful_session_recovery(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+
+    class FlakyRpc(FakeRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = True
+            self._channel = SimpleNamespace(_control_conn=object())
+
+        def upsert_scalars(
+            self,
+            scalars: List[ScalarRecord],
+            session_id: str,
+            *,
+            epoch: int = 0,
+            batch_id: Optional[str] = None,
+        ) -> None:
+            self.calls.append((scalars, session_id, epoch, batch_id))
+            if self.fail:
+                self.fail = False
+                raise CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "connection lost")
+
+    rpc = FlakyRpc()
+    core = _running_core(rpc)
+    core._resume_token = "resume-token"  # noqa: SLF001
+    core._session_epoch = 3  # noqa: SLF001
+
+    def recover(failed_epoch: int) -> bool:
+        assert failed_epoch == 3
+        core._session_epoch = failed_epoch + 1  # noqa: SLF001
+        return True
+
+    monkeypatch.setattr(core, "_recover_session", recover)
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+
+    assert len(rpc.calls) == 2
+    first, second = rpc.calls
+    assert (first[1], first[2]) == ("session-1", 3)
+    assert (second[1], second[2]) == ("session-1", 4)
+    assert isinstance(first[3], str) and first[3]
+    assert second[3] == first[3]
+    assert core._session_lost is False  # noqa: SLF001
+    assert core.last_error is None
+    assert warnings == []
+
+
+def test_upsert_does_not_mark_session_lost_when_recovery_succeeds(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(pkg_console, "warning", lambda *args, **kwargs: warnings.append(args))
+
+    class SessionNotFoundThenOkRpc(FakeRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail = True
+            self._channel = SimpleNamespace(_control_conn=object())
+
+        def upsert_scalars(
+            self,
+            scalars: List[ScalarRecord],
+            session_id: str,
+            *,
+            epoch: int = 0,
+            batch_id: Optional[str] = None,
+        ) -> None:
+            self.calls.append((scalars, session_id, epoch, batch_id))
+            if self.fail:
+                self.fail = False
+                raise CoreGoError(Stage.RPC, ReasonCode.SESSION_NOT_FOUND, "stale session")
+
+    rpc = SessionNotFoundThenOkRpc()
+    core = _running_core(rpc)
+    core._resume_token = "resume-token"  # noqa: SLF001
+    core._session_epoch = 3  # noqa: SLF001
+
+    def recover(failed_epoch: int) -> bool:
+        assert failed_epoch == 3
+        core._session_epoch = failed_epoch + 1  # noqa: SLF001
+        return True
+
+    monkeypatch.setattr(core, "_recover_session", recover)
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+
+    assert len(rpc.calls) == 2
+    first, second = rpc.calls
+    assert (first[1], first[2]) == ("session-1", 3)
+    assert (second[1], second[2]) == ("session-1", 4)
+    assert isinstance(first[3], str) and first[3]
+    assert second[3] == first[3]
+    assert core._session_lost is False  # noqa: SLF001
+    assert core.last_error is None
+    assert warnings == []
+
+
 def test_histogram_upsert_failure_propagates_like_other_channels():
     """直方图与其余五类一致：失败必须抛给 consumer，而不是被协议层吞掉。"""
     error = CoreGoError(Stage.RPC, ReasonCode.RESOURCE_EXHAUSTED, "batch too large")
@@ -115,7 +260,7 @@ def test_unknown_exception_is_wrapped_as_terminal():
     with pytest.raises(CoreGoError) as caught:
         core.upsert_scalars([ScalarRecord(key="loss", step=1)])
 
-    assert caught.value.reason is ReasonCode.GRPC_ERROR
+    assert caught.value.reason is ReasonCode.RPC_ERROR
     assert caught.value.retryable is False
     assert isinstance(caught.value.__cause__, RuntimeError)
 
@@ -158,8 +303,80 @@ def test_core_go_does_not_log_on_upsert_failure(monkeypatch):
     assert called == []
 
 
+def test_upsert_recovers_control_connection_and_sends_with_new_epoch(monkeypatch):
+    """控制连接已损坏时，upsert 先新建 channel、reattach 同一 session，再用新 epoch 发送一次。"""
+
+    class FakeChannel:
+        def __init__(self, control_present: bool) -> None:
+            self._endpoint = "unix:///tmp/core.sock"
+            self._control_conn = object() if control_present else None
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class OldRpc(FakeRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self._channel = FakeChannel(control_present=False)
+            self.calls = []
+
+        def upsert_scalars(self, scalars, session_id):
+            raise AssertionError("control missing must trigger recovery before data RPC")
+
+    class NewRpc:
+        def __init__(self) -> None:
+            self.calls = []
+            self.resume_calls = []
+            self._channel: Optional[FakeChannel] = None
+
+        def resume_run_session(self, session_id: str, resume_token: str) -> ResumeRunSessionResponse:
+            self.resume_calls.append((session_id, resume_token))
+            return ResumeRunSessionResponse(success=True, epoch=7, lease_ttl_ms=1_800_000)
+
+        def upsert_scalars(self, scalars, session_id, *, epoch: int = 0, batch_id: Optional[str] = None) -> None:
+            self.calls.append((scalars, session_id, epoch, batch_id))
+
+    old_rpc = OldRpc()
+    new_rpc = NewRpc()
+    new_channel = FakeChannel(control_present=True)
+    opened = []
+
+    def fake_open(endpoint, timeout):
+        opened.append((endpoint, timeout))
+        return new_channel
+
+    monkeypatch.setattr(core_module.Channel, "open", staticmethod(fake_open))
+    monkeypatch.setattr(core_module, "CoreServiceRpc", lambda channel: new_rpc if channel is new_channel else None)
+
+    core = _running_core(old_rpc)
+    core._resume_token = "resume-secret"  # noqa: SLF001
+    core._session_epoch = 3  # noqa: SLF001
+    record = ScalarRecord(key="loss", step=2)
+
+    core.upsert_batch("scalars", [record], idempotency_key="idem-1")
+
+    assert opened == [("unix:///tmp/core.sock", core_module.CHANNEL_READY_TIMEOUT)]
+    assert new_rpc.resume_calls == [("session-1", "resume-secret")]
+    assert len(new_rpc.calls) == 1
+    assert new_rpc.calls[0][0] == [record]
+    assert new_rpc.calls[0][1] == "session-1"
+    assert new_rpc.calls[0][2] == 7
+    assert new_rpc.calls[0][3] == "idem-1"
+    assert core._rpc is new_rpc  # noqa: SLF001
+    assert core._session_epoch == 7  # noqa: SLF001
+    assert core._session_id == "session-1"  # noqa: SLF001
+    assert old_rpc._channel.closed is True
+    assert core.last_error is None
+
+    # 恢复后替换出的 Channel 必须由 CoreGo.close() 显式关闭。
+    new_rpc._channel = new_channel
+    core.close()
+    assert new_channel.closed is True
+
+
 def test_default_protocol_swallows_upsert_error(monkeypatch):
-    """默认实现（CorePython 路径）保持吞异常语义。"""
+    """基类默认实现（CorePython 路径）保持吞异常语义。"""
     monkeypatch.setattr(pkg_console, "trace", lambda *args, **kwargs: None)
 
     class BoomCore(NullCoreProtocol):
@@ -170,7 +387,7 @@ def test_default_protocol_swallows_upsert_error(monkeypatch):
 
 
 def test_default_protocol_swallows_histogram_error(monkeypatch):
-    """默认实现（CorePython 路径）对直方图同样吞异常。"""
+    """基类默认实现（CorePython 路径）对直方图同样吞异常。"""
     monkeypatch.setattr(pkg_console, "trace", lambda *args, **kwargs: None)
 
     class BoomCore(NullCoreProtocol):
@@ -188,10 +405,10 @@ def test_core_protocol_error_carries_retryable():
 @pytest.mark.parametrize(
     "message, expected",
     [
-        ("[RPC/SESSION_NOT_FOUND] gone (grpc=NOT_FOUND)", True),
+        ("[RPC/SESSION_NOT_FOUND] gone (status=NOT_FOUND)", True),
         ("[RPC/NOT_STARTED] run is not running", True),
         ("[RPC/CLOSED] channel closed", True),
-        ("[RPC/GRPC_UNAVAILABLE] connect failed", False),
+        ("[RPC/RPC_UNAVAILABLE] connect failed", False),
         ("plain failure", False),
     ],
 )
@@ -291,9 +508,19 @@ def test_disabled_start_is_noop_without_binary():
     assert response.success is True
 
 
+def test_disabled_core_public_upserts_remain_noop_without_batch_guard():
+    core = CoreGo("disabled")
+
+    core.upsert_scalars([ScalarRecord(key="loss", step=1)])
+    core.upsert_logs([])
+
+    with pytest.raises(ValueError, match="unsupported upsert batch kind"):
+        core.upsert_batch("unknown", [], idempotency_key="idem")
+
+
 @pytest.mark.parametrize(
     "reason",
-    [ReasonCode.GRPC_UNAVAILABLE, ReasonCode.DEADLINE_EXCEEDED, ReasonCode.CHANNEL_TIMEOUT],
+    [ReasonCode.RPC_UNAVAILABLE, ReasonCode.DEADLINE_EXCEEDED, ReasonCode.CHANNEL_TIMEOUT],
 )
 def test_owned_core_process_exit_makes_any_retryable_error_terminal(fake_launcher_cls, reason):
     """独占进程已退出时，所有可重试错误都止损，不必只看 UNAVAILABLE。"""
@@ -437,7 +664,7 @@ def test_core_go_rejects_negative_idle_timeout():
         CoreGo("online", detach=True, idle_timeout=-1.0)
 
 
-@pytest.mark.parametrize("reason", [ReasonCode.FAILED_PRECONDITION, ReasonCode.GRPC_UNAVAILABLE])
+@pytest.mark.parametrize("reason", [ReasonCode.FAILED_PRECONDITION, ReasonCode.RPC_UNAVAILABLE])
 def test_detached_reuse_dying_core_spinup_retries_and_recovers(install_fake_launcher, monkeypatch, tmp_path, reason):
     """复用正在空闲退出的 Core 导致 spinup 失败时，应关闭旧通道并重试拉起。"""
     binary = tmp_path / "swanlab-core"
@@ -515,20 +742,20 @@ def test_detached_reuse_non_retryable_spinup_error_does_not_retry(install_fake_l
 
 
 @pytest.mark.parametrize(
-    "stage, reason, grpc_name, expected_kind",
+    "stage, reason, status_name, expected_kind",
     [
-        (Stage.RUN_START, ReasonCode.GRPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_TRANSIENT),
-        (Stage.RUN_START, ReasonCode.GRPC_ERROR, "UNAUTHENTICATED", CORE_ERROR_KIND_AUTH),
+        (Stage.RUN_START, ReasonCode.RPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_TRANSIENT),
+        (Stage.RUN_START, ReasonCode.RPC_ERROR, "UNAUTHENTICATED", CORE_ERROR_KIND_AUTH),
         (Stage.RUN_START, ReasonCode.INVALID_ARGUMENT, "INVALID_ARGUMENT", CORE_ERROR_KIND_OTHER),
-        (Stage.SPINUP, ReasonCode.GRPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_OTHER),
+        (Stage.SPINUP, ReasonCode.RPC_UNAVAILABLE, "UNAVAILABLE", CORE_ERROR_KIND_OTHER),
     ],
 )
 def test_deliver_run_start_populates_error_kind(
-    install_fake_launcher, monkeypatch, tmp_path, stage, reason, grpc_name, expected_kind
+    install_fake_launcher, monkeypatch, tmp_path, stage, reason, status_name, expected_kind
 ):
     binary = tmp_path / "swanlab-core"
     install_fake_launcher(core_module, owns_process=True, abort_increments_closed=True)
-    raised = CoreGoError(stage, reason, "start failed", grpc_name=grpc_name)
+    raised = CoreGoError(stage, reason, "start failed", status_name=status_name)
 
     class StartErrorRpc(FakeRpc):
         def __init__(self, _channel) -> None:
@@ -603,7 +830,7 @@ def test_confirm_run_finish_clears_stale_last_error():
     assert core_ok.last_error is None
 
     # 3. confirm 自身抛出新的可重试错误时记录新错误
-    fresh = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "transient confirm")
+    fresh = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "transient confirm")
     rpc_err = ConfirmRpc(ConfirmRunFinishResponse(success=True), err=fresh)
     core_err = _running_core(rpc_err)
     core_err._state = CoreState.FINISHED  # noqa: SLF001
@@ -646,7 +873,7 @@ def _finished_core(rpc: FakeFinishRpc) -> CoreGo:
 
 
 def test_deliver_finish_rpc_error_is_retryable_and_keeps_running_state():
-    error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "core unreachable")
+    error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "core unreachable")
     rpc = FakeFinishRpc()
     rpc.deliver_error = error
     core = _running_core(cast(FakeRpc, rpc))
@@ -673,7 +900,7 @@ def test_deliver_finish_rejection_is_terminal():
 
 
 def test_confirm_rpc_error_is_retryable_and_keeps_session():
-    error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "stop experiment failed")
+    error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "stop experiment failed")
     rpc = FakeFinishRpc()
     rpc.confirm_error = error
     core = _finished_core(rpc)
@@ -698,7 +925,7 @@ def test_confirm_success_releases_session():
 
 def test_confirm_retry_after_retryable_failure_succeeds():
     rpc = FakeFinishRpc()
-    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "503")
+    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "503")
     core = _finished_core(rpc)
 
     assert core.confirm_run_finish().success is False
@@ -708,9 +935,168 @@ def test_confirm_retry_after_retryable_failure_succeeds():
     assert core._session_id is None  # noqa: SLF001
 
 
+def test_confirm_with_epoch_preserves_retryable_error_for_outer_retry():
+    """FINISHED 状态遇可重试错误时保留原错误与 epoch，由 SDK retry_finish_call 决定重试。"""
+
+    class EpochConfirmRpc(FakeFinishRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self.epochs: List[int] = []
+
+        def confirm_run_finish(self, session_id: str, *, epoch: int = 0) -> ConfirmRunFinishResponse:
+            self.epochs.append(epoch)
+            return super().confirm_run_finish(session_id)
+
+    error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "503 transient")
+    rpc = EpochConfirmRpc()
+    rpc.confirm_error = error
+    core = _finished_core(rpc)
+    core._session_epoch = 4  # noqa: SLF001
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    first = core.confirm_run_finish()
+    assert first.success is False
+    assert core.last_error is error
+    assert error.retryable is True
+    assert core._state is CoreState.FINISHED  # noqa: SLF001
+
+    rpc.confirm_error = None
+    second = core.confirm_run_finish()
+    assert second.success is True
+    assert rpc.epochs == [4, 4]
+    assert core._session_id is None  # noqa: SLF001
+
+
+def test_confirm_falls_back_to_idempotent_confirm_when_session_already_released(monkeypatch):
+    """Confirm 响应丢失且 session 已释放：Resume 得到 NOT_FOUND 后重开传输并走幂等 Confirm。"""
+
+    class FakeChannel:
+        def __init__(self, control_present: bool) -> None:
+            self._endpoint = "unix:///tmp/core.sock"
+            self._control_conn = object() if control_present else None
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class OldRpc(FakeFinishRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self._channel = FakeChannel(control_present=False)
+
+    class ResumeRpc:
+        def __init__(self) -> None:
+            self.resume_calls: List[tuple] = []
+
+        def resume_run_session(self, session_id: str, resume_token: str):
+            self.resume_calls.append((session_id, resume_token))
+            raise CoreGoError(
+                Stage.RPC,
+                ReasonCode.SESSION_NOT_FOUND,
+                "unknown or released session_id",
+                status_name="NOT_FOUND",
+                status_code=5,
+            )
+
+    class ConfirmRpc:
+        def __init__(self) -> None:
+            self.confirm_calls: List[tuple] = []
+
+        def confirm_run_finish(self, session_id: str, *, epoch: int = 0) -> ConfirmRunFinishResponse:
+            self.confirm_calls.append((session_id, epoch))
+            return ConfirmRunFinishResponse(success=True, message="OK")
+
+    old_rpc = OldRpc()
+    resume_rpc = ResumeRpc()
+    confirm_rpc = ConfirmRpc()
+    resume_channel = FakeChannel(control_present=True)
+    confirm_channel = FakeChannel(control_present=True)
+    channels = iter([resume_channel, confirm_channel])
+    monkeypatch.setattr(core_module.Channel, "open", staticmethod(lambda endpoint, timeout: next(channels)))
+    monkeypatch.setattr(
+        core_module,
+        "CoreServiceRpc",
+        lambda channel: resume_rpc if channel is resume_channel else confirm_rpc,
+    )
+
+    core = _finished_core(old_rpc)
+    core._session_epoch = 5  # noqa: SLF001
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    response = core.confirm_run_finish()
+
+    assert response.success is True
+    assert resume_rpc.resume_calls == [("session-1", "resume-token")]
+    assert resume_channel.closed is True
+    assert confirm_rpc.confirm_calls == [("session-1", 5)]
+    assert old_rpc._channel.closed is True
+    assert core._rpc is confirm_rpc  # noqa: SLF001
+    assert core._session_id is None  # noqa: SLF001
+    assert core.last_error is None
+
+
+def test_confirm_after_finish_reattaches_detached_session_before_confirm(monkeypatch):
+    """FINISHED 后控制连接断开：先 Resume 更新 epoch，再以新 epoch 执行 Confirm。"""
+
+    class FakeChannel:
+        def __init__(self, control_present: bool) -> None:
+            self._endpoint = "unix:///tmp/core.sock"
+            self._control_conn = object() if control_present else None
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    class OldRpc(FakeFinishRpc):
+        def __init__(self) -> None:
+            super().__init__()
+            self._channel = FakeChannel(control_present=False)
+
+    class RecoverRpc:
+        def __init__(self) -> None:
+            self.resume_calls: List[tuple] = []
+            self.confirm_calls: List[tuple] = []
+
+        def resume_run_session(self, session_id: str, resume_token: str) -> ResumeRunSessionResponse:
+            self.resume_calls.append((session_id, resume_token))
+            return ResumeRunSessionResponse(success=True, epoch=6, lease_ttl_ms=1_800_000)
+
+        def confirm_run_finish(self, session_id: str, *, epoch: int = 0) -> ConfirmRunFinishResponse:
+            self.confirm_calls.append((session_id, epoch))
+            return ConfirmRunFinishResponse(success=True, message="OK")
+
+    old_rpc = OldRpc()
+    recovered_rpc = RecoverRpc()
+    new_channel = FakeChannel(control_present=True)
+    opened: List[str] = []
+
+    def fake_open(endpoint, timeout):
+        opened.append(endpoint)
+        return new_channel
+
+    monkeypatch.setattr(core_module.Channel, "open", staticmethod(fake_open))
+    monkeypatch.setattr(
+        core_module, "CoreServiceRpc", lambda channel: recovered_rpc if channel is new_channel else None
+    )
+
+    core = _finished_core(old_rpc)
+    core._session_epoch = 5  # noqa: SLF001
+    core._resume_token = "resume-token"  # noqa: SLF001
+
+    response = core.confirm_run_finish()
+
+    assert response.success is True
+    assert opened == ["unix:///tmp/core.sock"]
+    assert recovered_rpc.resume_calls == [("session-1", "resume-token")]
+    assert recovered_rpc.confirm_calls == [("session-1", 6)]
+    assert core._session_epoch == 6  # noqa: SLF001
+    assert core._session_id is None  # noqa: SLF001
+    assert old_rpc._channel.closed is True
+
+
 def test_close_after_confirm_failure_tears_down():
     rpc = FakeFinishRpc()
-    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, "503")
+    rpc.confirm_error = CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, "503")
     core = _finished_core(rpc)
     core.confirm_run_finish()
 
@@ -731,6 +1117,7 @@ def test_close_records_core_exit_code(fake_launcher_cls):
 
 def test_core_go_forwards_log_dir_to_launcher(install_fake_launcher, monkeypatch, tmp_path):
     launchers, _ = install_fake_launcher(core_module)
+    seen_requests: List[DeliverRunStartRequest] = []
 
     class StubRpc:
         def __init__(self, _channel) -> None:
@@ -739,7 +1126,8 @@ def test_core_go_forwards_log_dir_to_launcher(install_fake_launcher, monkeypatch
         def spinup(self) -> None:
             pass
 
-        def deliver_run_start(self, _request) -> DeliverRunStartResponse:
+        def deliver_run_start(self, request) -> DeliverRunStartResponse:
+            seen_requests.append(request)
             return DeliverRunStartResponse(success=True, session_id="s-1")
 
         def teardown(self, timeout: float = 0.0) -> None:
@@ -753,4 +1141,5 @@ def test_core_go_forwards_log_dir_to_launcher(install_fake_launcher, monkeypatch
 
     assert resp.success is True
     assert launchers[0].log_dir == log_dir
+    assert seen_requests[0].supports_session_resume is True
     core.abort()

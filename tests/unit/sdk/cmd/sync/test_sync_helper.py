@@ -327,7 +327,7 @@ def test_sync_stops_polling_when_core_dies_mid_upload(tmp_path, monkeypatch):
                         uploaded_records=0,
                     ),
                 )
-            return GetOperationStatsResponse(success=False, message="[RPC/GRPC_UNAVAILABLE] connect failed")
+            return GetOperationStatsResponse(success=False, message="[RPC/RPC_UNAVAILABLE] connect failed")
 
         def confirm_sync_finish(self):
             raise RuntimeError("core is gone")

@@ -8,20 +8,15 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
-	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 	"github.com/swanhubx/swanlab/core/internal/pkg/portinfo"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
+	"github.com/swanhubx/swanlab/core/internal/server"
 	corev1 "github.com/swanhubx/swanlab/core/proto/swanlab/grpc/core/v1"
 	runv1 "github.com/swanhubx/swanlab/core/proto/swanlab/run/v1"
 	settingsv1 "github.com/swanhubx/swanlab/core/proto/swanlab/settings/core/v1"
@@ -167,191 +162,104 @@ func TestPortFileServed(t *testing.T) {
 	}
 }
 
-// TestAssembleServerRegistersRunAndSyncServices 守护宿主接线：Run 与 Sync 两个 gRPC service
-// 都必须在 assembleServer 里注册，删掉任意一行都会让 CLI 侧 RPC 直接 NOT_FOUND。
+// TestAssembleServerRegistersRunAndSyncServices 守护宿主接线：Run 与 Sync 两个 service
+// 的全部方法都必须在 assembleServer 里注册，删掉任意一行都会让客户端请求直接 501。
 func TestAssembleServerRegistersRunAndSyncServices(t *testing.T) {
-	grpcServer, _, mgr, syncMgr, _ := assembleServer(0)
+	httpServer, _, mgr, syncMgr, _ := assembleServer(0)
 	t.Cleanup(func() {
-		grpcServer.Stop()
+		_ = httpServer.Close()
 		_ = mgr.Close()
 		_ = syncMgr.Close()
 	})
 
-	info := grpcServer.GetServiceInfo()
-	for _, name := range []string{
-		corev1.CoreService_ServiceDesc.ServiceName,
-		corev1.CoreSyncService_ServiceDesc.ServiceName,
+	registered := make(map[string]struct{})
+	for _, p := range httpServer.RegisteredPaths() {
+		registered[p] = struct{}{}
+	}
+	for _, path := range []string{
+		server.CoreServicePrefix + "SpinupService",
+		server.CoreServicePrefix + "TeardownService",
+		server.CoreServicePrefix + "DeliverRunStart",
+		server.CoreServicePrefix + "UpsertColumns",
+		server.CoreServicePrefix + "UpsertScalars",
+		server.CoreServicePrefix + "UpsertMedia",
+		server.CoreServicePrefix + "UpsertHistograms",
+		server.CoreServicePrefix + "UpsertLogs",
+		server.CoreServicePrefix + "UpsertSaves",
+		server.CoreServicePrefix + "DeliverRunFinish",
+		server.CoreServicePrefix + "GetOperationStats",
+		server.CoreServicePrefix + "ConfirmRunFinish",
+		server.SyncServicePrefix + "DeliverSyncStart",
+		server.SyncServicePrefix + "DeliverSyncFlush",
+		server.SyncServicePrefix + "GetOperationStats",
+		server.SyncServicePrefix + "ConfirmSyncFinish",
 	} {
-		if _, ok := info[name]; !ok {
-			t.Fatalf("gRPC service %q is not registered; got %v", name, info)
+		if _, ok := registered[path]; !ok {
+			t.Fatalf("HTTP route %q is not registered; got %v", path, httpServer.RegisteredPaths())
 		}
 	}
 }
 
-type panicTestService interface {
-	Call(context.Context, *wrapperspb.StringValue) (*wrapperspb.StringValue, error)
-}
-
-type panicTestHandler struct{}
-
-func (panicTestHandler) Call(_ context.Context, req *wrapperspb.StringValue) (*wrapperspb.StringValue, error) {
-	if req.GetValue() == "panic" {
-		panic("boom")
-	}
-	return req, nil
-}
-
-var panicTestServiceDesc = grpc.ServiceDesc{
-	ServiceName: "test.PanicService",
-	HandlerType: (*panicTestService)(nil),
-	Methods: []grpc.MethodDesc{{
-		MethodName: "Call",
-		Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-			in := new(wrapperspb.StringValue)
-			if err := dec(in); err != nil {
-				return nil, err
-			}
-			if interceptor == nil {
-				return srv.(panicTestService).Call(ctx, in)
-			}
-			info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/test.PanicService/Call"}
-			return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
-				return srv.(panicTestService).Call(ctx, req.(*wrapperspb.StringValue))
-			})
-		},
-	}},
-}
-
-func TestAssembleServerRecoversHandlerPanic(t *testing.T) {
-	grpcServer, _, mgr, syncMgr, _ := assembleServer(0)
-	grpcServer.RegisterService(&panicTestServiceDesc, panicTestHandler{})
-	lis := bufconn.Listen(1 << 20)
-	t.Cleanup(func() {
-		grpcServer.Stop()
-		_ = lis.Close()
-		_ = mgr.Close()
-		_ = syncMgr.Close()
-	})
-	go func() { _ = grpcServer.Serve(lis) }()
-
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return lis.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		t.Fatalf("new client: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	out := new(wrapperspb.StringValue)
-	err = conn.Invoke(ctx, "/test.PanicService/Call", wrapperspb.String("panic"), out)
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("panic err=%v, want codes.Internal", err)
-	}
-	if !strings.Contains(err.Error(), "internal panic: boom") {
-		t.Fatalf("panic err=%v, want internal panic message", err)
-	}
-
-	err = conn.Invoke(ctx, "/test.PanicService/Call", wrapperspb.String("ok"), out)
-	if err != nil || out.GetValue() != "ok" {
-		t.Fatalf("normal call resp=%v err=%v, want ok/nil", out, err)
-	}
-}
-
-type sessionPanicTestService interface {
-	Call(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error)
-}
-
-type sessionPanicTestHandler struct{}
-
-func (sessionPanicTestHandler) Call(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
-	panic("session boom")
-}
-
-var sessionPanicTestServiceDesc = grpc.ServiceDesc{
-	ServiceName: "test.SessionPanicService",
-	HandlerType: (*sessionPanicTestService)(nil),
-	Methods: []grpc.MethodDesc{{
-		MethodName: "Call",
-		Handler: func(srv any, ctx context.Context, dec func(any) error, interceptor grpc.UnaryServerInterceptor) (any, error) {
-			in := new(corev1.GetOperationStatsRequest)
-			if err := dec(in); err != nil {
-				return nil, err
-			}
-			if interceptor == nil {
-				return srv.(sessionPanicTestService).Call(ctx, in)
-			}
-			info := &grpc.UnaryServerInfo{Server: srv, FullMethod: "/test.SessionPanicService/Call"}
-			return interceptor(ctx, in, info, func(ctx context.Context, req any) (any, error) {
-				return srv.(sessionPanicTestService).Call(ctx, req.(*corev1.GetOperationStatsRequest))
-			})
-		},
-	}},
-}
-
 func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	baseline := goleak.IgnoreCurrent()
-	grpcServer, ctrl, mgr, syncMgr, _ := assembleServer(0)
-	grpcServer.RegisterService(&sessionPanicTestServiceDesc, sessionPanicTestHandler{})
-	lis := bufconn.Listen(1 << 20)
+	httpServer, ctrl, mgr, syncMgr, _ := assembleServer(0)
+	server.RegisterUnary(httpServer, "/test.SessionPanicService/Call", func(context.Context, *corev1.GetOperationStatsRequest) (*wrapperspb.StringValue, error) {
+		panic("session boom")
+	})
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		_ = grpcServer.Serve(lis)
+		_ = httpServer.Serve(lis)
 	}()
 
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return lis.DialContext(ctx)
-		}),
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-	)
-	if err != nil {
-		t.Fatalf("new client: %v", err)
-	}
+	cli := newMainHTTPClient(t, "tcp", lis.Addr().String())
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	coreClient := corev1.NewCoreServiceClient(conn)
-	if _, err = coreClient.SpinupService(ctx, &corev1.SpinupServiceRequest{}); err != nil {
+	if _, err = callMainHTTP[corev1.SpinupServiceRequest, corev1.SpinupServiceResponse](
+		ctx, cli, server.CoreServicePrefix+"SpinupService", &corev1.SpinupServiceRequest{},
+	); err != nil {
 		t.Fatalf("SpinupService: %v", err)
 	}
-	startResp, err := coreClient.DeliverRunStart(ctx, &corev1.DeliverRunStartRequest{
-		CoreSettings: &settingsv1.CoreSettings{
-			RunId:          "panic-run",
-			RunDir:         t.TempDir(),
-			Mode:           settingsv1.CoreMode_CORE_MODE_LOCAL,
-			RecordBatch:    100,
-			RecordInterval: 1.5,
-			SaveSize:       50 << 30,
-			SaveSplit:      100 << 20,
-			SavePart:       32 << 20,
-			SaveBatch:      100,
+	startResp, err := callMainHTTP[corev1.DeliverRunStartRequest, corev1.DeliverRunStartResponse](
+		ctx, cli, server.CoreServicePrefix+"DeliverRunStart", &corev1.DeliverRunStartRequest{
+			CoreSettings: &settingsv1.CoreSettings{
+				RunId:          "panic-run",
+				RunDir:         t.TempDir(),
+				Mode:           settingsv1.CoreMode_CORE_MODE_LOCAL,
+				RecordBatch:    100,
+				RecordInterval: 1.5,
+				SaveSize:       50 << 30,
+				SaveSplit:      100 << 20,
+				SavePart:       32 << 20,
+				SaveBatch:      100,
+			},
+			StartRecord: &runv1.StartRecord{Project: "demo", Id: "panic-run"},
 		},
-		StartRecord: &runv1.StartRecord{Project: "demo", Id: "panic-run"},
-	})
+	)
 	if err != nil || !startResp.GetSuccess() || startResp.GetSessionId() == "" {
 		t.Fatalf("DeliverRunStart resp=%v err=%v", startResp, err)
 	}
 	sessionID := startResp.GetSessionId()
 
-	out := new(wrapperspb.StringValue)
-	err = conn.Invoke(ctx, "/test.SessionPanicService/Call", &corev1.GetOperationStatsRequest{SessionId: sessionID}, out)
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("panic err=%v, want codes.Internal", err)
+	_, err = callMainHTTP[corev1.GetOperationStatsRequest, wrapperspb.StringValue](
+		ctx, cli, "/test.SessionPanicService/Call", &corev1.GetOperationStatsRequest{SessionId: sessionID},
+	)
+	if rpcstatus.CodeOf(err) != rpcstatus.Internal {
+		t.Fatalf("panic err=%v, want rpcstatus.Internal", err)
 	}
 
-	if _, err = coreClient.GetOperationStats(ctx, &corev1.GetOperationStatsRequest{SessionId: sessionID}); status.Code(err) != codes.NotFound {
-		t.Fatalf("GetOperationStats after panic err=%v, want codes.NotFound", err)
+	if _, err = callMainHTTP[corev1.GetOperationStatsRequest, corev1.GetOperationStatsResponse](
+		ctx, cli, server.CoreServicePrefix+"GetOperationStats", &corev1.GetOperationStatsRequest{SessionId: sessionID},
+	); rpcstatus.CodeOf(err) != rpcstatus.NotFound {
+		t.Fatalf("GetOperationStats after panic err=%v, want rpcstatus.NotFound", err)
 	}
 
-	_ = conn.Close()
+	_ = cli.Close()
 	ctrl.Shutdown("test")
 	<-ctrl.Done()
 	<-serveDone
@@ -359,52 +267,4 @@ func TestAssembleServerPanicInvalidatesActiveSession(t *testing.T) {
 	_ = mgr.Close()
 	_ = syncMgr.Close()
 	goleak.VerifyNone(t, baseline)
-}
-
-func TestPanicRecoveryInterceptorDeduplicatesStackByMethod(t *testing.T) {
-	logDir := t.TempDir()
-	console.Reset()
-	if err := console.Init(logDir); err != nil {
-		t.Fatalf("console.Init: %v", err)
-	}
-	t.Cleanup(console.Reset)
-
-	var invalidated []string
-	interceptor := newPanicRecoveryInterceptor(func(id string) {
-		invalidated = append(invalidated, id)
-	})
-
-	call := func(method string, req any) error {
-		_, err := interceptor(context.Background(), req, &grpc.UnaryServerInfo{FullMethod: method}, func(context.Context, any) (any, error) {
-			panic("boom")
-		})
-		return err
-	}
-
-	req := &corev1.GetOperationStatsRequest{SessionId: "sess-1"}
-	if err := call("/svc/MethodA", req); status.Code(err) != codes.Internal {
-		t.Fatalf("MethodA #1 err=%v, want Internal", err)
-	}
-	if err := call("/svc/MethodA", req); status.Code(err) != codes.Internal {
-		t.Fatalf("MethodA #2 err=%v, want Internal", err)
-	}
-	if err := call("/svc/MethodB", wrapperspb.String("no-session")); status.Code(err) != codes.Internal {
-		t.Fatalf("MethodB #1 err=%v, want Internal", err)
-	}
-
-	if len(invalidated) != 2 || invalidated[0] != "sess-1" || invalidated[1] != "sess-1" {
-		t.Fatalf("invalidated = %v, want [sess-1 sess-1]", invalidated)
-	}
-
-	data, err := os.ReadFile(filepath.Join(logDir, "debug-core.log"))
-	if err != nil {
-		t.Fatalf("read debug-core.log: %v", err)
-	}
-	text := string(data)
-	if got := strings.Count(text, "stack suppressed"); got != 1 {
-		t.Fatalf("stack suppressed count = %d, want 1\nlog:\n%s", got, text)
-	}
-	if got := strings.Count(text, "runtime/debug.Stack()"); got != 2 {
-		t.Fatalf("full stack trace count = %d, want 2 (once per method)\nlog:\n%s", got, text)
-	}
 }

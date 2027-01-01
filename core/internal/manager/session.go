@@ -97,14 +97,15 @@ type sessionOptions struct {
 
 // sessionInit 是会话装配所需的已认证依赖。
 type sessionInit struct {
-	cfg          config.Settings
-	run          *runctx.RunContext
-	http         *client.Client
-	api          *api.Client
-	workspace    string
-	project      string
-	projectID    string
-	experimentID string
+	cfg            config.Settings
+	run            *runctx.RunContext
+	http           *client.Client
+	api            *api.Client
+	workspace      string
+	project        string
+	projectID      string
+	projectVersion int32
+	experimentID   string
 	// healthReg 是进程级探针注册表；healthOpts 描述本会话所属站点的探测配置。
 	healthReg  *health.Registry
 	healthOpts health.SiteOptions

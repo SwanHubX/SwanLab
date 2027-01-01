@@ -61,6 +61,10 @@ service CoreService {
     // ConfirmRunFinish 确认指定 run 已排空并释放其资源，不关闭 gRPC Server。
     // 前置条件：该 run 的 DeliverRunFinish 已上传完成，提前调用返回 FAILED_PRECONDITION。
     rpc ConfirmRunFinish(ConfirmRunFinishRequest) returns (ConfirmRunFinishResponse);
+
+    // ResumeRunSession 在控制连接异常断开后用新连接重新附着仍存活的 session。
+    // 服务端短暂保留 detached session；租约到期后旧 session_id 返回 NOT_FOUND。
+    rpc ResumeRunSession(ResumeRunSessionRequest) returns (ResumeRunSessionResponse);
 }
 
 // SpinupService 请求。无身份字段：core 面向同一本地信任域，不做应用层鉴权。
@@ -83,6 +87,7 @@ message TeardownServiceResponse {
 message DeliverRunStartRequest {
     swanlab.settings.core.v1.CoreSettings core_settings = 1; // Run 服务配置
     swanlab.run.v1.StartRecord start_record             = 2; // Run 创建记录
+    bool supports_session_resume                        = 3; // 客户端支持控制连接断开后的 session 恢复与 reattach
 }
 
 // 启动失败的错误分类，供 SDK 判断当前状态
@@ -105,48 +110,63 @@ message DeliverRunStartResponse {
     bool new_experiment            = 8;  // 是否是新实验
     string session_id              = 9;  // 服务端生成的 opaque 会话标识，后续所有 run 级 RPC 必须携带
     CoreErrorKind error_kind       = 10; // 启动失败时的错误分类
+    string resume_token            = 11; // 重新附着 session 的高熵恢复凭证
+    uint64 epoch                   = 12; // 当前会话 epoch；重连成功后递增，用于 fencing 旧连接
 }
 
 // UpsertColumns 请求，异步插入一批列定义
 message UpsertColumnsRequest {
     repeated swanlab.metric.column.v1.ColumnRecord columns = 1; // 列定义列表
     string session_id = 2; // 目标会话标识
+    string batch_id = 3; // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+    uint64 session_epoch = 4; // 客户端当前持有的会话 epoch
 }
 
 // UpsertScalars 请求，异步插入一批标量数据
 message UpsertScalarsRequest {
     repeated swanlab.metric.data.v1.ScalarRecord data = 1; // 标量记录列表
     string session_id = 2; // 目标会话标识
+    string batch_id = 3; // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+    uint64 session_epoch = 4; // 客户端当前持有的会话 epoch
 }
 
 // UpsertMedia 请求，异步插入一批媒体数据
 message UpsertMediaRequest {
     repeated swanlab.metric.data.v1.MediaRecord data = 1; // 媒体记录列表
     string session_id = 2; // 目标会话标识
+    string batch_id = 3; // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+    uint64 session_epoch = 4; // 客户端当前持有的会话 epoch
 }
 
 // UpsertHistograms 请求，异步插入一批直方图数据
 message UpsertHistogramsRequest {
     repeated swanlab.metric.data.v1.HistogramRecord data = 1; // 直方图记录列表
     string session_id = 2; // 目标会话标识
+    string batch_id = 3; // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+    uint64 session_epoch = 4; // 客户端当前持有的会话 epoch
 }
 
 // UpsertLogs 请求，异步插入一批终端输出
 message UpsertLogsRequest {
     repeated swanlab.terminal.v1.LogRecord logs = 1; // 终端日志记录列表
     string session_id = 2; // 目标会话标识
+    string batch_id = 3; // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+    uint64 session_epoch = 4; // 客户端当前持有的会话 epoch
 }
 
 // UpsertSaves 请求，异步插入一批文件保存记录
 message UpsertSavesRequest {
     repeated swanlab.save.v1.SaveRecord saves = 1; // 保存记录列表
     string session_id = 2; // 目标会话标识
+    string batch_id = 3; // 客户端生成的 Idempotency-Key；仅用于请求去重，不写入 Record
+    uint64 session_epoch = 4; // 客户端当前持有的会话 epoch
 }
 
 // DeliverRunFinish 请求，生命周期函数，运行结束
 message DeliverRunFinishRequest {
     swanlab.run.v1.FinishRecord finish_record = 1; // Run 结束记录
     string session_id = 2; // 目标会话标识
+    uint64 session_epoch = 3; // 客户端当前持有的会话 epoch，用于 fencing 旧连接
 }
 
 // DeliverRunFinish 响应
@@ -170,10 +190,25 @@ message GetOperationStatsResponse {
 // ConfirmRunFinish 请求。
 message ConfirmRunFinishRequest {
     string session_id = 1; // 目标会话标识
+    uint64 session_epoch = 2; // 客户端当前持有的会话 epoch；0 兼容旧客户端
 }
 
 // ConfirmRunFinish 响应
 message ConfirmRunFinishResponse {
     bool success   = 1; // 请求是否成功
     string message = 2; // 请求失败的响应
+}
+
+// ResumeRunSession 请求。
+message ResumeRunSessionRequest {
+    string session_id = 1;   // 待恢复的会话标识
+    string resume_token = 2; // DeliverRunStart 返回的恢复凭证
+}
+
+// ResumeRunSession 响应。
+message ResumeRunSessionResponse {
+    bool success = 1;               // 是否恢复成功
+    string message = 2;             // 失败说明
+    uint64 epoch = 3;               // 重新附着后的新 epoch
+    uint64 lease_ttl_ms = 4;        // 当前 detached 租约时长，供客户端退避参考
 }

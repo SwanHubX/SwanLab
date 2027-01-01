@@ -378,7 +378,7 @@ class TestRunWithProgress:
             assert len(stats_calls) <= 2, "terminal stats error must stop polling"
             return GetOperationStatsResponse(
                 success=False,
-                message="[RPC/SESSION_NOT_FOUND] no such session (grpc=NOT_FOUND)",
+                message="[RPC/SESSION_NOT_FOUND] no such session (status=NOT_FOUND)",
             )
 
         called = []
@@ -394,7 +394,7 @@ class TestRunWithProgress:
         monkeypatch.setattr(progress_module.console, "warning", lambda *args, **kwargs: warnings.append(args))
 
         def stats_fn() -> GetOperationStatsResponse:
-            return GetOperationStatsResponse(success=False, message="[RPC/GRPC_UNAVAILABLE] connect failed")
+            return GetOperationStatsResponse(success=False, message="[RPC/RPC_UNAVAILABLE] connect failed")
 
         called = []
         run_with_progress(stats_fn, lambda: called.append(True))
@@ -416,7 +416,7 @@ class TestRunWithProgress:
         )
         terminal = GetOperationStatsResponse(
             success=False,
-            message="[RPC/SESSION_NOT_FOUND] no such session (grpc=NOT_FOUND)",
+            message="[RPC/SESSION_NOT_FOUND] no such session (status=NOT_FOUND)",
         )
         responses = iter(
             [
@@ -504,7 +504,7 @@ class TestRunWithProgress:
             uploaded_size=0,
             rate=0,
         )
-        failure = GetOperationStatsResponse(success=False, message="[RPC/GRPC_UNAVAILABLE] connect failed")
+        failure = GetOperationStatsResponse(success=False, message="[RPC/RPC_UNAVAILABLE] connect failed")
         calls = []
 
         def stats_fn() -> GetOperationStatsResponse:
@@ -538,7 +538,7 @@ class TestRunWithProgress:
             calls.append(True)
             if len(calls) == 1:
                 return GetOperationStatsResponse(success=True, message="OK", stats=running)
-            return GetOperationStatsResponse(success=False, message="[RPC/GRPC_UNAVAILABLE] connect failed")
+            return GetOperationStatsResponse(success=False, message="[RPC/RPC_UNAVAILABLE] connect failed")
 
         called = []
         run_with_progress(stats_fn, lambda: called.append(True), unit="bytes")

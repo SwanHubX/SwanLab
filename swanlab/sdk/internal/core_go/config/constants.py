@@ -20,6 +20,7 @@ __all__ = [
     "PORT_FILE_NAME",
     "LOCK_FILE_NAME",
     "LOCK_FILE_MODE",
+    "MAX_MESSAGE_BYTES",
     "SOCKET_NAME",
     "STDERR_FILE_NAME",
     "PORT_FILE_MAX_BYTES",
@@ -36,6 +37,7 @@ __all__ = [
     "RPC_TIMEOUT",
     "RUN_START_TIMEOUT",
     "UPSERT_TIMEOUT",
+    "UPSERT_SAVES_TIMEOUT",
     "RUN_FINISH_TIMEOUT",
     "STATS_TIMEOUT",
     "CONFIRM_TIMEOUT",
@@ -44,7 +46,6 @@ __all__ = [
     "WAIT_TIMEOUT",
     "TERMINATE_TIMEOUT",
     "KILL_TIMEOUT",
-    "GRPC_MAX_MESSAGE_BYTES",
     "STDERR_TAIL_BYTES",
 ]
 
@@ -95,10 +96,15 @@ RPC_TIMEOUT = 10.0
 RUN_START_TIMEOUT = 30.0
 # Upsert：数据面单批转发，失败交给 consumer 重试。
 UPSERT_TIMEOUT = 5.0
+# UpsertSaves：不支持软链接的文件系统（SMB/CIFS、无开发者模式的 Windows）会退化为整文件拷贝，
+# 给更宽松的超时避免大文件拷贝反复触发 DEADLINE_EXCEEDED 重试。
+UPSERT_SAVES_TIMEOUT = 60.0
 # DeliverRunFinish：只提交终态，不等待上传排空。
 RUN_FINISH_TIMEOUT = 15.0
 # GetOperationStats：finish 阶段高频轮询，超时必须短。
 STATS_TIMEOUT = 2.0
+# ResumeRunSession：控制连接故障后的恢复握手，需覆盖一次新连接建立。
+SESSION_RESUME_TIMEOUT = 5.0
 # ConfirmRunFinish：对齐 core_python 的 finish(timeout=None)，无限等待上传排空与终态上报。
 CONFIRM_TIMEOUT: Optional[float] = None
 # 拉起 detached core 的默认空闲回收超时（秒）。
@@ -110,9 +116,9 @@ WAIT_TIMEOUT = 10.0
 TERMINATE_TIMEOUT = 3.0
 KILL_TIMEOUT = 2.0
 
-# ---------------------------------- gRPC 与诊断 ----------------------------------
+# ---------------------------------- 消息上限与诊断 ----------------------------------
 
-# 单条消息上限，与 Go 侧 maxRecvMsgSize 共用协议层的同一个值。
-GRPC_MAX_MESSAGE_BYTES = MAX_MESSAGE_BYTES
+# 单条消息上限，与 Go 侧 maxMessageBytes 共用协议层的同一个值。
+# MAX_MESSAGE_BYTES 直接复导出自 swanlab.sdk.protocol.core。
 # stderr 尾部最多读取的字节数。
 STDERR_TAIL_BYTES = 4096

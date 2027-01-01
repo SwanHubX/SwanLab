@@ -233,17 +233,18 @@ func (m *Manager) DeliverRunStart(
 	s.epoch = counter.New(boot.resumeRes.ConsoleEpoch)
 
 	if err = s.open(sessionInit{
-		cfg:          cfg,
-		run:          run,
-		http:         boot.http,
-		api:          boot.api,
-		workspace:    boot.workspace,
-		project:      boot.project,
-		projectID:    boot.projectID,
-		experimentID: boot.experiment.CUID,
-		healthReg:    m.healthReg,
-		healthOpts:   boot.healthOpts,
-		resume:       local,
+		cfg:            cfg,
+		run:            run,
+		http:           boot.http,
+		api:            boot.api,
+		workspace:      boot.workspace,
+		project:        boot.project,
+		projectID:      boot.projectID,
+		projectVersion: boot.projectVer,
+		experimentID:   boot.experiment.CUID,
+		healthReg:      m.healthReg,
+		healthOpts:     boot.healthOpts,
+		resume:         local,
 	}); err != nil {
 		s.rollback()
 		return nil, fmt.Errorf("start: assemble session: %w", err)

@@ -131,7 +131,7 @@ def confusion_matrix(ground_truth, predictions, class_names, title=None) -> Heat
     data = []
     for i in range(len(class_names)):
         for j in range(len(class_names)):
-            data.append([class_names[i], class_names[j], cm[i][j]])
+            data.append([class_names[j], class_names[i], cm[i][j]])
 
     heatmap = (
         HeatMap()

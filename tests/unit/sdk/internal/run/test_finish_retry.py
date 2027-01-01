@@ -29,7 +29,7 @@ RUN_FILE = RUN_DIR / "run-abc.swanlab"
 
 
 def _retryable(message: str = "unavailable") -> CoreGoError:
-    return CoreGoError(Stage.RPC, ReasonCode.GRPC_UNAVAILABLE, message)
+    return CoreGoError(Stage.RPC, ReasonCode.RPC_UNAVAILABLE, message)
 
 
 def _terminal(message: str = "rejected") -> CoreGoError:

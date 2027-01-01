@@ -39,6 +39,9 @@ class NullConsumer(ConsumerProtocol):
     def join(self) -> None:
         pass
 
+    def flush(self) -> None:
+        pass
+
 
 class NullTerminalProxy(TerminalProxyProtocol):
     """空终端代理，install/uninstall 为 no-op"""

@@ -6,6 +6,7 @@
 //	--parent-pid <pid>             监控指定的父进程 PID，父进程退出则 core 联动退出
 //	--detach                       脱离父进程运行，直到收到信号、Teardown 或空闲超时
 //	--idle-timeout <时长>          活跃连接归零后的空闲退出等待时间（0 表示不启用）
+//	--session-lease <时长>         控制连接断开后保留 detached session 等待恢复的时长（默认 30m）
 //	--listen unix:///path/to/uds   Linux/macOS 本地通信（手动调试入口）
 //	--listen tcp://127.0.0.1:port  Windows 回环地址
 //	--log-dir <目录>               诊断日志目录（debug-core.log），为空时只写 stderr
@@ -20,7 +21,7 @@
 //
 // 生命周期管理：
 // 汇集 Teardown RPC、系统信号、父进程退出监控或 Serve 异常，统一触发 Controller 的
-// 关闭序列（优先 GracefulStop，超时强制 Stop）；退出时清理自己创建的 socket 与 port-file 文件。
+// 关闭序列（优先 Shutdown，超时强制 Close）；退出时清理自己创建的 socket 与 port-file 文件。
 package main
 
 import (
@@ -29,20 +30,16 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
-
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/manager"
@@ -63,8 +60,9 @@ var (
 
 // 与命令行参数等价的环境变量，供 Python SDK spawn 时注入。
 const (
-	envListenAddr = "SWANLAB_CORE_LISTEN"
-	envParentPID  = "SWANLAB_CORE_PARENT_PID"
+	envListenAddr   = "SWANLAB_CORE_LISTEN"
+	envParentPID    = "SWANLAB_CORE_PARENT_PID"
+	envSessionLease = "SWANLAB_CORE_SESSION_LEASE"
 )
 
 // 进程退出码约定：0 正常退出（含信号触发的优雅关闭）；1 运行错误；2 用法错误；
@@ -86,8 +84,8 @@ const (
 // endpointProbeTimeout 是端点存活探测的超时上限。
 const endpointProbeTimeout = 200 * time.Millisecond
 
-// maxRecvMsgSize 是单条 gRPC 消息的上限。
-const maxRecvMsgSize = 4 << 20
+// maxMessageBytes 是单条 RPC 请求消息的上限。
+const maxMessageBytes = server.DefaultMaxMessageBytes
 
 // errEndpointBusy 表示端点已被其它 core 占用。
 var errEndpointBusy = errors.New("endpoint is already served by a running swanlab-core")
@@ -96,7 +94,30 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
-func run(args []string) int {
+func sessionLeaseDefault() (time.Duration, error) {
+	rawLease := strings.TrimSpace(os.Getenv(envSessionLease))
+	if rawLease == "" {
+		return service.DefaultSessionLease, nil
+	}
+	parsedLease, err := time.ParseDuration(rawLease)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s: %w", envSessionLease, err)
+	}
+	return parsedLease, nil
+}
+
+type coreOptions struct {
+	printVersion bool
+	listenAddr   string
+	portFilename string
+	parentPID    int
+	logDir       string
+	detach       bool
+	idleTimeout  time.Duration
+	sessionLease time.Duration
+}
+
+func parseCoreOptions(args []string) (*coreOptions, error) {
 	fs := flag.NewFlagSet("swanlab-core", flag.ContinueOnError)
 	printVersion := fs.Bool("version", false, "print version and exit")
 	listenAddr := fs.String("listen", os.Getenv(envListenAddr),
@@ -111,29 +132,84 @@ func run(args []string) int {
 		"detach from parent process; keep running until signal, teardown, or idle timeout")
 	idleTimeout := fs.Duration("idle-timeout", 0,
 		"idle shutdown timeout when active connections reach zero (e.g. 5m, 2s; 0 disables)")
+
+	sessionLease := fs.Duration("session-lease", service.DefaultSessionLease,
+		"detached session retention window after control connection loss")
 	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if !*printVersion {
+		visited := make(map[string]bool)
+		fs.Visit(func(f *flag.Flag) {
+			visited[f.Name] = true
+		})
+		if !visited["session-lease"] {
+			lease, err := sessionLeaseDefault()
+			if err != nil {
+				_, _ = fmt.Fprintln(fs.Output(), err)
+				return nil, err
+			}
+			*sessionLease = lease
+		}
+	}
+	return &coreOptions{
+		printVersion: *printVersion,
+		listenAddr:   *listenAddr,
+		portFilename: *portFilename,
+		parentPID:    *parentPID,
+		logDir:       *logDir,
+		detach:       *detach,
+		idleTimeout:  *idleTimeout,
+		sessionLease: *sessionLease,
+	}, nil
+}
+
+// validate 只校验无需任何 I/O 的纯参数约束，必须在创建日志、锁、监听器等副作用之前调用。
+// 端点占用、路径长度、权限与父进程可观测性等运行时错误仍由对应执行阶段返回。
+func (o *coreOptions) validate() error {
+	if o.idleTimeout < 0 {
+		return errors.New("invalid --idle-timeout: must be non-negative")
+	}
+	if o.sessionLease <= 0 {
+		return errors.New("invalid --session-lease: must be positive")
+	}
+	if o.parentPID < 0 {
+		return errors.New("invalid --parent-pid: must be non-negative")
+	}
+	if o.listenAddr == "" && o.portFilename == "" && !o.detach {
+		return errors.New("no listen endpoint: pass --listen (manual debug) or --port-filename (SDK startup convention)")
+	}
+	if _, _, err := parseExplicitListenEndpoint(o.listenAddr); err != nil {
+		return fmt.Errorf("invalid --listen: %w", err)
+	}
+	return nil
+}
+
+func run(args []string) int {
+	opts, err := parseCoreOptions(args)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return exitUsageError
 	}
-
-	if *printVersion {
+	if opts.printVersion {
 		fmt.Printf("swanlab-core %s (commit %s)\n", version, commit)
 		return 0
 	}
-	if *idleTimeout < 0 {
-		console.Error("invalid --idle-timeout: must be non-negative")
+	if validateErr := opts.validate(); validateErr != nil {
+		console.Error(validateErr)
 		return exitUsageError
 	}
-	if *logDir != "" {
-		if err := console.Init(*logDir); err != nil {
+	if opts.logDir != "" {
+		if logErr := console.Init(opts.logDir); logErr != nil {
 			_ = console.Init("")
-			console.Warning("failed to open diagnostic log, continuing with stderr only:", err)
+			console.Warning("failed to open diagnostic log, continuing with stderr only:", logErr)
 		}
 		defer console.Reset()
 	}
 
+	portFilename := opts.portFilename
 	var startupLock *portinfo.FileLock
 	releaseStartupLock := func() {
 		if startupLock != nil {
@@ -143,24 +219,20 @@ func run(args []string) int {
 	}
 	defer releaseStartupLock()
 
-	if *listenAddr == "" && *portFilename == "" {
-		if !*detach {
-			console.Error("no listen endpoint: pass --listen (manual debug) or --port-filename (SDK startup convention)")
-			return exitUsageError
-		}
+	if opts.listenAddr == "" && portFilename == "" {
 		resolvedPortFile, lock, rtErr := preparePerUserPortFile(context.Background())
 		if rtErr != nil {
 			console.Error("failed to prepare per-user runtime:", rtErr)
 			return exitRunError
 		}
-		*portFilename = resolvedPortFile
+		portFilename = resolvedPortFile
 		startupLock = lock
 	}
 
 	// port-file 仍指向存活的 core 时不覆盖：覆盖会让原实例失去发现入口。
-	if *portFilename != "" {
-		if pid, alive := portFileServed(*portFilename); alive {
-			console.Errorf("port-file %s is owned by a running swanlab-core (pid %d); refusing to start a second instance", *portFilename, pid)
+	if portFilename != "" {
+		if pid, alive := portFileServed(portFilename); alive {
+			console.Errorf("port-file %s is owned by a running swanlab-core (pid %d); refusing to start a second instance", portFilename, pid)
 			return exitEndpointBusy
 		}
 	}
@@ -171,7 +243,7 @@ func run(args []string) int {
 		cleanupEndpoint(&owned, cleanupLockTimeout)
 	}()
 
-	ln, err := openEndpoint(*listenAddr, *portFilename)
+	ln, err := openEndpoint(opts.listenAddr, portFilename)
 	if err != nil {
 		console.Error("listen failed:", err)
 		if errors.Is(err, errEndpointBusy) {
@@ -182,30 +254,30 @@ func run(args []string) int {
 	defer func() { _ = ln.Close() }()
 	trackListenerOwnership(ln, &owned)
 
-	parentExited, pid, watchErr := watchParentIfAttached(*detach, *parentPID)
+	parentExited, pid, watchErr := watchParentIfAttached(opts.detach, opts.parentPID)
 	if watchErr != nil {
 		console.Error("failed to watch parent process, aborting startup:", watchErr)
 		return exitRunError
 	}
 
 	// 装配服务核心分层：
-	// - server.Controller: 负责 gRPC 进程宿主生命周期与优雅退出控制；
+	// - server.Controller: 负责 Core 服务进程宿主生命周期与优雅退出控制；
 	// - manager.Manager: 负责 Run 领域会话管理与路由注册；
-	// - service.CoreService: 负责 gRPC 请求接入与协议映射。
-	grpcServer, ctrl, mgr, syncMgr, idleMonitor := assembleServer(*idleTimeout)
+	// - service.CoreService: 负责 RPC 请求接入与协议映射。
+	httpServer, ctrl, mgr, syncMgr, idleMonitor := assembleServer(opts.idleTimeout, opts.sessionLease)
 	defer func() {
 		_ = mgr.Close()
 		_ = syncMgr.Close()
 	}()
 
 	// listen 与 server 初始化成功后写 port-file，并立即释放启动锁。
-	if *portFilename != "" {
-		if writeErr := writePortFile(*portFilename, owned.pid, ln.Addr()); writeErr != nil {
+	if portFilename != "" {
+		if writeErr := writePortFile(portFilename, owned.pid, ln.Addr()); writeErr != nil {
 			console.Error("failed to write port-file:", writeErr)
 			return exitRunError
 		}
-		owned.portFile = *portFilename
-		if pfInfo, statErr := os.Lstat(*portFilename); statErr == nil {
+		owned.portFile = portFilename
+		if pfInfo, statErr := os.Lstat(portFilename); statErr == nil {
 			owned.portFileInfo = pfInfo
 		}
 	}
@@ -214,15 +286,15 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if *detach {
-		console.Infof("swanlab-core %s listening on %s (detached, idle timeout %s)", version, ln.Addr(), *idleTimeout)
+	if opts.detach {
+		console.Infof("swanlab-core %s listening on %s (detached, idle timeout %s)", version, ln.Addr(), opts.idleTimeout)
 	} else {
 		console.Infof("swanlab-core %s listening on %s (parent pid %d)", version, ln.Addr(), pid)
 	}
 
 	serveErr := make(chan error, 1)
 	go func() {
-		serveErr <- grpcServer.Serve(ln)
+		serveErr <- httpServer.Serve(ln)
 	}()
 	if idleMonitor != nil {
 		idleMonitor.Start()
@@ -244,14 +316,14 @@ func run(args []string) int {
 		cause = "serve-error"
 	}
 	ctrl.Shutdown(cause)
-	// Shutdown 的关闭序列会让 Serve 返回（GracefulStop 超时转 Stop）；
+	// Shutdown 的关闭序列会让 Serve 返回（Shutdown 超时转 Close）；
 	// 上面的 select 未消费 serveErr 时，在此收取其结果。
 	if !served {
 		serveFailure = <-serveErr
 	}
 	<-ctrl.Done()
-	if serveFailure != nil && !errors.Is(serveFailure, grpc.ErrServerStopped) {
-		console.Error("gRPC Serve exited with error:", serveFailure)
+	if serveFailure != nil && !errors.Is(serveFailure, http.ErrServerClosed) {
+		console.Error("HTTP Serve exited with error:", serveFailure)
 		exitCode = exitRunError
 	}
 	return exitCode
@@ -260,6 +332,33 @@ func run(args []string) int {
 // openEndpoint 创建监听器。显式 --listen 生效（手动调试，失败不回退，
 // tcp:// 限定回环）；未传时按平台自选：POSIX 尝试 port-filename 同目录
 // 下的 UDS，失败记录 warning 后回退随机回环 TCP；Windows 使用随机回环端口。
+func parseExplicitListenEndpoint(listenAddr string) (scheme, address string, err error) {
+	if listenAddr == "" {
+		return "", "", nil
+	}
+	scheme, rest, ok := strings.Cut(listenAddr, "://")
+	if !ok {
+		return "", "", fmt.Errorf("listen endpoint missing scheme prefix (unix:// or tcp://): %s", listenAddr)
+	}
+	switch scheme {
+	case "unix":
+		if runtime.GOOS == "windows" {
+			return "", "", errors.New("unix:// endpoints are not supported on Windows; use tcp://127.0.0.1:<port>")
+		}
+		if !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, "@") {
+			return "", "", fmt.Errorf("unix listen address must be absolute or abstract: %q", rest)
+		}
+		return scheme, rest, nil
+	case "tcp":
+		if err := requireLoopbackHost(rest); err != nil {
+			return "", "", err
+		}
+		return scheme, rest, nil
+	default:
+		return "", "", fmt.Errorf("unsupported listen scheme %q (only unix:// or tcp://)", scheme)
+	}
+}
+
 func openEndpoint(listenAddr, portFilename string) (net.Listener, error) {
 	if listenAddr == "" {
 		if runtime.GOOS == "windows" {
@@ -276,26 +375,17 @@ func openEndpoint(listenAddr, portFilename string) (net.Listener, error) {
 		console.Warningf("unix listen on %s failed: %v; falling back to loopback tcp %s", sockPath, err, loopbackAddr)
 		return net.Listen("tcp", loopbackAddr)
 	}
-	scheme, rest, ok := strings.Cut(listenAddr, "://")
-	if !ok {
-		return nil, fmt.Errorf("listen endpoint missing scheme prefix (unix:// or tcp://): %s", listenAddr)
+	scheme, address, err := parseExplicitListenEndpoint(listenAddr)
+	if err != nil {
+		return nil, err
 	}
 	switch scheme {
 	case "unix":
-		if runtime.GOOS == "windows" {
-			return nil, errors.New("unix:// endpoints are not supported on Windows; use tcp://127.0.0.1:<port>")
-		}
-		if !strings.HasPrefix(rest, "/") && !strings.HasPrefix(rest, "@") {
-			return nil, fmt.Errorf("unix listen address must be absolute or abstract: %q", rest)
-		}
-		return net.Listen("unix", rest)
+		return net.Listen("unix", address)
 	case "tcp":
-		if err := requireLoopbackHost(rest); err != nil {
-			return nil, err
-		}
-		return net.Listen("tcp", rest)
+		return net.Listen("tcp", address)
 	default:
-		return nil, fmt.Errorf("unsupported listen scheme %q (only unix:// or tcp://)", scheme)
+		return nil, fmt.Errorf("unsupported listen scheme %q", scheme)
 	}
 }
 
@@ -477,18 +567,20 @@ func preparePortFileInDir(ctx context.Context, runtimeDir string) (string, *port
 
 func assembleServer(
 	idleTimeout time.Duration,
-) (*grpc.Server, *server.Controller, *manager.Manager, *syncer.Manager, *server.IdleMonitor) {
+	sessionLease ...time.Duration,
+) (*server.Server, *server.Controller, *manager.Manager, *syncer.Manager, *server.IdleMonitor) {
 	httpOpts := client.Options{Version: version}
 	mgr := manager.New(manager.Options{HTTP: httpOpts})
 	syncMgr := syncer.NewManager(syncer.Options{HTTP: httpOpts})
 
 	tracker := server.NewConnTracker()
-	grpcServer := grpc.NewServer(
-		grpc.MaxRecvMsgSize(maxRecvMsgSize),
-		grpc.StatsHandler(tracker),
-		grpc.UnaryInterceptor(newPanicRecoveryInterceptor(mgr.Invalidate)),
-	)
-	ctrl := server.NewController(grpcServer, shutdownGrace)
+	httpServer := server.NewServer(server.Config{
+		MaxMessageBytes:   maxMessageBytes,
+		ConnContext:       tracker.ConnContext,
+		ConnState:         tracker.ConnState,
+		InvalidateSession: mgr.Invalidate,
+	})
+	ctrl := server.NewController(httpServer, shutdownGrace)
 	var idleMonitor *server.IdleMonitor
 	if idleTimeout > 0 {
 		idleMonitor = server.NewIdleMonitor(idleTimeout, func() {
@@ -498,12 +590,18 @@ func assembleServer(
 		ctrl.SetIdleMonitor(idleMonitor)
 	}
 	svc := service.NewCoreService(ctrl, mgr)
+	if len(sessionLease) > 0 {
+		svc.SetSessionLease(sessionLease[0])
+	}
+	if idleMonitor != nil {
+		svc.SetLeaseHooks(idleMonitor.OnHold, idleMonitor.OnRelease)
+	}
 	syncSvc := service.NewSyncService(ctrl, syncMgr)
 	tracker.SetOnDisconnect(func(connID uint64) {
 		svc.HandleConnDisconnect(connID)
 		syncSvc.HandleConnDisconnect(connID)
 	})
-	// 关闭顺序：并发等待断连清理与活跃会话排空（共享 shutdownGrace），随后停止 gRPC。
+	// 关闭顺序：并发等待断连清理与活跃会话排空（共享 shutdownGrace），随后停止 HTTP 服务端。
 	ctrl.SetOnShutdown(func(ctx context.Context) error {
 		var (
 			waitRunErr      error
@@ -529,44 +627,9 @@ func assembleServer(
 		wg.Wait()
 		return errors.Join(waitRunErr, waitSyncErr, shutdownRunErr, shutdownSyncErr)
 	})
-	svc.Register(grpcServer)
-	syncSvc.Register(grpcServer)
-	return grpcServer, ctrl, mgr, syncMgr, idleMonitor
-}
-
-type sessionRequest interface {
-	GetSessionId() string
-}
-
-// newPanicRecoveryInterceptor 防止单个 RPC handler 的 panic 终止整个 core 进程，
-// 在恢复后立即使异常会话失效，并按方法名对完整调用栈输出做去重节流。
-func newPanicRecoveryInterceptor(invalidate func(string)) grpc.UnaryServerInterceptor {
-	var loggedStack sync.Map
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				method := "<unknown>"
-				if info != nil && info.FullMethod != "" {
-					method = info.FullMethod
-				}
-				if _, seen := loggedStack.LoadOrStore(method, struct{}{}); !seen {
-					console.Errorf("panic in gRPC %s: %v\n%s", method, recovered, debug.Stack())
-				} else {
-					console.Errorf("panic in gRPC %s: %v (stack suppressed)", method, recovered)
-				}
-				if invalidate != nil {
-					if sr, ok := req.(sessionRequest); ok {
-						if sid := sr.GetSessionId(); sid != "" {
-							invalidate(sid)
-						}
-					}
-				}
-				resp = nil
-				err = status.Errorf(codes.Internal, "internal panic: %v", recovered)
-			}
-		}()
-		return handler(ctx, req)
-	}
+	server.RegisterCoreService(httpServer, svc)
+	server.RegisterSyncService(httpServer, syncSvc)
+	return httpServer, ctrl, mgr, syncMgr, idleMonitor
 }
 
 func watchParentIfAttached(detach bool, parentPID int) (<-chan struct{}, int, error) {
