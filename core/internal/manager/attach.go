@@ -11,6 +11,7 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/api"
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/cron/health"
+	"github.com/swanhubx/swanlab/core/internal/manager/resume"
 	"github.com/swanhubx/swanlab/core/internal/metrics"
 	"github.com/swanhubx/swanlab/core/internal/pkg/builder"
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
@@ -69,6 +70,7 @@ func (t attachTiming) withDefaults() attachTiming {
 type attachParams struct {
 	factory    *client.Factory
 	start      *runv1.StartRecord
+	localStart *runv1.StartRecord
 	resumeMode api.ResumeMode
 	initial    metrics.ResumeWatermarks
 	timing     attachTiming
@@ -265,6 +267,11 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 	projectName := firstNonEmpty(project.Name, params.start.GetProject())
 	if err = requireProjectMetadata(workspace, projectName, project.CUID, project.Path); err != nil {
 		return err
+	}
+	if err = resume.ValidateProject(params.localStart, resume.StartIdentity{
+		Workspace: workspace, Project: projectName, AllowEmptyWorkspace: true,
+	}); err != nil {
+		return fmt.Errorf("attach: cannot safely resume: %w", err)
 	}
 
 	if ctx.Err() != nil {

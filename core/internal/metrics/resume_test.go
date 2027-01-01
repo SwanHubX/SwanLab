@@ -249,6 +249,33 @@ func TestMergeSummaryCombinesLocalAndCloud(t *testing.T) {
 	}
 }
 
+func TestMergeSummaryChecksKindAndPreservesMediaType(t *testing.T) {
+	local := &RebuildResult{Metrics: New()}
+	for _, typ := range []columnv1.ColumnType{
+		columnv1.ColumnType_COLUMN_TYPE_IMAGE,
+		columnv1.ColumnType_COLUMN_TYPE_UNSPECIFIED,
+	} {
+		key := typ.String()
+		col := &columnv1.ColumnRecord{ColumnKey: key, ColumnType: typ}
+		if err := local.Metrics.DefineMedia(key, col, 2); err != nil {
+			t.Fatal(err)
+		}
+		items := []SummaryItem{{Key: key, Step: 5}}
+		if _, err := MergeSummary(local, &Summary{Histogram: items}); !errors.Is(err, ErrTypeMismatch) {
+			t.Fatalf("merging histogram into %v: %v, want ErrTypeMismatch", typ, err)
+		}
+		if step, _ := local.Metrics.MinStep(key); step != 2 {
+			t.Fatalf("conflict advanced %q to %d", key, step)
+		}
+		if _, err := MergeSummary(local, &Summary{Media: items}); err != nil {
+			t.Fatal(err)
+		}
+		if mt := local.Metrics.metrics[key]; mt.minStep != 5 || mt.column.GetColumnType() != typ {
+			t.Fatalf("unexpected merged metric: %+v", mt)
+		}
+	}
+}
+
 func TestMergeSummaryNilCloudPreservesLocal(t *testing.T) {
 	localMetrics := New()
 	lossCol := &columnv1.ColumnRecord{ColumnKey: "loss", ColumnType: columnv1.ColumnType_COLUMN_TYPE_SCALAR}

@@ -351,17 +351,21 @@ def test_resume_without_local_file_falls_back_to_offline(
     assert state.exp_creates == 0
 
 
-def _seed_unfinished_run(log_dir: Path) -> tuple[str, Path]:
+def _seed_unfinished_run(log_dir: Path, url: Optional[str] = None) -> tuple[str, Path]:
     """模拟训练中断，留下已写入 step 1 到 3 的本地实验。"""
     seed_run = swanlab.init(
-        mode="offline",
+        mode="online" if url else "offline",
         project="resume-recover",
-        settings=Settings.model_validate({"log_dir": str(log_dir), "probe": {"monitor": False}}),
+        settings=_base_settings(url, log_dir)
+        if url
+        else Settings.model_validate({"log_dir": str(log_dir), "probe": {"monitor": False}}),
     )
+    if url:
+        assert seed_run.path == f"/@alice/resume-recover/{seed_run.id}"
     run_dir = Path(seed_run.dir)
     for step in range(1, 4):
         swanlab.log({"loss": float(step)}, step=step)
-    # 先停掉前端消费线程让离线标量真正落盘，再强行中止 Core 以模拟未 finish 的断电现场
+    # 先停掉前端消费线程让标量真正落盘，再强行中止 Core 以模拟未 finish 的断电现场
     seed_run._components.stop()
     seed_core = seed_run._ctx.core
     if seed_run._atexit_registered:
@@ -404,23 +408,38 @@ def test_duplicate_cloud_summary_obeys_startup_policy(
     assert_no_owned_core_process()
 
 
-@pytest.mark.parametrize("scenario", ["normal", "invalid_timestamp", "cloud_ahead"])
+@pytest.mark.parametrize(
+    "scenario", ["normal", "invalid_timestamp", "cloud_ahead", "outage", "kind_conflict", "error_body"]
+)
 def test_existing_run_resume_respects_cloud_steps(
     tmp_path, require_core_binary, start_mock_cloud, assert_no_owned_core_process, scenario
 ):
-    """云端已到 100。本地仅到 3 时，应从 101 继续；无法确认水位时不得在线提交 step 4。"""
+    """正常续跑采用云端水位。断网时沿用本地工作区和步数，历史无法核实时只能写入本地。"""
     log_dir = tmp_path / "logs"
-    run_id, run_dir = _seed_unfinished_run(log_dir)
+    if scenario in {"outage", "kind_conflict", "error_body"}:
+        # 模拟已在线建档的进程崩溃。重启请求不显式指定 workspace。
+        with start_mock_cloud() as seed:
+            run_id, run_dir = _seed_unfinished_run(log_dir, seed.url)
+        if py_client.exists():
+            py_client.reset()
+        set_global_settings(Settings())
+    else:
+        run_id, run_dir = _seed_unfinished_run(log_dir)
     run_file = run_dir / f"run-{run_id}.swanlab"
     initial_size = run_file.stat().st_size
+    outage = scenario in {"cloud_ahead", "outage"}
     with start_mock_cloud(
-        server_status=502 if scenario == "cloud_ahead" else 200,
+        server_status=502 if outage else 200,
         existing_cuids={run_id: run_id},
-        summary={"scalar": [{"key": "loss", "step": 100}]},
+        summary={"scalar": [{"key": "loss", "step": 3 if scenario == "outage" else 100}]},
     ) as cloud:
         state = cloud.state
         if scenario == "invalid_timestamp":
             state.experiment_created_at = "invalid-timestamp"
+        elif scenario == "kind_conflict":
+            state.summary = {"media": [{"key": "loss", "step": 1}]}
+        elif scenario == "error_body":
+            state.summary = {"code": "server_error", "message": "summary unavailable"}
         with swanlab.init(
             mode="online",
             on_online_error="offline",
@@ -430,11 +449,16 @@ def test_existing_run_resume_respects_cloud_steps(
             settings=_base_settings(cloud.url, log_dir, extra={"run": {"dir": run_dir.name}}),
         ) as run:
             run.log({"loss": 4.0})
-            if scenario == "normal":
-                assert run.path.endswith("/" + run_id)
-            else:
+            if outage:
+                assert not run._path
                 with state.lock:
                     state.server_status = 200
+            if scenario == "outage":
+                _wait_for_cloud_attach(run)
+                assert run.path == f"/@alice/resume-recover/{run_id}"
+            elif scenario == "normal":
+                assert run.path.endswith("/" + run_id)
+            else:
                 deadline = time.monotonic() + 8
                 while time.monotonic() < deadline:
                     run._sync_cloud_status()
@@ -443,8 +467,9 @@ def test_existing_run_resume_respects_cloud_steps(
                     time.sleep(0.05)
                 assert run._cloud_state == CLOUD_STATE_FAILED
                 assert not run._path
-        if scenario == "normal":
-            assert max(state.scalar_steps) == 101
+        if scenario in {"normal", "outage"}:
+            assert max(state.scalar_steps) == (101 if scenario == "normal" else 4)
+            assert state.stop_states == ["FINISHED"]
         else:
             assert state.scalar_steps == []
             assert not state.stop_states

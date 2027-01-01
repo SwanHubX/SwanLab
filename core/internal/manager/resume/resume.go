@@ -17,6 +17,7 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/runctx"
 	"github.com/swanhubx/swanlab/core/internal/store"
 	recordv1 "github.com/swanhubx/swanlab/core/proto/swanlab/record/v1"
+	runv1 "github.com/swanhubx/swanlab/core/proto/swanlab/run/v1"
 )
 
 // ErrInvalidRunFile 表示已有的本地 run 文件不合法（如路径是目录、文件损坏或已完成运行）。
@@ -76,11 +77,19 @@ func ValidateStart(local *metrics.RebuildResult, target StartIdentity) error {
 		return fmt.Errorf("%w: existing run id %q does not match %q",
 			ErrInvalidRunFile, local.Start.GetId(), target.RunID)
 	}
-	if local.Start.GetProject() != target.Project {
-		return fmt.Errorf("%w: existing project %q does not match %q",
-			ErrInvalidRunFile, local.Start.GetProject(), target.Project)
+	return ValidateProject(local.Start, target)
+}
+
+// ValidateProject 对照历史记录检查项目归属。延迟接入时须在解析出云端项目后再次校验。
+func ValidateProject(start *runv1.StartRecord, target StartIdentity) error {
+	if start == nil {
+		return nil
 	}
-	existingSpace := local.Start.GetWorkspace()
+	if start.GetProject() != target.Project {
+		return fmt.Errorf("%w: existing project %q does not match %q",
+			ErrInvalidRunFile, start.GetProject(), target.Project)
+	}
+	existingSpace := start.GetWorkspace()
 	if existingSpace != target.Workspace && (!target.AllowEmptyWorkspace || existingSpace != "") {
 		return fmt.Errorf("%w: existing workspace %q does not match %q",
 			ErrInvalidRunFile, existingSpace, target.Workspace)

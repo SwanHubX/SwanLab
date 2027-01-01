@@ -50,6 +50,14 @@ type columnWatermark struct {
 	step int64
 }
 
+// 摘要中的媒体列只有占位类型，比较指标类别即可。
+func checkResumeKind(key string, local, cloud Kind) error {
+	if local != cloud {
+		return fmt.Errorf("metric %q: %w between cloud and local history", key, ErrTypeMismatch)
+	}
+	return nil
+}
+
 // BeginResume 在接受新记录前保存各列最高 step，并开始跟踪新增记录的最低 step。
 // 只跟踪已有列，云端出现本地原先没有的列时始终拒绝自动补传。
 func (r *RebuildResult) BeginResume() ResumeWatermarks {
@@ -78,8 +86,8 @@ func (w ResumeWatermarks) ApplyResume(current *RunMetrics, cloud *ResumeResult) 
 		if !ok {
 			return fmt.Errorf("cloud metric %q has no local history", key)
 		}
-		if m.kind != local.kind {
-			return fmt.Errorf("metric %q: %w between cloud and local history", key, ErrTypeMismatch)
+		if err := checkResumeKind(key, local.kind, m.kind); err != nil {
+			return err
 		}
 		if m.minStep > local.step {
 			return fmt.Errorf("metric %q: cloud step %d exceeds local step %d", key, m.minStep, local.step)
@@ -191,6 +199,9 @@ func mergeSummaryItem(
 	}
 	seen[key] = struct{}{}
 	if mt, exists := m.metrics[key]; exists {
+		if err := checkResumeKind(key, mt.kind, kind); err != nil {
+			return err
+		}
 		if step > mt.minStep {
 			mt.minStep = step
 		}

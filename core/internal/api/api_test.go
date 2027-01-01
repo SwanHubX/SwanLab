@@ -350,6 +350,7 @@ func TestExperimentSummaryRejectsInvalidData(t *testing.T) {
 		body any
 	}{
 		{"null", nil},
+		{"error envelope", map[string]any{"code": "server_error", "message": "summary unavailable"}},
 		{"missing step", map[string]any{"scalar": []map[string]any{{"key": "loss"}}}},
 		{"null step", map[string]any{"log": []map[string]any{{"step": nil}}}},
 		{"negative step", map[string]any{"media": []ColumnStep{{Key: "img", Step: -1}}}},
@@ -363,6 +364,22 @@ func TestExperimentSummaryRejectsInvalidData(t *testing.T) {
 				t.Fatalf("experiment summary error = %v, want ErrInvalidResponse", err)
 			}
 		})
+	}
+}
+
+func TestExperimentSummaryAllowsEmptyGroups(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	svc, _ := newTestClient(t, cloud, client.Options{})
+	for _, body := range []map[string]any{
+		{},
+		{"scalar": nil},
+		{"code": "ok", "message": "empty", "log": nil},
+		{"extra": "extension"},
+	} {
+		cloud.ServeSummary("proj-1", "exp-1", body)
+		if _, err := svc.ExperimentSummary(context.Background(), "proj-1", "exp-1", "2026-01-02T03:04:05Z"); err != nil {
+			t.Fatalf("summary %v rejected: %v", body, err)
+		}
 	}
 }
 

@@ -246,14 +246,28 @@ func (c *Client) ExperimentSummary(
 	if err != nil {
 		return nil, err
 	}
-	var summary *Summary
-	if err := res.Decode(&summary); err != nil {
+	var payload *struct {
+		Summary
+		Code    json.RawMessage `json:"code"`
+		Message json.RawMessage `json:"message"`
+	}
+	if err := res.Decode(&payload); err != nil {
 		return nil, err
 	}
-	if summary == nil {
+	if payload == nil {
 		return nil, client.NewProtocolError(res.Method, res.Endpoint, "invalid_summary", "missing experiment summary", nil)
 	}
-	return summary, nil
+	// 个别服务会用 HTTP 200 返回错误对象。仅在可疑响应中区分组缺失和合法的 null 组。
+	if payload.Code != nil && payload.Message != nil {
+		var fields map[string]json.RawMessage
+		if err := res.Decode(&fields); err != nil {
+			return nil, err
+		}
+		if fields["log"] == nil && fields["media"] == nil && fields["scalar"] == nil && fields["histogram"] == nil {
+			return nil, client.NewProtocolError(res.Method, res.Endpoint, "invalid_summary", "expected experiment summary, got error response", nil)
+		}
+	}
+	return &payload.Summary, nil
 }
 
 // UnmarshalJSON 区分缺失的 step 和合法的 step=0。终端日志的 key 可以省略。

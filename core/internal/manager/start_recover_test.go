@@ -311,6 +311,91 @@ func TestStartInvalidCloudSummaryIsProtocolError(t *testing.T) {
 	}
 }
 
+func TestResumeWorkspaceIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested string
+		owner     string
+		offline   bool
+	}{
+		{name: "inherit when reconnecting", owner: "team"},
+		{name: "inherit offline", offline: true},
+		{name: "explicit conflict", requested: "other"},
+		{name: "explicit conflict offline", requested: "other", offline: true},
+		{name: "resolved owner conflict", owner: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			var up atomic.Bool
+			cloud.ServeRun(clienttest.RunSpec{Owner: "team", GroupOwner: tc.owner, ServerUp: &up})
+			cfg := fastRecoverSettings(t, cloud, "run-1", filepath.Join(t.TempDir(), "run"))
+			if tc.offline {
+				cfg.Mode, cfg.RecoverOnline = config.ModeOffline, false
+			}
+			writeTestRecords(t, runFilePath(t, cfg), makeStartRecord(cfg.RunID, "team", "demo"))
+			req := &runv1.StartRecord{
+				Id: cfg.RunID, Project: "demo", Workspace: tc.requested, Resume: runv1.ResumeMode_RESUME_MODE_ALLOW,
+			}
+			mgr := newInstantTestManager()
+			res, err := mgr.DeliverRunStart(context.Background(), cfg, req)
+			if tc.requested == "other" {
+				if !errors.Is(err, ErrInvalidStartRecord) {
+					t.Fatalf("explicit workspace conflict: %v, want ErrInvalidStartRecord", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { closeStartedSession(t, mgr, res.SessionID) })
+			if res.Run.GetWorkspace() != "team" || req.GetWorkspace() != "" {
+				t.Fatalf("workspace: result=%q request=%q", res.Run.GetWorkspace(), req.GetWorkspace())
+			}
+			if tc.offline {
+				return
+			}
+			s, err := mgr.session(res.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			up.Store(true)
+			waitAttachDone(t, s)
+			state, path, failure := s.cloudStatus()
+			if tc.owner == "other" {
+				if state != operationv1.CloudState_CLOUD_STATE_FAILED || path != "" || failure == nil ||
+					!strings.Contains(failure.Error(), "existing workspace") {
+					t.Fatalf("unexpected cloud status: (%v, %q, %v)", state, path, failure)
+				}
+				if cloud.CountFor(http.MethodPost, "/api/project/other/demo/experiment") != 0 || s.uploader() != nil {
+					t.Fatal("must reject another workspace before creating or uploading an experiment")
+				}
+				return
+			}
+			if state != operationv1.CloudState_CLOUD_STATE_ATTACHED || path != "/team/demo/run-1" || failure != nil {
+				t.Fatalf("expected attach to team: (%v, %q, %v)", state, path, failure)
+			}
+		})
+	}
+}
+
+func TestOnlineResumeRejectsMetricKindMismatch(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeRun(clienttest.RunSpec{ExpStatus: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z"})
+	cloud.ServeSummary("", "", map[string]any{"media": []api.ColumnStep{{Key: "loss", Step: 1}}})
+	cfg := startSettings(t, cloud)
+	seedLocalRunFile(t, cfg, "local", "#abcdef", 3, 0)
+	mgr := newInstantTestManager()
+	_, err := mgr.DeliverRunStart(context.Background(), cfg, &runv1.StartRecord{
+		Id: cfg.RunID, Project: "demo", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW,
+	})
+	if !client.IsInvalidResponse(err) || !errors.Is(err, metrics.ErrTypeMismatch) {
+		t.Fatalf("expected invalid summary with metric kind mismatch, got %v", err)
+	}
+	if cloud.CountFor(http.MethodPost, "/api/house/metrics") != 0 {
+		t.Fatal("incompatible local history was uploaded")
+	}
+}
+
 func TestRecoverOnlineRejectsUnsafeHistoryBeforeUpload(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -322,6 +407,7 @@ func TestRecoverOnlineRejectsUnsafeHistoryBeforeUpload(t *testing.T) {
 		{"conflict", map[string]any{"media": []api.ColumnStep{{Key: "loss", Step: 1}}}, "metric type mismatch"},
 		{"console", map[string]any{"log": []api.ColumnStep{{Step: 1}}}, "cloud console epoch"},
 		{"duplicate", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: 1}, {Key: "loss", Step: 2}}}, "invalid experiment summary"},
+		{"error envelope", map[string]any{"code": "server_error", "message": "summary unavailable"}, "got error response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cloud := clienttest.NewCloud(t)
