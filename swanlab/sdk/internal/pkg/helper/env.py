@@ -9,13 +9,9 @@ import io
 import os
 import sys
 
-__all__ = ["is_jupyter", "is_interactive", "DEBUG"]
+from ..env import DEBUG
 
-# 设计上，DEBUG 变量独立于其他模块，包括 settings。但是我们又希望有一个环境变量去控制是否打印 debug 信息，所以这里额外绑定一个环境变量
-DEBUG = os.getenv("SWANLAB_DEBUG", "false").lower() in ["true", "1", "yes", "on"]
-"""
-是否为调试模式
-"""
+__all__ = ["is_jupyter", "is_interactive", "DEBUG"]
 
 
 def is_jupyter() -> bool:

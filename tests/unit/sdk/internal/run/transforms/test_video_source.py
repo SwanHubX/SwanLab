@@ -188,6 +188,15 @@ def test_video_list_uses_existing_input_validation(tmp_path):
         builder.build_scalar_or_media([], "clips", Timestamp(), 0)
 
 
+def test_video_scratch_directory_follows_active_run(tmp_path):
+    assert Video(GIF)._source.path is None
+    with swanlab.init(mode="offline", log_dir=str(tmp_path)) as run:
+        video = Video(GIF)
+        assert video._source.path is not None
+        assert video._source.path.parent == run.dir / "media" / "video" / ".scratch"
+    assert Video(GIF)._source.path is None
+
+
 def test_background_media_failure_uses_existing_key_isolation(tmp_path):
     run = swanlab.init(mode="offline", logdir=str(tmp_path / "offline"))
     bad = Video(GIF)

@@ -1,6 +1,5 @@
 from typing import Optional
 
-from swanlab.sdk.internal.core_python.sync import CoreSyncPython
 from swanlab.sdk.protocol.core import CoreSyncProtocol
 
 from .context.components.core import CoreBackend, create_core, resolve_core_backend, warn_fallback_once
@@ -18,6 +17,8 @@ def create_core_sync(backend: Optional[CoreBackend] = None) -> CoreSyncProtocol:
     """core sync 对象工厂；按当前 core 实现路由，启用 Go core 但缺失二进制时单次告警并回退 CoreSyncPython。"""
     resolved = backend if backend is not None else resolve_core_sync_backend()
     if resolved.impl == "python":
+        from swanlab.sdk.internal.core_python.sync import CoreSyncPython
+
         if resolved.fallback_reason is not None:
             warn_fallback_once(resolved.fallback_reason)
         return CoreSyncPython()

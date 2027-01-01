@@ -18,7 +18,7 @@ from rich.console import Console, ConsoleOptions, RenderableType
 from rich.segment import Segment
 from rich.text import Text
 
-from .. import helper
+from .. import env
 from . import log
 
 __all__ = ["debug", "info", "warning", "error", "trace", "c", "init", "reset", "skip_capture", "capture_skipped"]
@@ -180,7 +180,7 @@ def debug(*args, write_to_file: bool = True, write_to_tty: bool = True, **kwargs
     """发送调试消息（仅 SWANLAB_DEBUG=true 时输出）
     格式：2026-03-14 10:23:45.124 | DEBUG    | module:func:line - message
     """
-    if not helper.DEBUG:
+    if not env.DEBUG:
         return
     plain = _loguru_print("debug", "grey54", *args, write_to_tty=write_to_tty, **kwargs)
     if write_to_file:
@@ -195,7 +195,7 @@ def info(*args, color: str = "blue", **kwargs):
     prefix = Text(_name, style=f"{color} bold", no_wrap=True) + Text(":", style="default")
     safe_args = [Text(str(a)) if not isinstance(a, Text) else a for a in args]
     c.print(prefix, *safe_args, **kwargs)
-    if helper.DEBUG:
+    if env.DEBUG:
         _, plain = _loguru_build("info", "", *args)
         log.info(plain)
 

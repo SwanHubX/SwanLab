@@ -173,6 +173,7 @@ def test_get_experiment_summary_forwards_retries(monkeypatch):
         "<html>bad gateway</html>",
         [],
         None,
+        {"code": "server_error", "message": "summary unavailable"},
         {"media": {}},
         {"log": [{"step": "not a number"}]},
         {"log": [{"step": 0, "key": 42}]},
@@ -193,8 +194,16 @@ def test_invalid_experiment_summary_raises_api_error(monkeypatch, data):
     assert exc_info.value.code == "invalid_summary"
 
 
-def test_legacy_experiment_summary_allows_missing_and_null_groups(monkeypatch):
-    data = {"log": [{"step": 0}], "media": None, "scalar": [{"key": "loss", "step": 1 << 48}]}
+@pytest.mark.parametrize(
+    "data",
+    [
+        {},
+        {"scalar": None},
+        {"code": 0, "message": "ok", "scalar": []},
+        {"log": [{"step": 0}], "media": None, "scalar": [{"key": "loss", "step": 1 << 48}]},
+    ],
+)
+def test_legacy_experiment_summary_allows_missing_and_null_groups(monkeypatch, data):
     monkeypatch.setattr(experiment_api.client, "get", MagicMock(return_value=SimpleNamespace(data=data)))
     assert experiment_api.get_experiment_summary("project-id", "experiment-id", "2024-07-01T00:00:00Z") == data
 

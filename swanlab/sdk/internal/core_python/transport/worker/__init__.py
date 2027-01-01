@@ -9,7 +9,6 @@ import threading
 import time
 from typing import List, Optional
 
-from swanlab.deprecated.sender import DeprecatedHttpRecordSender
 from swanlab.proto.swanlab.operation.v1.operation_pb2 import CoreState
 from swanlab.proto.swanlab.record.v1.record_pb2 import Record
 from swanlab.sdk.internal.core_python.context import CoreContext
@@ -17,6 +16,7 @@ from swanlab.sdk.internal.pkg import console, safe
 from swanlab.sdk.typings.core_python.transport import UploadFailure, UploadResult
 
 from ..dispatch import Dispatch
+from ..legacy import DeprecatedHttpRecordSender
 from ..sender import HttpRecordSender
 from ..tracker import UploadTracker
 from .buffer import RecordBuffer

@@ -12,8 +12,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.run.v1.run_pb2 import RUN_STATE_ABORTED, RUN_STATE_CRASHED, RunState
 from swanlab.sdk.internal.core_python import client
-from swanlab.sdk.internal.core_python.metrics import MAX_STEP
-from swanlab.sdk.internal.pkg import helper
+from swanlab.sdk.internal.pkg import constraints, helper
 from swanlab.sdk.typings.core_python.api.experiment import (
     InitExperimentType,
     ResumeExperimentSummaryType,
@@ -133,15 +132,19 @@ def _validate_summary(data: object) -> None:
 
     if not isinstance(data, dict):
         raise invalid_summary()
+    groups = ("log", "media", "scalar", "histogram")
+    # 部分服务端会以 HTTP 200 返回错误对象，不能据此从零恢复已有实验。
+    if "code" in data and "message" in data and not any(group in data for group in groups):
+        raise invalid_summary()
     seen: set[str] = set()
-    for group in ("log", "media", "scalar", "histogram"):
+    for group in groups:
         rows = data.get(group)
         if rows is None:
             continue
         if not isinstance(rows, list):
             raise invalid_summary()
         # 终端行号使用 int64，指标步数还受本地位图的上限约束。
-        max_step = (1 << 63) - 1 if group == "log" else MAX_STEP
+        max_step = (1 << 63) - 1 if group == "log" else constraints.MAX_STEP
         for row in rows:
             if not isinstance(row, dict):
                 raise invalid_summary()

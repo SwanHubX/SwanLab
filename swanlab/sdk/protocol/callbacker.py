@@ -7,7 +7,7 @@
 
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Iterable, List, Optional, Union
 
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, MediaRecord, ScalarRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogRecord
@@ -25,7 +25,7 @@ class Callback(ABC):
 
     def on_run_initialized(self, run_dir: Path, path: str, settings: "Settings", *args, **kwargs) -> None:
         """
-        Called immediately after ``swanlab.init`` has successfully executed.
+        Called during initialization, before the run accepts metric logs.
 
         :param run_dir: The directory where the run is stored.
         :param path: The run path, formatted as ``/:username/:project/:run_id`` in online mode,
@@ -92,3 +92,6 @@ class Callback(ABC):
         :return: A unique string identifier.
         """
         ...
+
+
+CallbacksType = Union[Iterable[Callback], Callback]

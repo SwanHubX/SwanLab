@@ -16,7 +16,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from swanlab.exceptions import ApiError
-from swanlab.sdk.internal.pkg import console, helper
+from swanlab.sdk.internal.pkg import console, env, helper
 
 from .utils import decode_error_response
 
@@ -143,7 +143,7 @@ class SessionWithRetry(Session):
         start = time.perf_counter()
 
         # 记录请求日志，由于可能比较耗费性能，所以提前用DEBUG终止
-        if helper.DEBUG:
+        if env.DEBUG:
             console.debug(f"[HTTP] {method} {request.url}")
 
         # 调用父类（或 Adapter）获取响应

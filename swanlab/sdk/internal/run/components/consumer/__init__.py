@@ -18,6 +18,7 @@ from swanlab.proto.swanlab.metric.column.v1.column_pb2 import ColumnRecord
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, MediaRecord, ScalarRecord, ScalarValue
 from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogRecord
+from swanlab.sdk.internal.bus import worker
 from swanlab.sdk.internal.bus.emitter import RunQueue
 from swanlab.sdk.internal.bus.events import (
     ConfigEvent,
@@ -138,14 +139,6 @@ class _FlushRequest:
         self.error: Optional[BaseException] = None
 
 
-class _ConsumerThread(threading.Thread):
-    """标记运行用户 flush 回调的线程，避免依赖线程名称判断。"""
-
-
-def in_consumer_thread() -> bool:
-    return isinstance(threading.current_thread(), _ConsumerThread)
-
-
 class BackgroundConsumer(ConsumerProtocol):
     def __init__(
         self,
@@ -193,7 +186,7 @@ class BackgroundConsumer(ConsumerProtocol):
         self._sleep = sleep
         self._retry_at: Optional[float] = None
         self._retry_attempt = 0
-        self._thread = _ConsumerThread(target=self._run, name="SwanLab·Specter", daemon=True)
+        self._thread = threading.Thread(target=self._run, name="SwanLab·Specter", daemon=True)
         self._started = False
         # 回调器，负责触发回调
         self._callbacker = self._ctx.callbacker
@@ -432,6 +425,7 @@ class BackgroundConsumer(ConsumerProtocol):
             if wait_for > 0:
                 self._sleep(wait_for)
 
+    @worker.consumer_thread()
     def _run(self) -> None:
         stopping = False
         while True:

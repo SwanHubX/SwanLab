@@ -6,7 +6,6 @@
 """
 
 from abc import ABC, abstractmethod
-from enum import Enum
 from typing import Any, Callable, List, Optional
 
 from swanlab.proto.swanlab.grpc.core.v1.core_pb2 import (
@@ -30,6 +29,7 @@ from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, Media
 from swanlab.proto.swanlab.save.v1.save_pb2 import SaveRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogRecord
 from swanlab.sdk.internal.pkg import safe
+from swanlab.sdk.typings.backend import CoreEnum
 from swanlab.sdk.typings.run import ModeType
 
 __all__ = [
@@ -45,11 +45,6 @@ __all__ = [
 # 单条消息的传输上限（4 MiB），必须与 Go 侧 maxRecvMsgSize 保持一致。
 # skip_store 模式下媒体字节直接内联在消息里，单条超过它永远发不出去。
 MAX_MESSAGE_BYTES = 4 << 20
-
-
-class CoreEnum(str, Enum):
-    CORE_PYTHON = "CorePython"
-    CORE = "Core"
 
 
 class CoreProtocolError(Exception):

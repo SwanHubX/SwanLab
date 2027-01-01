@@ -37,15 +37,15 @@ from swanlab.proto.swanlab.operation.v1.operation_pb2 import (
     OperationStats,
 )
 from swanlab.proto.swanlab.run.v1.run_pb2 import FinishRecord
-from swanlab.sdk.internal.bus import FileSaveEvent, MetricDefineEvent, MetricLogEvent
-from swanlab.sdk.internal.context import RunContext
-from swanlab.sdk.internal.core_python import client
+from swanlab.sdk.internal import runtime_client as client
+from swanlab.sdk.internal.bus import FileSaveEvent, MetricDefineEvent, MetricLogEvent, worker
+from swanlab.sdk.internal.context import RunContext, media
 from swanlab.sdk.internal.pkg import adapter, console, fork, helper, safe, throttle, timer
 from swanlab.sdk.internal.run import greeting
 from swanlab.sdk.internal.run.components import Components
 from swanlab.sdk.internal.run.components.config import Config
 from swanlab.sdk.internal.run.finish_retry import retry_finish_call
-from swanlab.sdk.internal.run.lifecycle import with_finish_lock
+from swanlab.sdk.internal.run.lifecycle import exclusive_phase
 from swanlab.sdk.internal.run.progress import run_with_progress
 from swanlab.sdk.internal.run.transforms import (
     Audio,
@@ -76,7 +76,7 @@ from swanlab.sdk.typings.run.transforms.video import VideoDatasType, VideoFormat
 
 from . import fmt
 
-__all__ = ["Run", "has_run", "get_run", "set_run", "clear_run"]
+__all__ = ["Run", "has_run", "get_run", "get_active_run", "set_run", "clear_run"]
 
 
 def _in_main_thread() -> bool:
@@ -105,11 +105,20 @@ def _api_scope(run: "Run", cmd: str, must_alive: bool = True):
             "SwanLab Run does not support fork yet. Use `multiprocessing.set_start_method('spawn')` "
             "or call `swanlab.init()` in the child process."
         )
-    with run._api_lock:
+    # 普通生产者可能持锁等待队列空位。消费者必须能退出回调才能继续排空队列。
+    if worker.current() == worker.CONSUMER:
+        while not run._api_lock.acquire(timeout=0.1):
+            if run._components.emitter.queue.full():
+                raise RuntimeError(f"Cannot call {cmd} from a callback while the Run queue is full")
+    else:
+        run._api_lock.acquire()
+    try:
         # 与 finish 的状态转换互斥，避免检查后才拿到锁时消费者已经停止。
         if must_alive and not run.alive:
             raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
         yield
+    finally:
+        run._api_lock.release()
 
 
 def with_api(cmd: str, must_alive: bool = True, *, validate_only: bool = False):
@@ -176,6 +185,7 @@ class Run:
     _upload_warn_throttle: Optional[throttle.WarningThrottle] = None
     _status_timer: Optional[timer.Timer] = None
 
+    @exclusive_phase("initializing")
     def __init__(self, ctx: RunContext, path: Optional[str] = None, *, fallback_error: Optional[str] = None):
         # 1. 基础状态、组件准备
         self._ctx = ctx
@@ -192,7 +202,7 @@ class Run:
             self._UPLOAD_WARN_INTERVAL, clock=lambda: time.monotonic()
         )
         self._status_timer = None
-        self._state: Union[FinishType, Literal["running"]] = "running"
+        self._state: Union[FinishType, Literal["initializing", "running"]] = "initializing"
         self._init_pid = fork.current_pid()
         # 外部API锁，防止并发调用
         self._api_lock = threading.RLock()
@@ -269,6 +279,7 @@ class Run:
                 console.init(bind_to=self._ctx.debug_dir)
             greeting.welcome(self._ctx, self)
             self._start_status_monitor()
+            self._state = "running"
         except BaseException as exc:
             self._abort_init(exc)
             raise
@@ -354,7 +365,7 @@ class Run:
 
         可重复调用；回滚过程不覆盖原始 init 异常。
         """
-        if self._state != "running":
+        if self._state not in ("initializing", "running"):
             return
         self._state = "crashed"
         self._stop_status_monitor()
@@ -1175,7 +1186,7 @@ class Run:
             results.append(str(rel_path))
         return results
 
-    @with_finish_lock
+    @exclusive_phase("finishing")
     def finish(
         self,
         state: FinishType = "success",
@@ -1187,6 +1198,8 @@ class Run:
         :param state: Terminal state of the run. Defaults to ``"success"``.
         :param error: Optional error message, required when ``state`` is ``"crashed"``.
         :param async_log_timeout: Optional timeout for async_log tasks. None means no timeout.
+        :raises RuntimeError: If called from a logging callback or while the calling event loop
+            must run pending async logs. In async code use ``await asyncio.to_thread(run.finish)`` instead.
         """
         # 锁内完成状态转换，拒绝后续提交。等待消费者退出时释放锁，让在途回调能检查状态。
         with _api_scope(self, "run.finish()", must_alive=False):
@@ -1201,6 +1214,8 @@ class Run:
             if state == "crashed" and error is None:
                 console.warning("Crashed reason has been set to 'unknown' due to missing error message.")
                 error = "unknown"
+            if async_log_timeout is None:
+                self._components.asynctask.check_can_wait()
             self._stop_status_monitor()
             if self.mode == "online" and not self._path:
                 self._sync_cloud_status()
@@ -1208,6 +1223,7 @@ class Run:
             greeting.goodbye(self._ctx, self)
             # 2. 运行结束，清理组件
             self._state = this_state
+            media.bind(None)
         try:
             # 停止所有内部组件（async_log → terminal → config → consumer）
             self._components.stop(async_log_timeout=async_log_timeout)
@@ -1283,6 +1299,14 @@ def has_run() -> bool:
     return run is not None and run.alive
 
 
+def get_active_run(command: str) -> Run:
+    """绑定命令调用的 Run。实际写入时还会在该实例的 API 锁内复查状态。"""
+    run = _current_run
+    if run is None or not run.alive:
+        raise RuntimeError(f"`swanlab.{command}` requires an active Run, call `swanlab.init()` first.")
+    return run
+
+
 def get_run() -> Run:
     """Get the current active SwanLab run.
 
@@ -1308,9 +1332,12 @@ def get_run() -> Run:
 
 def set_run(run: Run) -> None:
     global _current_run
+    settings = run._ctx.config.settings
+    media.bind(None if settings.mode == "disabled" or settings.core.skip_store else run._ctx.media_dir)
     _current_run = run
 
 
 def clear_run() -> None:
     global _current_run
     _current_run = None
+    media.bind(None)

@@ -30,8 +30,8 @@ from .sdk import (
     plot,
     sync,
 )
+from .sdk.protocol.callbacker import CallbacksType
 from .sdk.typings.cmd import ConfigLike, LoginType
-from .sdk.typings.context import CallbacksType
 from .sdk.typings.run import (
     AsyncLogType,
     FinishType,
@@ -222,7 +222,12 @@ def finish(
     :param state: Final state of the run. Must be one of: "success", "crashed", "aborted".
         Defaults to "success".
     :param error: Error message if state is "crashed". Required when state="crashed".
-    :raises RuntimeError: If called without an active run.
+    :param async_log_timeout: Timeout in seconds for pending async logs. Defaults to no timeout.
+    :raises RuntimeError: If called from a logging worker, during a lifecycle callback,
+        or when waiting would block the event loop needed by a pending async log.
+        In async code use ``await asyncio.to_thread(swanlab.finish)``.
+
+    If no run is active, this function warns and returns.
 
     Examples:
 

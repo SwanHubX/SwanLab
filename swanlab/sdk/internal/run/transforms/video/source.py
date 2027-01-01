@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterator, Optional
 from uuid import uuid4
 
+from swanlab.sdk.internal.context import media
 from swanlab.sdk.internal.pkg import console
 
 CHUNK_SIZE = 1024 * 1024
@@ -90,14 +91,10 @@ def _remove_scratch(path: Path) -> None:
 
 
 def scratch_path(fmt: str) -> Optional[Path]:
-    from swanlab.sdk.internal.run import get_run, has_run
-
-    if not has_run():
+    media_dir = media.current_dir()
+    if media_dir is None:
         return None
-    ctx = get_run()._ctx
-    if ctx.config.settings.mode == "disabled" or ctx.config.settings.core.skip_store:
-        return None
-    directory = ctx.media_dir / "video" / ".scratch"
+    directory = media_dir / "video" / ".scratch"
     directory.mkdir(parents=True, exist_ok=True)
     path = directory / f"{uuid4().hex}.{fmt}"
     # 排他创建，后续 writer 仅能覆盖本对象拥有的文件。

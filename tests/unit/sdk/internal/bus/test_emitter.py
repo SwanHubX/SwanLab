@@ -1,11 +1,13 @@
 """RunEmitter 的背压与消费者存活保护。"""
 
+import contextvars
 import threading
 
+import pytest
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogLevel
-from swanlab.sdk.internal.bus import RunEmitter
+from swanlab.sdk.internal.bus import RunEmitter, worker
 from swanlab.sdk.internal.bus import emitter as emitter_module
 from swanlab.sdk.internal.bus.events import LogEvent
 from swanlab.sdk.internal.pkg import console as pkg_console
@@ -104,3 +106,15 @@ def test_drop_warning_is_not_captured_as_user_log(monkeypatch):
 
     assert seen == [True]
     assert pkg_console.capture_skipped() is False
+
+
+def test_consumer_cannot_block_on_its_own_full_queue():
+    emitter = RunEmitter(maxsize=1)
+    emitter.set_consumer_guard(lambda: not emitter.queue.full())
+    first = _event("first")
+    caller = contextvars.copy_context()
+    with worker.consumer_thread():
+        emitter.emit(first)
+        with pytest.raises(RuntimeError, match="queue is full"):
+            caller.run(emitter.emit, _event("would deadlock"))
+    assert emitter.queue.get_nowait() is first

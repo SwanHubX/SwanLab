@@ -7,7 +7,7 @@ from io import BytesIO, TextIOWrapper
 import pytest
 from rich.text import Text
 
-from swanlab.sdk.internal.pkg import console
+from swanlab.sdk.internal.pkg import console, env
 
 
 @pytest.mark.parametrize(
@@ -15,7 +15,7 @@ from swanlab.sdk.internal.pkg import console
     [("cp1252", "? Run data saved at café/??"), ("utf-8", "💾 Run data saved at café/数据")],
 )
 def test_console_encoding(encoding, expected, monkeypatch, tmp_path):
-    monkeypatch.setattr(console.helper, "DEBUG", True)
+    monkeypatch.setattr(env, "DEBUG", True)
     path = Text("café/数据", style="bold")
     buffer = BytesIO()
     console.reset()

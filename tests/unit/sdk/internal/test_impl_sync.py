@@ -9,11 +9,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import List
 
-from swanlab.sdk.internal import impl
+from swanlab.sdk.internal import impl, runtime_client
 from swanlab.sdk.internal.context.components import core as core_factory
 from swanlab.sdk.internal.core_go import CoreGoError, CoreSyncGo, ReasonCode, Stage
 from swanlab.sdk.internal.core_go import runtime as runtime_module
-from swanlab.sdk.internal.core_python import client as py_client
 from swanlab.sdk.internal.core_python.sync import CoreSyncPython
 from swanlab.sdk.internal.pkg import helper
 from swanlab.sdk.protocol import CoreEnum
@@ -69,10 +68,10 @@ def test_create_core_sync_missing_binary_falls_back_and_warns_once(monkeypatch):
 
 
 def test_current_api_key_handles_uninitialized_and_active_client(monkeypatch):
-    monkeypatch.setattr(py_client, "_default_client", None)
-    assert py_client.exists() is False
-    assert py_client.current_api_key() is None
+    monkeypatch.setattr(runtime_client, "_default_client", None)
+    assert runtime_client.exists() is False
+    assert runtime_client.current_api_key() is None
 
-    monkeypatch.setattr(py_client, "_default_client", SimpleNamespace(api_key="active-key-123"))
-    assert py_client.exists() is True
-    assert py_client.current_api_key() == "active-key-123"
+    monkeypatch.setattr(runtime_client, "_default_client", SimpleNamespace(api_key="active-key-123"))
+    assert runtime_client.exists() is True
+    assert runtime_client.current_api_key() == "active-key-123"

@@ -20,6 +20,7 @@ from swanlab.proto.swanlab.metric.data.v1.data_pb2 import ScalarRecord
 from swanlab.sdk.internal.core_python.context import CoreContext
 from swanlab.sdk.internal.core_python.pkg import builder
 from swanlab.sdk.internal.pkg import console, helper
+from swanlab.sdk.internal.pkg.constraints import MAX_STEP
 from swanlab.sdk.typings.core_python.api.experiment import ResumeExperimentSummaryType
 
 __all__ = ["MAX_STEP", "RunMetrics"]
@@ -27,9 +28,6 @@ __all__ = ["MAX_STEP", "RunMetrics"]
 # 开启 slots 可以减少内存占用，提高性能，但是仅适用于 Python 3.10 及以上版本
 # 因此我们动态判断版本：如果是 3.10 及以上，开启 slots；否则传空字典
 DATACLASS_KWARGS = {"slots": True} if sys.version_info >= (3, 10) else {}
-
-# step 上限，超过此值视为病态输入，拒绝并抛 KeyError（由调用侧 safe.block catch）
-MAX_STEP = 1 << 48
 
 
 @dataclass(**DATACLASS_KWARGS)

@@ -27,28 +27,18 @@ import time
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
-from swanlab.sdk.internal.pkg import console, fork
+from swanlab.sdk.internal.bus import worker
+from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.typings.run import AsyncLogType
-
-_worker = threading.local()
-
-
-def _mark_worker() -> None:
-    _worker.pid = fork.current_pid()
-
-
-def in_async_log_worker() -> bool:
-    """finish 等待这些线程上的任务，不允许它们反过来等待 finish。"""
-    pid = getattr(_worker, "pid", None)
-    return pid is not None and not fork.is_forked(pid)
 
 
 class _TaskHandle:
     """每个 async_log 任务关联的句柄，用于追踪回调完成状态。"""
 
-    __slots__ = ("future", "callback_done")
+    __slots__ = ("future", "callback_done", "loop")
 
-    def __init__(self, future: Future):
+    def __init__(self, future: Future, loop: Optional[asyncio.AbstractEventLoop]):
+        self.loop = loop
         self.future = future
         # 回调完成后 set，shutdown 同时等待此事件
         self.callback_done = threading.Event()
@@ -78,7 +68,9 @@ class AsyncTaskManager:
 
     def _ensure_thread_pool(self) -> ThreadPoolExecutor:
         if self._thread_pool is None:
-            self._thread_pool = ThreadPoolExecutor(max_workers=self._max_thread_workers, initializer=_mark_worker)
+            self._thread_pool = ThreadPoolExecutor(
+                max_workers=self._max_thread_workers, initializer=worker.mark_async_worker
+            )
         return self._thread_pool
 
     def _ensure_spawn_pool(self) -> ProcessPoolExecutor:
@@ -127,16 +119,38 @@ class AsyncTaskManager:
             future = self._ensure_thread_pool().submit(func, *args, **kwargs)
         elif mode == "spawn":
             future = self._ensure_spawn_pool().submit(func, *args, **kwargs)
+            # spawn 的完成回调在父进程的管理线程执行。已完成的 Future 会在注册者
+            # 线程同步调用回调，取消也可能由用户线程触发，不能将这两种线程标为工作线程。
+            submitter = threading.current_thread()
+
+            def mark_manager(f: Future) -> None:
+                if not f.cancelled() and threading.current_thread() is not submitter:
+                    worker.mark_async_worker()
+
+            future.add_done_callback(mark_manager)
         elif mode == "fork":
             future = self._ensure_fork_pool().submit(func, *args, **kwargs)
         else:
             raise ValueError(f"Invalid mode: {mode!r}, expected one of 'asyncio', 'threading', 'spawn', 'fork'")
 
-        handle = _TaskHandle(future)
+        handle = _TaskHandle(future, asyncio.get_running_loop() if mode == "asyncio" else None)
         with self._handles_lock:
             self._handles.append(handle)
         future.add_done_callback(lambda f: self._on_done(f, step, on_success, on_error, handle))
         return future
+
+    def check_can_wait(self) -> None:
+        """同步 finish 不能在有待完成协程的同一事件循环中等待自己。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._handles_lock:
+            if any(handle.loop is loop for handle in self._handles):
+                raise RuntimeError(
+                    "Pending async_log tasks need this event loop. Await them first or use "
+                    "`await asyncio.to_thread(run.finish)`."
+                )
 
     def shutdown(self, timeout: Optional[float] = None) -> None:
         """等待所有已提交任务完成并关闭资源。finish 时调用。
@@ -190,11 +204,15 @@ class AsyncTaskManager:
         bridge = Future()
 
         async def _run():
-            try:
-                result = await func(*args, **kwargs)
-                bridge.set_result(result)
-            except Exception as e:
-                bridge.set_exception(e)
+            with worker.async_task():
+                try:
+                    result = await func(*args, **kwargs)
+                    bridge.set_result(result)
+                except asyncio.CancelledError:
+                    bridge.cancel()
+                    raise
+                except Exception as e:
+                    bridge.set_exception(e)
 
         loop.create_task(_run())
         return bridge
