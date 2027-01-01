@@ -12,6 +12,7 @@ from google.protobuf.timestamp_pb2 import Timestamp
 from swanlab.exceptions import ApiError
 from swanlab.proto.swanlab.run.v1.run_pb2 import RUN_STATE_ABORTED, RUN_STATE_CRASHED, RunState
 from swanlab.sdk.internal.core_python import client
+from swanlab.sdk.internal.core_python.metrics import MAX_STEP
 from swanlab.sdk.internal.pkg import helper
 from swanlab.sdk.typings.core_python.api.experiment import (
     InitExperimentType,
@@ -19,6 +20,17 @@ from swanlab.sdk.typings.core_python.api.experiment import (
 )
 from swanlab.sdk.typings.run import ResumeType
 from swanlab.utils.time import parse_resp_timestamp_s
+
+
+def _require_experiment_object(data: object, method: str) -> None:
+    # decode_response 遇到非 JSON 响应会返回原始文本；在访问字段前区分服务端异常与本地错误。
+    if not isinstance(data, dict):
+        raise ApiError(
+            method=method,
+            code="invalid_experiment",
+            message="Expected an experiment object from SwanLab online service.",
+            retryable=False,
+        )
 
 
 def create_or_resume_experiment(
@@ -57,7 +69,8 @@ def create_or_resume_experiment(
             raise ValueError("run_id must be provided when resume is 'must'")
         # 服务端返回的状态（包括 404）保留为 ApiError，由启动阶段统一决定降级；
         # 本地缺少 run_id 仍由上面的 ValueError 直接报错。
-        client.get(f"/project/{username}/{project}/runs/{run_id}", retries=retries)
+        existing = client.get(f"/project/{username}/{project}/runs/{run_id}", retries=retries)
+        _require_experiment_object(existing.data, "GET")
     labels = [{"name": tag} for tag in tags] if tags else []
     current_ts = Timestamp()
     current_ts.GetCurrentTime()
@@ -80,13 +93,17 @@ def create_or_resume_experiment(
     # 200代表实验已存在，开启更新模式
     # 201代表实验不存在，新建实验
     # NOTE: 后端返回值没有携带createdAt字段，如果实验不存在则使用上报的 createdAt（当前时刻）作为实验创建时间，否则再请求一次获取实验创建时间
+    _require_experiment_object(resp.data, "POST")
     experiment: InitExperimentType = resp.data
+    if not isinstance(experiment.get("cuid"), str) or not experiment["cuid"]:
+        raise ApiError(method="POST", code="invalid_experiment", message="Missing experiment cuid.", retryable=False)
     is_new_experiment = resp.raw.status_code == 201
     if is_new_experiment:
         experiment["createdAt"] = reported_at
     elif not experiment.get("createdAt"):
         # 旧后端 POST 响应未携带 createdAt，回退到 GET 获取
         exp_resp = client.get(f"/project/{username}/{project}/runs/{experiment['cuid']}", retries=retries)
+        _require_experiment_object(exp_resp.data, "GET")
         created_at_for_response = exp_resp.data.get("createdAt", "")
         if not created_at_for_response:
             raise ApiError(
@@ -103,6 +120,44 @@ def create_or_resume_experiment(
     return resp.data, resp.raw.status_code == 201
 
 
+def _validate_summary(data: object) -> None:
+    """旧服务端允许省略某组指标或返回 null，但摘要本身必须是对象，不能将异常响应当成空历史。"""
+
+    def invalid_summary() -> ApiError:
+        return ApiError(
+            method="GET",
+            code="invalid_summary",
+            message="Invalid experiment summary returned by SwanLab online service.",
+            retryable=False,
+        )
+
+    if not isinstance(data, dict):
+        raise invalid_summary()
+    seen: set[str] = set()
+    for group in ("log", "media", "scalar", "histogram"):
+        rows = data.get(group)
+        if rows is None:
+            continue
+        if not isinstance(rows, list):
+            raise invalid_summary()
+        # 终端行号使用 int64，指标步数还受本地位图的上限约束。
+        max_step = (1 << 63) - 1 if group == "log" else MAX_STEP
+        for row in rows:
+            if not isinstance(row, dict):
+                raise invalid_summary()
+            step = row.get("step")
+            if type(step) is not int or not 0 <= step <= max_step:
+                raise invalid_summary()
+            key = row.get("key")
+            if group == "log":
+                if key is not None and not isinstance(key, str):
+                    raise invalid_summary()
+                continue
+            if not isinstance(key, str) or not key or key in seen:
+                raise invalid_summary()
+            seen.add(key)
+
+
 def get_experiment_summary(
     project_id: str,
     experiment_id: str,
@@ -116,7 +171,7 @@ def get_experiment_summary(
     :param experiment_id: 所属实验ID
     :param created_at: 实验创建时间（ISO 8601 字符串或秒/毫秒时间戳），作为数据入库时间的查询下界
     :param retries: 覆盖会话默认重试次数；None 使用会话默认值
-    :raises ApiError: created_at 缺失或无法解析时抛出，避免回退到全历史扫描导致慢查询
+    :raises ApiError: created_at 缺失、无法解析，或服务端返回无效摘要时抛出
     """
     try:
         ts = parse_resp_timestamp_s(created_at)
@@ -133,6 +188,7 @@ def get_experiment_summary(
         {"all": True, "createdAt": ts},
         retries=retries,
     )
+    _validate_summary(resp.data)
     return resp.data
 
 

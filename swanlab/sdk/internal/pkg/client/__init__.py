@@ -151,6 +151,10 @@ class Client:
                 sid = login_resp["sid"]
                 expired_at = login_resp["expiredAt"]
                 username = login_resp["userInfo"]["username"]
+                if not isinstance(sid, str) or not sid.strip():
+                    raise ValueError("sid must be a non-empty string")
+                if not isinstance(username, str) or not username.strip():
+                    raise ValueError("username must be a non-empty string")
                 parsed_expired_at = datetime.strptime(expired_at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=timezone.utc)
             except (KeyError, TypeError, ValueError) as e:
                 # 200 但响应体为空/缺字段，按服务端异常处理，不误判为 API Key 错误
