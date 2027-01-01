@@ -138,6 +138,14 @@ class _FlushRequest:
         self.error: Optional[BaseException] = None
 
 
+class _ConsumerThread(threading.Thread):
+    """标记运行用户 flush 回调的线程，避免依赖线程名称判断。"""
+
+
+def in_consumer_thread() -> bool:
+    return isinstance(threading.current_thread(), _ConsumerThread)
+
+
 class BackgroundConsumer(ConsumerProtocol):
     def __init__(
         self,
@@ -185,7 +193,7 @@ class BackgroundConsumer(ConsumerProtocol):
         self._sleep = sleep
         self._retry_at: Optional[float] = None
         self._retry_attempt = 0
-        self._thread = threading.Thread(target=self._run, name="SwanLab·Specter", daemon=True)
+        self._thread = _ConsumerThread(target=self._run, name="SwanLab·Specter", daemon=True)
         self._started = False
         # 回调器，负责触发回调
         self._callbacker = self._ctx.callbacker

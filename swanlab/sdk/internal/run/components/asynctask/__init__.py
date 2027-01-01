@@ -5,8 +5,8 @@
 @description: 异步任务管理器组件，专为 swanlab.async_log 设计
 
 线程安全说明：
-  submit() 和 shutdown() 在 Run._api_lock 下调用，互斥。
-  唯一在 api-lock 外运行的是 Future 完成回调（_on_done），回调中会从 _handles 移除已完成的 handle，
+  submit() 与 finish() 的状态转换在 Run._api_lock 下互斥，进入 shutdown() 前已禁止新提交。
+  Future 完成回调（_on_done）在 api-lock 外运行，回调中会从 _handles 移除已完成的 handle，
   因此 _handles 的增删需要 _handles_lock 保护。
 
 回调时序说明：

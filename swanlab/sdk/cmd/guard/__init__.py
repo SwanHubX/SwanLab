@@ -11,6 +11,7 @@ from typing import Callable
 
 from swanlab.sdk.internal.pkg import console, fork
 from swanlab.sdk.internal.run import has_run
+from swanlab.sdk.internal.run.components.consumer import in_consumer_thread
 
 _CMD_LOCK = threading.Lock()
 
@@ -33,6 +34,9 @@ def with_cmd_lock(func):
 
     @wraps(func)
     def wrapper(*args, **kwargs):
+        # 生命周期命令可能等待消费者退出，不能从消费者回调里发起。
+        if in_consumer_thread():
+            raise RuntimeError(f"Cannot call swanlab.{func.__name__}() from the background consumer thread")
         with _CMD_LOCK:
             return func(*args, **kwargs)
 
