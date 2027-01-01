@@ -12,9 +12,10 @@ import os
 import sys
 from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Generator, Literal, Optional
+from typing import Any, Generator, Iterable, Literal, Optional
 
-from rich.console import Console
+from rich.console import Console, ConsoleOptions, RenderableType
+from rich.segment import Segment
 from rich.text import Text
 
 from .. import helper
@@ -22,7 +23,24 @@ from . import log
 
 __all__ = ["debug", "info", "warning", "error", "trace", "c", "init", "reset", "skip_capture", "capture_skipped"]
 
-c = Console(highlighter=None)
+
+class _SDKConsole(Console):
+    """仅对 SDK 的 Rich 输出适配当前终端编码，不修改用户的 stdout 或 UTF-8 文件日志。"""
+
+    def render(self, renderable: RenderableType, options: Optional[ConsoleOptions] = None) -> Iterable[Segment]:
+        segments = super().render(renderable, options)
+        encoding = self.encoding
+        if encoding in ("utf-8", "utf8"):
+            yield from segments
+            return
+        # Windows 管道常使用 cp1252。旧版控制台逐段写入，须在写入前替换不可编码字符。
+        # Rich 已经排好了行，使用单字符替换以免扩展的转义序列挤掉行末的路径等信息。
+        for segment in segments:
+            text = segment.text.encode(encoding, errors="replace").decode(encoding)
+            yield Segment(text, segment.style, segment.control)
+
+
+c = _SDKConsole(highlighter=None)
 _name = "swanlab"
 _this_file = os.path.abspath(__file__)
 
