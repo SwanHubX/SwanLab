@@ -1,6 +1,7 @@
 # SwanLab 项目技能
 
-在仓库根目录运行 `make skills`。首次恢复需要 Make、Git、Node.js、`npx` 以及访问 npm 和 GitHub 的网络。
+在仓库根目录运行 `make skills`。需要 Make、Git、Node.js 22.20.0 或更高版本，以及 `npx`。
+首次恢复需要访问 npm 和 GitHub。
 技能入口为 `.agents/skills/<名称>/SKILL.md`，仅在当前检出中安装。
 
 ## 按任务选择
