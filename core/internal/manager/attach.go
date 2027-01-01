@@ -304,10 +304,12 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 		)
 	}
 	if !isNew && params.resumeMode != api.ResumeNever {
-		// 此时本地已有新记录，不能重新合并云端水位或让不可靠的历史进入自动补传。
+		// 在锁外查询云端历史，再与提交批次互斥地检查新增记录并设置后续写入下界。
 		cloud, resumeErr := restoreMetrics(attemptCtx, apiClient, project.CUID, experiment, params.resumeMode, isNew, nil)
 		if resumeErr == nil {
-			resumeErr = params.initial.CheckResume(cloud)
+			s.mu.Lock()
+			resumeErr = params.initial.ApplyResume(s.metrics, cloud)
+			s.mu.Unlock()
 		}
 		if resumeErr != nil {
 			return fmt.Errorf("attach: cannot safely resume: %w; check cloud history before running swanlab sync", resumeErr)

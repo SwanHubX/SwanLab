@@ -39,7 +39,7 @@ type ResumeResult struct {
 }
 
 // ResumeWatermarks 保存恢复启动前各列已落盘的最高 step 和终端行号。
-// 后台接入不能直接读取可变的 RunMetrics，断网期间新写的记录也不能证明之前已追平云端。
+// 断网期间新写的记录不能证明之前已追平云端。
 type ResumeWatermarks struct {
 	epoch   int64
 	columns map[string]columnWatermark
@@ -50,8 +50,9 @@ type columnWatermark struct {
 	step int64
 }
 
-// Watermarks 在接受新的训练数据前对本地重建结果做只读快照，不复制位图。
-func (r *RebuildResult) Watermarks() ResumeWatermarks {
+// BeginResume 在接受新记录前保存各列最高 step，并开始跟踪新增记录的最低 step。
+// 只跟踪已有列，云端出现本地原先没有的列时始终拒绝自动补传。
+func (r *RebuildResult) BeginResume() ResumeWatermarks {
 	if r == nil || r.Metrics == nil {
 		return ResumeWatermarks{}
 	}
@@ -62,13 +63,13 @@ func (r *RebuildResult) Watermarks() ResumeWatermarks {
 			step = max(step, int64(m.steps.Maximum()))
 		}
 		w.columns[key] = columnWatermark{kind: m.kind, step: step}
+		m.pendingMin = MaxStep + 1
 	}
 	return w
 }
 
-// CheckResume 检查云端历史是否与开始接收新记录时的本地水位兼容。
-// 后台接入时已经无法重新分配训练期间的 step，不能用全局最大值代替逐列检查。
-func (w ResumeWatermarks) CheckResume(cloud *ResumeResult) error {
+// ApplyResume 只在全部列校验通过后抬升云端水位。调用方须持有会话写锁，避免检查后又插入旧 step。
+func (w ResumeWatermarks) ApplyResume(current *RunMetrics, cloud *ResumeResult) error {
 	if cloud.ConsoleEpoch > w.epoch {
 		return fmt.Errorf("cloud console epoch %d exceeds local epoch %d", cloud.ConsoleEpoch, w.epoch)
 	}
@@ -83,6 +84,15 @@ func (w ResumeWatermarks) CheckResume(cloud *ResumeResult) error {
 		if m.minStep > local.step {
 			return fmt.Errorf("metric %q: cloud step %d exceeds local step %d", key, m.minStep, local.step)
 		}
+		// 本地位图可能稀疏。断网期间显式补写的较小 step 也可能落在云端已有历史内。
+		if step := current.metrics[key].pendingMin; step <= m.minStep {
+			return fmt.Errorf("metric %q: pending step %d overlaps cloud history through step %d", key, step, m.minStep)
+		}
+	}
+	for key, m := range cloud.Metrics.metrics {
+		mt := current.metrics[key]
+		mt.minStep = max(mt.minStep, m.minStep)
+		mt.pendingMin = 0
 	}
 	return nil
 }

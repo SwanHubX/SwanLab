@@ -111,6 +111,39 @@ func TestResumeWatermarkRejectsHistory(t *testing.T) {
 	}
 }
 
+func TestApplyResumeRejectsOverlapWithoutChangingOtherColumns(t *testing.T) {
+	local := &RebuildResult{Metrics: New()}
+	m := local.Metrics
+	if _, err := m.CommitMedia(mediaRec("image", 5), &columnv1.ColumnRecord{ColumnType: columnv1.ColumnType_COLUMN_TYPE_IMAGE}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.CommitHistogram(histogramRec("weights", 8), &columnv1.ColumnRecord{ColumnType: columnv1.ColumnType_COLUMN_TYPE_HISTOGRAM}); err != nil {
+		t.Fatal(err)
+	}
+	initial := local.BeginResume()
+	if ok, err := m.CommitMedia(mediaRec("image", 3), nil); !ok || err != nil {
+		t.Fatalf("pending image step 3 = (%v, %v)", ok, err)
+	}
+	if ok, err := m.CommitHistogram(histogramRec("weights", 0), nil); !ok || err != nil {
+		t.Fatalf("pending weights step 0 = (%v, %v)", ok, err)
+	}
+	cloud, err := NewFromSummary(&Summary{
+		Media:     []SummaryItem{{Key: "image", Step: 2}},
+		Histogram: []SummaryItem{{Key: "weights", Step: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := initial.ApplyResume(m, cloud); err == nil {
+		t.Fatal("accepted a pending histogram point below the cloud watermark")
+	}
+	for _, key := range []string{"image", "weights"} {
+		if step, _ := m.MinStep(key); step != -1 {
+			t.Fatalf("MinStep(%q) after failure = %d, want -1", key, step)
+		}
+	}
+}
+
 func TestNewFromSummaryHistogram(t *testing.T) {
 	res, err := NewFromSummary(&Summary{Histogram: []SummaryItem{{Key: "weights", Step: 30}}})
 	if err != nil {

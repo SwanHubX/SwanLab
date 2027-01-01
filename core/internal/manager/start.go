@@ -350,7 +350,7 @@ func (m *Manager) deliverRecoverStart(
 	// 必须在注册会话前拍下本地水位，此后训练线程会继续推进 s.metrics。
 	var initial metrics.ResumeWatermarks
 	if resumeMode != api.ResumeNever {
-		initial = local.Watermarks()
+		initial = local.BeginResume()
 	}
 	s, globalStep, globalSystemStep, newExperiment := newRunSession(cfg, run, local)
 	s.initDeferredAttach()

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -361,6 +362,69 @@ func TestRecoverOnlineRejectsUnsafeHistoryBeforeUpload(t *testing.T) {
 			}
 			if err := mgr.UpsertScalars(ctx, res.SessionID, []*datav1.ScalarRecord{scalarAtStep("loss", 6, 0.1)}); err != nil {
 				t.Fatalf("local recording after attach failure: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoverOnlineSparseLocalSteps(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		pending   int64
+		wantSteps []int64
+	}{
+		{"overlap", 2, []int64{5, 6, 2, 1, 4}},
+		{"safe", 3, []int64{5, 6, 3, 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			var up atomic.Bool
+			cloud.ServeRun(clienttest.RunSpec{ExpStatus: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z", ServerUp: &up})
+			cloud.ServeSummary("", "", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: 2}}})
+			serveMetricsUploadOK(cloud)
+			mgr := newInstantTestManager()
+			cfg := fastRecoverSettings(t, cloud, "run-1", filepath.Join(t.TempDir(), "run"))
+			path := runFilePath(t, cfg)
+			writeTestRecords(t, path, makeStartRecord(cfg.RunID, "", "demo"), makeScalarRecord(1, "loss", 5, 0.5))
+			ctx := context.Background()
+			res, err := mgr.DeliverRunStart(ctx, cfg, &runv1.StartRecord{
+				Id: cfg.RunID, Project: "demo", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { closeStartedSession(t, mgr, res.SessionID) })
+			s, err := mgr.session(res.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			upsertScalars(t, mgr, res.SessionID, scalarInput(6, 0.6), scalarInput(tc.pending, 0.3))
+			up.Store(true)
+			waitAttachDone(t, s)
+			state, _, failure := s.cloudStatus()
+			if tc.pending == 2 {
+				if state != operationv1.CloudState_CLOUD_STATE_FAILED || failure == nil || !strings.Contains(failure.Error(), "pending step 2") {
+					t.Fatalf("cloud state = %v, error = %v, want rejection of overlapping step", state, failure)
+				}
+				if s.uploader() != nil || cloud.CountFor(http.MethodPost, "/api/house/metrics") != 0 {
+					t.Fatal("overlapping records must remain local")
+				}
+			} else if state != operationv1.CloudState_CLOUD_STATE_ATTACHED {
+				t.Fatalf("cloud state = %v, error = %v, want attached", state, failure)
+			}
+			// 接入后跳过云端水位内的 1，但仍允许补写 4；接入失败时两条都应保留在本地。
+			upsertScalars(t, mgr, res.SessionID, scalarInput(1, 0.1), scalarInput(4, 0.4))
+			if err := mgr.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			var got []int64
+			for _, rec := range readStore(t, path) {
+				if sc := rec.GetScalar(); sc != nil {
+					got = append(got, sc.GetStep())
+				}
+			}
+			if !slices.Equal(got, tc.wantSteps) {
+				t.Fatalf("stored steps = %v, want %v", got, tc.wantSteps)
 			}
 		})
 	}
