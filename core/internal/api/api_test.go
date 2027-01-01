@@ -344,6 +344,28 @@ func TestExperimentSummary(t *testing.T) {
 	}
 }
 
+func TestExperimentSummaryRejectsInvalidData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body any
+	}{
+		{"null", nil},
+		{"missing step", map[string]any{"scalar": []map[string]any{{"key": "loss"}}}},
+		{"null step", map[string]any{"log": []map[string]any{{"step": nil}}}},
+		{"negative step", map[string]any{"media": []ColumnStep{{Key: "img", Step: -1}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.ServeJSON(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-1", http.StatusOK, tc.body)
+			svc, _ := newTestClient(t, cloud, client.Options{})
+			_, err := svc.ExperimentSummary(context.Background(), "proj-1", "exp-1", "2026-01-02T03:04:05Z")
+			if !client.IsInvalidResponse(err) {
+				t.Fatalf("experiment summary error = %v, want ErrInvalidResponse", err)
+			}
+		})
+	}
+}
+
 // TestExperimentSummaryRejectsInvalidCreatedAt 覆盖 createdAt 非法：直接报错，
 // 不回退到全历史扫描。
 func TestExperimentSummaryRejectsInvalidCreatedAt(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/api"
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/cron/health"
+	"github.com/swanhubx/swanlab/core/internal/metrics"
 	"github.com/swanhubx/swanlab/core/internal/pkg/builder"
 	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 	"github.com/swanhubx/swanlab/core/internal/runctx"
@@ -69,6 +70,7 @@ type attachParams struct {
 	factory    *client.Factory
 	start      *runv1.StartRecord
 	resumeMode api.ResumeMode
+	initial    metrics.ResumeWatermarks
 	timing     attachTiming
 	// 名称和颜色在第一次拿到项目信息后确定，后续重试复用，避免被重新生成。
 	name  string
@@ -280,7 +282,7 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 	}
 	runID := firstNonEmpty(params.start.GetId(), s.cfg.RunID)
 
-	experiment, _, err := apiClient.CreateOrResumeExperiment(attemptCtx, api.CreateExperimentParams{
+	experiment, isNew, err := apiClient.CreateOrResumeExperiment(attemptCtx, api.CreateExperimentParams{
 		Username:    workspace,
 		Project:     projectName,
 		Name:        params.name,
@@ -300,6 +302,16 @@ func (s *Session) tryAttach(ctx context.Context, params *attachParams, attemptTi
 			"%w: incomplete experiment metadata (cuid=%q name=%q)",
 			client.ErrInvalidResponse, experiment.CUID, experiment.Name,
 		)
+	}
+	if !isNew && params.resumeMode != api.ResumeNever {
+		// 此时本地已有新记录，不能重新合并云端水位或让不可靠的历史进入自动补传。
+		cloud, resumeErr := restoreMetrics(attemptCtx, apiClient, project.CUID, experiment, params.resumeMode, isNew, nil)
+		if resumeErr == nil {
+			resumeErr = params.initial.CheckResume(cloud)
+		}
+		if resumeErr != nil {
+			return fmt.Errorf("attach: cannot safely resume: %w; check cloud history before running swanlab sync", resumeErr)
+		}
 	}
 
 	if ctx.Err() != nil {

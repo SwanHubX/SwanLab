@@ -246,11 +246,30 @@ func (c *Client) ExperimentSummary(
 	if err != nil {
 		return nil, err
 	}
-	var summary Summary
+	var summary *Summary
 	if err := res.Decode(&summary); err != nil {
 		return nil, err
 	}
-	return &summary, nil
+	if summary == nil {
+		return nil, client.NewProtocolError(res.Method, res.Endpoint, "invalid_summary", "missing experiment summary", nil)
+	}
+	return summary, nil
+}
+
+// UnmarshalJSON 区分缺失的 step 和合法的 step=0。终端日志的 key 可以省略。
+func (c *ColumnStep) UnmarshalJSON(data []byte) error {
+	var item struct {
+		Key  string `json:"key"`
+		Step *int64 `json:"step"`
+	}
+	if err := json.Unmarshal(data, &item); err != nil {
+		return err
+	}
+	if item.Step == nil || *item.Step < 0 {
+		return fmt.Errorf("invalid experiment summary: expected non-negative step for %q", item.Key)
+	}
+	*c = ColumnStep{Key: item.Key, Step: *item.Step}
+	return nil
 }
 
 // StopExperiment 上报实验终态。

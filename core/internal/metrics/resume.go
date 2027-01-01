@@ -38,6 +38,55 @@ type ResumeResult struct {
 	GlobalSystemStep int64
 }
 
+// ResumeWatermarks 保存恢复启动前各列已落盘的最高 step 和终端行号。
+// 后台接入不能直接读取可变的 RunMetrics，断网期间新写的记录也不能证明之前已追平云端。
+type ResumeWatermarks struct {
+	epoch   int64
+	columns map[string]columnWatermark
+}
+
+type columnWatermark struct {
+	kind Kind
+	step int64
+}
+
+// Watermarks 在接受新的训练数据前对本地重建结果做只读快照，不复制位图。
+func (r *RebuildResult) Watermarks() ResumeWatermarks {
+	if r == nil || r.Metrics == nil {
+		return ResumeWatermarks{}
+	}
+	w := ResumeWatermarks{epoch: r.Epoch, columns: make(map[string]columnWatermark, r.Metrics.Len())}
+	for key, m := range r.Metrics.metrics {
+		step := m.minStep
+		if !m.steps.IsEmpty() {
+			step = max(step, int64(m.steps.Maximum()))
+		}
+		w.columns[key] = columnWatermark{kind: m.kind, step: step}
+	}
+	return w
+}
+
+// CheckResume 检查云端历史是否与开始接收新记录时的本地水位兼容。
+// 后台接入时已经无法重新分配训练期间的 step，不能用全局最大值代替逐列检查。
+func (w ResumeWatermarks) CheckResume(cloud *ResumeResult) error {
+	if cloud.ConsoleEpoch > w.epoch {
+		return fmt.Errorf("cloud console epoch %d exceeds local epoch %d", cloud.ConsoleEpoch, w.epoch)
+	}
+	for key, m := range cloud.Metrics.metrics {
+		local, ok := w.columns[key]
+		if !ok {
+			return fmt.Errorf("cloud metric %q has no local history", key)
+		}
+		if m.kind != local.kind {
+			return fmt.Errorf("metric %q: %w between cloud and local history", key, ErrTypeMismatch)
+		}
+		if m.minStep > local.step {
+			return fmt.Errorf("metric %q: cloud step %d exceeds local step %d", key, m.minStep, local.step)
+		}
+	}
+	return nil
+}
+
 // NewFromSummary 依据云端实验摘要恢复指标状态机：
 //
 //   - 媒体列构建 UNSPECIFIED 占位列，min_step 置为云端已到达的 step；
@@ -124,6 +173,9 @@ func mergeSummaryItem(
 	label string,
 	buildCol func() *columnv1.ColumnRecord,
 ) error {
+	if step > MaxStep {
+		return fmt.Errorf("restore %s metric %q at step %d: %w", label, key, step, ErrStepLimit)
+	}
 	if _, dup := seen[key]; dup {
 		return fmt.Errorf("restore %s metric %q: %w", label, key, ErrColumnExists)
 	}

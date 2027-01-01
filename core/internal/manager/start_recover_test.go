@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,8 +16,10 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/swanhubx/swanlab/core/internal/api"
+	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/clienttest"
 	"github.com/swanhubx/swanlab/core/internal/config"
+	"github.com/swanhubx/swanlab/core/internal/metrics"
 	"github.com/swanhubx/swanlab/core/internal/pkg/record"
 	"github.com/swanhubx/swanlab/core/internal/runctx"
 	"github.com/swanhubx/swanlab/core/internal/store"
@@ -215,6 +218,7 @@ func TestDeliverRunStartRecoverOnlineWithExistingLocalRun(t *testing.T) {
 		CreatedAt: "2026-01-02T00:00:00.000Z",
 		ServerUp:  &backendUp,
 	})
+	cloud.ServeSummary("", "exp-existing", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: 1}}})
 	uploaded := serveMetricsUploadOK(cloud)
 
 	mgr := newInstantTestManager()
@@ -267,14 +271,99 @@ func TestDeliverRunStartRecoverOnlineWithExistingLocalRun(t *testing.T) {
 		t.Fatal("timed out waiting for checkpointed replay after attach")
 	}
 
-	// 恢复模式下创建实验时不拉取云端摘要。
-	if summaryCalls := cloud.CountFor(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-existing"); summaryCalls != 0 {
-		t.Fatalf("ExperimentSummary called %d times, want 0", summaryCalls)
+	// 后台接入已有实验前必须先确认云端没有领先于本地记录。
+	if summaryCalls := cloud.CountFor(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-existing"); summaryCalls != 1 {
+		t.Fatalf("ExperimentSummary called %d times, want 1", summaryCalls)
 	}
 	// 确认只上传 checkpoint 之后的记录（step 2 与 step 3，不重复上传 step 1）。
 	waitManagerCond(t, "uploaded count reaches 2", func() bool {
 		return s.tracker.Snapshot().GetUploadedRecords() == 2
 	})
+}
+
+func TestStartInvalidCloudSummaryIsProtocolError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		summary map[string]any
+		want    error
+	}{
+		{"duplicate", map[string]any{
+			"scalar": []api.ColumnStep{{Key: "loss", Step: 1}},
+			"media":  []api.ColumnStep{{Key: "loss", Step: 2}},
+		}, metrics.ErrColumnExists},
+		{"empty key", map[string]any{"scalar": []api.ColumnStep{{Step: 3}}}, metrics.ErrEmptyKey},
+		{"too large", map[string]any{"histogram": []api.ColumnStep{{Key: "x", Step: metrics.MaxStep + 1}}}, metrics.ErrStepLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.ServeRun(clienttest.RunSpec{ExpStatus: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z"})
+			cloud.ServeSummary("", "", tc.summary)
+			cfg := startSettings(t, cloud)
+			mgr := newInstantTestManager()
+			_, err := mgr.DeliverRunStart(context.Background(), cfg, &runv1.StartRecord{
+				Id: cfg.RunID, Project: "demo", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW,
+			})
+			if !client.IsInvalidResponse(err) || !errors.Is(err, tc.want) {
+				t.Fatalf("start error = %v, want ErrInvalidResponse wrapping %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRecoverOnlineRejectsUnsafeHistoryBeforeUpload(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		summary map[string]any
+		want    string
+	}{
+		{"ahead", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: 4}}}, "cloud step 4 exceeds local step 3"},
+		{"unknown", map[string]any{"scalar": []api.ColumnStep{{Key: "accuracy", Step: 1}}}, "no local history"},
+		{"conflict", map[string]any{"media": []api.ColumnStep{{Key: "loss", Step: 1}}}, "metric type mismatch"},
+		{"console", map[string]any{"log": []api.ColumnStep{{Step: 1}}}, "cloud console epoch"},
+		{"duplicate", map[string]any{"scalar": []api.ColumnStep{{Key: "loss", Step: 1}, {Key: "loss", Step: 2}}}, "invalid experiment summary"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			var up atomic.Bool
+			cloud.ServeRun(clienttest.RunSpec{ExpStatus: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z", ServerUp: &up})
+			cloud.ServeSummary("", "", tc.summary)
+			mgr := newInstantTestManager()
+			cfg := fastRecoverSettings(t, cloud, "run-1", filepath.Join(t.TempDir(), "run"))
+			seedLocalRunFile(t, cfg, "local", "#abcdef", 3, 0)
+			ctx := context.Background()
+			res, err := mgr.DeliverRunStart(ctx, cfg, &runv1.StartRecord{
+				Id: cfg.RunID, Project: "demo", Resume: runv1.ResumeMode_RESUME_MODE_ALLOW,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { closeStartedSession(t, mgr, res.SessionID) })
+			s, err := mgr.session(res.SessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// 断网期间写入的新 step 不得被当作恢复前已有的历史。
+			if err := mgr.UpsertScalars(ctx, res.SessionID, []*datav1.ScalarRecord{scalarAtStep("loss", 5, 0.2)}); err != nil {
+				t.Fatal(err)
+			}
+			up.Store(true)
+			waitAttachDone(t, s)
+			state, path, failure := s.cloudStatus()
+			if state != operationv1.CloudState_CLOUD_STATE_FAILED || path != "" || failure == nil ||
+				!strings.Contains(failure.Error(), tc.want) || !strings.Contains(failure.Error(), "swanlab sync") {
+				t.Fatalf("cloud status = (%v, %q, %v), want FAILED with %q and sync guidance", state, path, failure, tc.want)
+			}
+			if got := cloud.CountFor(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-1"); got != 1 {
+				t.Fatalf("summary requests = %d, want one permanent rejection", got)
+			}
+			if s.uploader() != nil || cloud.CountFor(http.MethodPost, "/api/house/metrics") != 0 {
+				t.Fatal("unsafe recovery must not start uploads")
+			}
+			if err := mgr.UpsertScalars(ctx, res.SessionID, []*datav1.ScalarRecord{scalarAtStep("loss", 6, 0.1)}); err != nil {
+				t.Fatalf("local recording after attach failure: %v", err)
+			}
+		})
+	}
 }
 
 func TestDeliverRunStartRecoverOnlineRejectsResumeWithoutLocalFile(t *testing.T) {
@@ -372,6 +461,7 @@ func TestDeliverRunStartRecoverOnlinePrefersLocalIdentity(t *testing.T) {
 		ExpStatus: http.StatusOK,
 		CreatedAt: "2026-01-02T00:00:00.000Z",
 	})
+	cloud.ServeSummary("", "exp-local-id", nil)
 
 	mgr := newInstantTestManager()
 	cfg := fastRecoverSettings(t, cloud, "run-local-id", filepath.Join(t.TempDir(), "run"))

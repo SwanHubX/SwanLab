@@ -347,6 +347,11 @@ func (m *Manager) deliverRecoverStart(
 	serverOK, houseOK := probe.Startup(ctx, serverProbe, houseProbe)
 	healthOpts := buildHealthOpts(cfg, serverProbe, houseProbe, !serverOK, serverOK && !houseOK)
 
+	// 必须在注册会话前拍下本地水位，此后训练线程会继续推进 s.metrics。
+	var initial metrics.ResumeWatermarks
+	if resumeMode != api.ResumeNever {
+		initial = local.Watermarks()
+	}
 	s, globalStep, globalSystemStep, newExperiment := newRunSession(cfg, run, local)
 	s.initDeferredAttach()
 
@@ -381,6 +386,7 @@ func (m *Manager) deliverRecoverStart(
 		factory:    m.factory,
 		start:      proto.Clone(start).(*runv1.StartRecord),
 		resumeMode: resumeMode,
+		initial:    initial,
 		timing:     m.attachTiming,
 	})
 
@@ -434,7 +440,7 @@ func (m *Manager) deliverLocalStart(
 // restoreMetrics 依据 resume 语义合并本地重建结果与云端摘要；两者均无时返回空状态。
 func restoreMetrics(
 	ctx context.Context,
-	client *api.Client,
+	apiClient *api.Client,
 	projectID string,
 	experiment *api.Experiment,
 	mode api.ResumeMode,
@@ -443,21 +449,18 @@ func restoreMetrics(
 ) (*metrics.ResumeResult, error) {
 	var cloud *metrics.Summary
 	if !isNew && mode != api.ResumeNever {
-		summary, err := client.ExperimentSummary(ctx, projectID, experiment.CUID, experiment.CreatedAt)
+		summary, err := apiClient.ExperimentSummary(ctx, projectID, experiment.CUID, experiment.CreatedAt)
 		if err != nil {
 			return nil, fmt.Errorf("start: fetch experiment summary: %w", err)
 		}
 		cloud = summaryFromAPI(summary)
 	}
-	if local != nil {
-		res, err := metrics.MergeSummary(local, cloud)
-		if err != nil {
-			return nil, fmt.Errorf("start: merge metrics: %w", err)
-		}
-		return res, nil
-	}
-	res, err := metrics.NewFromSummary(cloud)
+	res, err := metrics.MergeSummary(local, cloud)
 	if err != nil {
+		// MergeSummary 只校验新增的云端条目。只映射已知的摘要错误，保留其他错误的分类。
+		if cloud != nil && (errors.Is(err, metrics.ErrColumnExists) || errors.Is(err, metrics.ErrEmptyKey) || errors.Is(err, metrics.ErrStepLimit)) {
+			return nil, fmt.Errorf("%w: invalid experiment summary: %w", client.ErrInvalidResponse, err)
+		}
 		return nil, fmt.Errorf("start: restore metrics: %w", err)
 	}
 	return res, nil
