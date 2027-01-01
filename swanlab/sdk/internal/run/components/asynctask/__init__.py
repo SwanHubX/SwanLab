@@ -27,8 +27,20 @@ import time
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
-from swanlab.sdk.internal.pkg import console
+from swanlab.sdk.internal.pkg import console, fork
 from swanlab.sdk.typings.run import AsyncLogType
+
+_worker = threading.local()
+
+
+def _mark_worker() -> None:
+    _worker.pid = fork.current_pid()
+
+
+def in_async_log_worker() -> bool:
+    """finish 等待这些线程上的任务，不允许它们反过来等待 finish。"""
+    pid = getattr(_worker, "pid", None)
+    return pid is not None and not fork.is_forked(pid)
 
 
 class _TaskHandle:
@@ -66,7 +78,7 @@ class AsyncTaskManager:
 
     def _ensure_thread_pool(self) -> ThreadPoolExecutor:
         if self._thread_pool is None:
-            self._thread_pool = ThreadPoolExecutor(max_workers=self._max_thread_workers)
+            self._thread_pool = ThreadPoolExecutor(max_workers=self._max_thread_workers, initializer=_mark_worker)
         return self._thread_pool
 
     def _ensure_spawn_pool(self) -> ProcessPoolExecutor:

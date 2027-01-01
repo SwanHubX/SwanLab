@@ -18,6 +18,7 @@ from typing import Any, Callable
 
 from swanlab.sdk.cmd.guard import with_cmd_lock, with_run
 from swanlab.sdk.internal.run import Run, get_run
+from swanlab.sdk.internal.run.components.asynctask import in_async_log_worker
 from swanlab.sdk.internal.run.components.consumer import in_consumer_thread
 
 
@@ -33,8 +34,8 @@ def _make_run_cmd(method_name: str) -> Callable:
     @wraps(run_method)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         # 普通调用仅在绑定 Run 时与 init / reinit 互斥，等待 flush 时不持有命令锁。
-        # 消费者回调不能等待命令锁：finish 可能正在持锁等待它退出。
-        method = resolve() if in_consumer_thread() else resolve_locked()
+        # 消费者和异步任务不能等待命令锁，finish 可能正在持锁等待它们退出。
+        method = resolve() if in_consumer_thread() or in_async_log_worker() else resolve_locked()
         return method(*args, **kwargs)
 
     return wrapper

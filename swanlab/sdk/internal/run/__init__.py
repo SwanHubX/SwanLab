@@ -44,8 +44,8 @@ from swanlab.sdk.internal.pkg import adapter, console, fork, helper, safe, throt
 from swanlab.sdk.internal.run import greeting
 from swanlab.sdk.internal.run.components import Components
 from swanlab.sdk.internal.run.components.config import Config
-from swanlab.sdk.internal.run.components.consumer import in_consumer_thread
 from swanlab.sdk.internal.run.finish_retry import retry_finish_call
+from swanlab.sdk.internal.run.lifecycle import with_finish_lock
 from swanlab.sdk.internal.run.progress import run_with_progress
 from swanlab.sdk.internal.run.transforms import (
     Audio,
@@ -1175,6 +1175,7 @@ class Run:
             results.append(str(rel_path))
         return results
 
+    @with_finish_lock
     def finish(
         self,
         state: FinishType = "success",
@@ -1187,8 +1188,6 @@ class Run:
         :param error: Optional error message, required when ``state`` is ``"crashed"``.
         :param async_log_timeout: Optional timeout for async_log tasks. None means no timeout.
         """
-        if in_consumer_thread():
-            raise RuntimeError("Cannot finish a Run from its background consumer thread")
         # 锁内完成状态转换，拒绝后续提交。等待消费者退出时释放锁，让在途回调能检查状态。
         with _api_scope(self, "run.finish()", must_alive=False):
             # 1. 状态校验

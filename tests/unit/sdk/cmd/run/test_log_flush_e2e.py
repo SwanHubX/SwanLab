@@ -2,6 +2,7 @@
 
 import multiprocessing
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
 import pytest
@@ -59,9 +60,19 @@ def _finish_during_flush():
             for define in (run.define_metric, swanlab.define_metric):
                 with pytest.raises(RuntimeError, match="requires an active Run"):
                     define("late")
-                rejected.append(define)
+                rejected.append(scalar_records[0].key)
 
     run = _start_run(Callback())
+
+    def late_task():
+        with pytest.raises(RuntimeError, match="async_log worker"):
+            run.finish()
+        assert stopping.wait(5)
+        with pytest.raises(RuntimeError, match="requires an active Run"):
+            swanlab.define_metric("late_worker")
+        return {"done": 1}
+
+    task = run.async_log(late_task)
     log_thread = threading.Thread(target=swanlab.log, args=({"loss": 1},))
     log_thread.start()
     assert entered.wait(5)
@@ -73,10 +84,43 @@ def _finish_during_flush():
 
     with patch.object(run._components, "stop", signal_stop):
         swanlab.finish()
+    assert task.result(timeout=5) == {"done": 1}
     log_thread.join(5)
     assert not log_thread.is_alive()
-    assert len(rejected) == 2
+    assert rejected == ["loss", "loss", "done", "done"]
     assert not swanlab.has_run()
+
+
+def _concurrent_finish():
+    """第二次 finish 必须等到首次清理结束，旧 Run 不能清掉下一次 init 的全局状态。"""
+    stopping = threading.Event()
+    finishing_again = threading.Event()
+    returned = threading.Event()
+    run = swanlab.init(mode="disabled", project="first")
+    stop = run._components.stop
+
+    def finish_again():
+        assert stopping.wait(5)
+        finishing_again.set()
+        run.finish()
+        returned.set()
+
+    def blocked_stop(**kwargs):
+        stopping.set()
+        assert finishing_again.wait(5)
+        assert not returned.wait(0.2)
+        with pytest.raises(RuntimeError, match="while the Run is finishing"):
+            swanlab.init(mode="disabled", project="too-early")
+        stop(**kwargs)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = pool.submit(finish_again)
+        with patch.object(run._components, "stop", blocked_stop):
+            run.finish()
+        second.result(timeout=5)
+    assert returned.is_set()
+    with swanlab.init(mode="disabled", project="next") as next_run:
+        assert swanlab.get_run() is next_run
 
 
 def _exercise(scenario, backend):
@@ -85,7 +129,7 @@ def _exercise(scenario, backend):
 
 
 @pytest.mark.parametrize("backend", ["core_python", "core"])
-@pytest.mark.parametrize("scenario", [_reenter_on_flush, _finish_during_flush])
+@pytest.mark.parametrize("scenario", [_reenter_on_flush, _finish_during_flush, _concurrent_finish])
 def test_log_flush_callback_does_not_deadlock(scenario, backend, request):
     if backend == "core":
         request.getfixturevalue("require_core_binary")
