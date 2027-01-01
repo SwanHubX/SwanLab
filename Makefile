@@ -1,10 +1,11 @@
 AGENTS_SKILL_DIR := .agents/skills
 SKILLS_DIR := docs/skills
 
-.PHONY: init sync format proto unit bench clean build publish backport link-skills unlink-skills relink-skills core-lint core-fmt core-test core-build core-tidy core-bin release-build release-verify
+.PHONY: init sync format proto unit bench clean build publish backport core-lint core-fmt core-test core-build core-tidy core-bin release-build release-verify
+.PHONY: skills link-skills unlink-skills relink-skills
 
 # ----------------------------------
-# SKILL (docs/skills)
+# Project skills (docs/skills/README.md)
 # ----------------------------------
 
 link-skills:
@@ -20,7 +21,7 @@ link-skills:
 			echo "Refusing to replace non-symlink: $$link"; \
 			exit 1; \
 		fi; \
-		ln -sfn "../../$(SKILLS_DIR)/$$name" "$$link"; \
+		ln -sfn "../../$(SKILLS_DIR)/$$name" "$$link" || exit 1; \
 		echo "Linked $$name"; \
 	done
 
@@ -32,6 +33,9 @@ unlink-skills:
 	done
 
 relink-skills: unlink-skills link-skills
+
+skills: link-skills
+	npx --yes skills@1.11.0 install --agent codex --frozen-lockfile --no-telemetry --no-config
 
 # ----------------------------------
 # Protobuf generation (scripts/generate_protos.py)
