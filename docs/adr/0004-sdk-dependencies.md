@@ -1,7 +1,5 @@
 # ADR 0004 · 在工厂选择后端，用协议和数据隔离 SDK 各层
 
-状态　提议中，随 [#1934](https://github.com/SwanHubX/SwanLab/pull/1934) 审阅。
-
 ## 背景
 
 训练、同步和数据转换都需要读取运行文件。命令层若从 Python Core 获取读写工具，使用 Go 时也会加载 Python 后端。视频转换器若通过全局 Run 获取临时目录，又会让底层转换逻辑依赖创建它的上层对象。这两种耦合都会让初始化顺序影响模块能否独立使用。
@@ -24,4 +22,4 @@
 
 ## 验证
 
-运行 `python -m pytest -q tests/unit/sdk/test_module_boundaries.py`。[依赖检查](../../tests/unit/sdk/test_module_boundaries.py) 解析 SDK 的显式导入，包括相对导入和函数内导入，排除仅供类型检查的引用。它检查上述方向与模块环路，并在独立解释器确认 `import swanlab` 不加载任一 Core 实现。动态导入和实际回调的等待关系仍需结合[生命周期测试](0002-run-lifecycle.md)与[后端测试](0001-default-core.md)核对。
+运行 `python -m pytest -q tests/unit/sdk/test_module_boundaries.py`。[依赖检查](../../tests/unit/sdk/test_module_boundaries.py) 解析 SDK 的显式导入，包括相对导入和函数内导入，排除仅供类型检查的引用。它检查上述方向与模块环路，并在独立解释器确认 `import swanlab` 不加载任一 Core 实现。动态导入和实际回调的等待关系仍需结合[生命周期测试](0002-run-lifecycle.md)与[后端测试](0001-core-backend-selection.md)核对。

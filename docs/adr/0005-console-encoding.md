@@ -1,7 +1,5 @@
 # ADR 0005 · SDK 控制台输出适配当前流的编码
 
-状态　提议中，随 [#1934](https://github.com/SwanHubX/SwanLab/pull/1934) 审阅。
-
 ## 背景
 
 在 Windows 上，Python 将标准输出接到管道或重定向到文件时，可能使用 CP1252 等编码。若输出流严格检查编码，SDK 打印保存提示中的表情符号或中文路径就可能触发 `UnicodeEncodeError`，中断训练脚本。
