@@ -20,6 +20,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -40,6 +41,11 @@ __all__ = [
     "build_child_env",
     "core_pids",
     "environment_info",
+    "resolve_core_binary",
+    "runtime_env_info",
+    "probe_runtime",
+    "process_memory",
+    "file_sha256",
     "latency_stats",
     "parse_ps_time",
     "read_port_file_pid",
@@ -70,17 +76,36 @@ RESULT_MARK = "##BENCH_JSON## "
 # --- 子进程环境：阻断所有指向真实后端的配置 ---
 
 
+def resolve_core_binary(value: Optional[str]) -> Optional[Path]:
+    """把 ``--core-binary`` 的取值解析为路径。
+
+    ``None``（未传参）回退到仓库内 ``swanlab/bin/swanlab-core``；``none`` 表示不注入
+    ``SWANLAB_CORE_BINARY``，让被测包使用自带二进制（对比 PyPI 上发布的旧版本时必须这样，
+    否则旧客户端会拿到新版 Go core 而因通信协议不同直接失败）。
+    """
+    if value is None:
+        return CORE_BINARY
+    text = str(value).strip()
+    if not text or text.lower() == "none":
+        return None
+    return Path(text).expanduser().resolve()
+
+
 def build_child_env(
     mock_url: str,
     root: Optional[Path] = None,
     cwd: Optional[Path] = None,
     core_impl: Optional[str] = None,
     extra: Optional[Dict[str, str]] = None,
+    core_binary: Optional[Path] = CORE_BINARY,
 ) -> Dict[str, str]:
     """构造被测子进程的环境：只允许访问本机 mock，且与宿主凭证完全隔离。
 
     SWANLAB_ROOT 只覆盖用户级配置目录，cwd 下的 .swanlab/.netrc 需要把 cwd 指到
     临时目录才能隔离，两者都要设置。
+
+    ``core_binary=None`` 时不设置 ``SWANLAB_CORE_BINARY``；同时清空 ``PYTHONPATH`` /
+    ``PYTHONHOME``，避免当前仓库路径串进另一个虚拟环境的子进程。
     """
     env = {k: v for k, v in os.environ.items() if not k.startswith("SWANLAB_")}
     # 清空所有可能的外联通道
@@ -94,6 +119,10 @@ def build_child_env(
         "SWANLAB_WEBHOOK_URL",
         "SWANLAB_CONFIG_DIR",
         "SWANLAB_SECRETS_DIR",
+        # 交叉虚拟环境运行：任何继承的 Python 路径注入都会让子进程导入错版本的 swanlab
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONSTARTUP",
     ):
         env.pop(key, None)
     env.update(
@@ -103,13 +132,15 @@ def build_child_env(
             "SWANLAB_API_KEY": API_KEY,
             "SWANLAB_ON_ONLINE_ERROR": "raise",
             "SWANLAB_ROOT": str(root or (BENCH_ROOT / ".tmp-root")),
-            "SWANLAB_CORE_BINARY": str(CORE_BINARY),
             "NO_PROXY": "127.0.0.1,localhost",
             "no_proxy": "127.0.0.1,localhost",
             # 关掉可能拖慢 init 的网络/代理探测
             "PYTHONUNBUFFERED": "1",
+            "PYTHONNOUSERSITE": "1",
         }
     )
+    if core_binary is not None:
+        env["SWANLAB_CORE_BINARY"] = str(core_binary)
     if cwd is not None:
         env["PWD"] = str(cwd)
     if core_impl == "python":
@@ -260,10 +291,32 @@ def stderr_for_pid(pid: int) -> str:
         return ""
 
 
+def _ancestor_pids() -> set:
+    """返回当前进程及其祖先进程 pid。
+
+    ``core_pids`` 是模糊匹配命令行中的 ``swanlab-core``，如果调用方自己的命令行里
+    带了这个路径（比如 ``--core-binary /path/swanlab/bin/swanlab-core``），会把测试
+    进程本身当成 core 杀掉。这里显式排除自身与祖先进程。
+    """
+    excluded = {os.getpid()}
+    pid = os.getppid()
+    while pid and pid > 1:
+        excluded.add(pid)
+        try:
+            out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+            pid = int(out.stdout.strip() or 0)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            break
+    return excluded
+
+
 def core_pids(parent_pid: Optional[int] = None) -> List[int]:
     """返回存活的 swanlab-core 进程 pid；``parent_pid`` 非空时只返回其子进程。"""
+    excluded = _ancestor_pids()
     found: List[int] = []
     for pid, ppid, command in list_processes():
+        if pid in excluded:
+            continue
         if "swanlab-core" not in command:
             continue
         if parent_pid is not None and ppid != parent_pid:
@@ -617,7 +670,119 @@ class Checks:
         return [item for item in self.items if not item.ok]
 
 
-def environment_info() -> Dict[str, Any]:
+def file_sha256(path: Optional[Path]) -> str:
+    """返回文件的 SHA256；路径为空或不可读时返回空串。"""
+    if not path:
+        return ""
+    import hashlib
+
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def runtime_env_info(run: Any = None, core_binary: Optional[Path] = None) -> Dict[str, Any]:
+    """子进程内回读真实运行环境，用来证伪「装错版本/回退 Python core」这类假数据。"""
+    import importlib.util
+
+    import swanlab
+
+    module_path = Path(swanlab.__file__).resolve()
+    env_binary = os.environ.get("SWANLAB_CORE_BINARY", "").strip()
+    binary: Optional[Path] = Path(env_binary) if env_binary else None
+    if binary is None:
+        # 未注入环境变量时，以被测包自己的定位结果为准（包内自带二进制）。
+        # 不能用父进程传入的仓库路径：跨环境运行时那个二进制属于另一个版本。
+        try:
+            from swanlab.sdk.internal.core_go.runtime import locate_core_binary
+
+            binary = Path(locate_core_binary()).resolve()
+        except Exception:  # noqa: BLE001 - 纯 Python core 或二进制缺失都到这里
+            binary = Path(core_binary).resolve() if core_binary else None
+    return {
+        "swanlab_version": getattr(swanlab, "__version__", ""),
+        "swanlab_file": str(module_path),
+        "swanlab_package_dir": str(module_path.parent),
+        "python_version": sys.version.split()[0],
+        "python_executable": sys.executable,
+        "grpc_installed": importlib.util.find_spec("grpc") is not None,
+        "core_impl": backend_kind(),
+        "core_class": type(run._core).__name__ if run is not None and hasattr(run, "_core") else "",
+        "core_binary_env": env_binary,
+        "core_binary_path": str(binary) if binary else "",
+        "core_binary_sha256": file_sha256(binary),
+    }
+
+
+def probe_runtime(
+    interpreter: str,
+    expect_version: Optional[str] = None,
+    expect_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """父进程在正式计时前用目标解释器做一次极短自检，避免整轮跑在错版本上。
+
+    只打印一个 JSON 行，不触发 swanlab.init()。
+    """
+    code = (
+        "import importlib.util, json, pathlib, sys, swanlab\n"
+        "print(json.dumps({\n"
+        "  'swanlab_version': getattr(swanlab, '__version__', ''),\n"
+        "  'swanlab_file': str(pathlib.Path(swanlab.__file__).resolve()),\n"
+        "  'python_version': sys.version.split()[0],\n"
+        "  'python_executable': sys.executable,\n"
+        "  'grpc_installed': importlib.util.find_spec('grpc') is not None,\n"
+        "}))\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP")}
+    env["PYTHONNOUSERSITE"] = "1"
+    out = subprocess.run(
+        [interpreter, "-c", code],
+        cwd=tempfile.gettempdir(),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    info: Dict[str, Any] = {}
+    for line in out.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            info = json.loads(line)
+    if not info:
+        raise RuntimeError(f"解释器自检失败：{interpreter}\nstdout={out.stdout[-2000:]}\nstderr={out.stderr[-2000:]}")
+    problems: List[str] = []
+    if expect_version and info.get("swanlab_version") != expect_version:
+        problems.append(f"swanlab.__version__={info.get('swanlab_version')!r} 期望 {expect_version!r}")
+    if expect_path:
+        target = str(Path(expect_path).expanduser().resolve())
+        actual = str(info.get("swanlab_file") or "")
+        if not actual.startswith(target):
+            problems.append(f"swanlab.__file__={actual!r} 不在 {target!r} 下")
+    if problems:
+        raise RuntimeError(f"解释器自检不通过（{interpreter}）：" + "；".join(problems))
+    return info
+
+
+def process_memory(pid: Optional[int] = None) -> Dict[str, int]:
+    """采样单个进程当前的 RSS 与真实物理内存（macOS ``phys_footprint``）。"""
+    target = int(pid or os.getpid())
+    sampled = _darwin_sample_pid(target)
+    if sampled is not None:
+        return {"rss": int(sampled[0]), "phys": int(sampled[1])}
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "rss=", "-p", str(target)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        return {"rss": int(out.stdout.strip() or 0) * 1024, "phys": 0}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {"rss": 0, "phys": 0}
+
+
+def environment_info(core_binary: Optional[Path] = CORE_BINARY) -> Dict[str, Any]:
     """收集解释跨天、跨机差异所需的环境信息。"""
     import platform
 
@@ -629,17 +794,13 @@ def environment_info() -> Dict[str, Any]:
         except (OSError, subprocess.SubprocessError):
             return ""
 
-    binary_sha = ""
-    if CORE_BINARY.exists():
-        import hashlib
-
-        binary_sha = hashlib.sha256(CORE_BINARY.read_bytes()).hexdigest()
+    binary = Path(core_binary) if core_binary else None
 
     return {
         "git_sha": _git("rev-parse", "HEAD"),
         "git_dirty": bool(_git("status", "--porcelain")),
-        "core_binary": str(CORE_BINARY),
-        "core_binary_sha256": binary_sha,
+        "core_binary": str(binary) if binary else "(package default)",
+        "core_binary_sha256": file_sha256(binary),
         "machine": platform.machine(),
         "platform": platform.platform(),
         "python": sys.version.split()[0],
@@ -649,12 +810,15 @@ def environment_info() -> Dict[str, Any]:
     }
 
 
-def write_result(payload: Dict[str, Any], name: str) -> Path:
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    path = RESULTS_DIR / f"{name}.json"
+def write_result(payload: Dict[str, Any], name: str, output_dir: Optional[str] = None) -> Path:
+    """落盘结果；``output_dir`` 非空时直接写入该目录，便于按对比组隔离归档。"""
+    directory = Path(output_dir).expanduser().resolve() if output_dir else RESULTS_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / f"{name}.json"
     path.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str) + "\n", encoding="utf-8")
-    latest = RESULTS_DIR / "latest.json"
-    latest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
+    if directory == RESULTS_DIR:
+        latest = RESULTS_DIR / "latest.json"
+        latest.write_text(path.read_text(encoding="utf-8"), encoding="utf-8")
     return path
 
 

@@ -20,16 +20,14 @@ from swanlab.proto.swanlab.metric.data.v1.data_pb2 import ScalarRecord
 from swanlab.sdk.internal.core_python.context import CoreContext
 from swanlab.sdk.internal.core_python.pkg import builder
 from swanlab.sdk.internal.pkg import console, helper
+from swanlab.sdk.internal.pkg.constraints import MAX_STEP
 from swanlab.sdk.typings.core_python.api.experiment import ResumeExperimentSummaryType
 
-__all__ = ["RunMetrics"]
+__all__ = ["MAX_STEP", "RunMetrics"]
 
 # 开启 slots 可以减少内存占用，提高性能，但是仅适用于 Python 3.10 及以上版本
 # 因此我们动态判断版本：如果是 3.10 及以上，开启 slots；否则传空字典
 DATACLASS_KWARGS = {"slots": True} if sys.version_info >= (3, 10) else {}
-
-# step 上限，超过此值视为病态输入，拒绝并抛 KeyError（由调用侧 safe.block catch）
-_MAX_STEP = 1 << 48
 
 
 @dataclass(**DATACLASS_KWARGS)
@@ -57,7 +55,7 @@ class BaseMetric(ABC):
         - step 小于等于 min_step
         - step 已经记录过
 
-        当 step 超过 _MAX_STEP 上限时抛出 KeyError（由调用侧 safe.block catch 并跳过该条 record）。
+        当 step 超过 MAX_STEP 上限时抛出 KeyError（由调用侧 safe.block catch 并跳过该条 record）。
 
         当 step 可接受且此前未记录时：
         - 将 step 加入已记录集合
@@ -69,8 +67,8 @@ class BaseMetric(ABC):
         if step <= self.min_step:
             return False
 
-        if step > _MAX_STEP:
-            raise KeyError(f"step {step} exceeds the supported step limit {_MAX_STEP}")
+        if step > MAX_STEP:
+            raise KeyError(f"step {step} exceeds the supported step limit {MAX_STEP}")
 
         # 取消下面的处理是实现 https://github.com/SwanHubX/SwanLab/issues/1576 的前置条件，我们需要等待后端准备好
         if step in self.steps:

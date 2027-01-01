@@ -6,7 +6,7 @@
 供 run/ 和 system/ 等模块共同引用，避免循环导入。
 """
 
-from .emitter import EmitterProtocol, RunEmitter, RunQueue
+from .emitter import CallbackQueueFull, EmitterProtocol, RunEmitter, RunQueue
 from .events import (
     ConfigEvent,
     EventPayload,
@@ -18,6 +18,7 @@ from .events import (
 )
 
 __all__ = [
+    "CallbackQueueFull",
     "RunEmitter",
     "RunQueue",
     "EmitterProtocol",

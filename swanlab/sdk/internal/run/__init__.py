@@ -16,7 +16,9 @@ import sys
 import threading
 import time
 import traceback
+import weakref
 from concurrent.futures import Future
+from contextlib import contextmanager
 from functools import cached_property, wraps
 from pathlib import Path
 from types import TracebackType
@@ -36,15 +38,17 @@ from swanlab.proto.swanlab.operation.v1.operation_pb2 import (
     OperationStats,
 )
 from swanlab.proto.swanlab.run.v1.run_pb2 import FinishRecord
-from swanlab.sdk.internal.bus import FileSaveEvent, MetricDefineEvent, MetricLogEvent
-from swanlab.sdk.internal.context import RunContext
-from swanlab.sdk.internal.core_python import client
+from swanlab.sdk.internal import runtime_client as client
+from swanlab.sdk.internal.bus import FileSaveEvent, MetricDefineEvent, MetricLogEvent, worker
+from swanlab.sdk.internal.context import RunContext, media
 from swanlab.sdk.internal.pkg import adapter, console, fork, helper, safe, throttle, timer
 from swanlab.sdk.internal.run import greeting
 from swanlab.sdk.internal.run.components import Components
-from swanlab.sdk.internal.run.components.config import Config
+from swanlab.sdk.internal.run.components.config import Config, deactivate_run_config
 from swanlab.sdk.internal.run.finish_retry import retry_finish_call
+from swanlab.sdk.internal.run.lifecycle import exclusive_phase
 from swanlab.sdk.internal.run.progress import run_with_progress
+from swanlab.sdk.internal.run.setup import load_config, send_webhook
 from swanlab.sdk.internal.run.transforms import (
     Audio,
     ECharts,
@@ -57,6 +61,7 @@ from swanlab.sdk.internal.run.transforms import (
     Video,
     normalize_media_input,
 )
+from swanlab.sdk.typings.cmd import ConfigLike
 from swanlab.sdk.typings.run import AsyncLogType, FinishType, ModeType, SaveType
 from swanlab.sdk.typings.run.transforms import CaptionsType
 from swanlab.sdk.typings.run.transforms.audio import AudioDatasType, AudioRatesType
@@ -74,12 +79,64 @@ from swanlab.sdk.typings.run.transforms.video import VideoDatasType, VideoFormat
 
 from . import fmt
 
-__all__ = ["Run", "has_run", "get_run", "set_run", "clear_run"]
+__all__ = ["Run", "has_run", "get_run", "get_active_run", "set_run", "clear_run"]
 
 
 def _in_main_thread() -> bool:
     """当前线程是否为主线程。signal.signal() 只允许在主线程调用。"""
     return threading.current_thread() is threading.main_thread()
+
+
+def _exception_hook(run: "Run"):
+    # Thread 创建时会保存 sys.excepthook，长期存活的线程池不应因此保留旧 Run。
+    ref = weakref.ref(run)
+    previous = sys.excepthook
+
+    def dispatch(tp: Type[BaseException], val: BaseException, tb: Optional[TracebackType]) -> None:
+        current = ref()
+        if current is None:
+            previous(tp, val, tb)
+        else:
+            current._handle_except(tp, val, tb)
+
+    return dispatch
+
+
+def _restore_and_forward(signum: int, frame: Any, previous: Any) -> None:
+    signal.signal(signum, previous)
+    if previous is signal.SIG_IGN:
+        return
+    if callable(previous):
+        previous(signum, frame)
+    elif signum == signal.SIGINT:
+        raise KeyboardInterrupt
+    else:
+        os.kill(os.getpid(), signum)
+
+
+class _SignalForwarder:
+    """异线程退出不能卸载信号钩子。转发器只保留原处理器，不持有历次 Run。"""
+
+    def __init__(self, previous: Any):
+        self.previous = signal.SIG_DFL if previous is None else previous
+
+    @classmethod
+    def install(cls, signum: int) -> Any:
+        previous = signal.getsignal(signum)
+        if isinstance(previous, cls):
+            return previous.previous
+        handler = cls(previous)
+        signal.signal(signum, handler)
+        return handler.previous
+
+    def __call__(self, signum: int, frame: Any) -> None:
+        run = _current_run
+        if run is None or not run._is_main_thread:
+            _restore_and_forward(signum, frame, self.previous)
+        elif signum == signal.SIGINT:
+            run._handle_sigint(signum, frame)
+        else:
+            run._handle_sigterm(signum, frame)
 
 
 def _finish_on_signal(run: "Run", message: str, error: str) -> None:
@@ -95,25 +152,40 @@ def _finish_on_signal(run: "Run", message: str, error: str) -> None:
         run.finish(state="aborted", error=error, async_log_timeout=0)
 
 
-def with_api(cmd: str, must_alive: bool = True):
-    """Run API 装饰器，统一处理：fork 检测、存活校验、线程安全
+@contextmanager
+def _api_scope(run: "Run", cmd: str, must_alive: bool = True, *, allow_setup: bool = False):
+    # 子进程可能继承了其他线程持有的锁，必须先检查 fork。
+    if fork.is_forked(run._init_pid):
+        raise RuntimeError(
+            "SwanLab Run does not support fork yet. Use `multiprocessing.set_start_method('spawn')` "
+            "or call `swanlab.init()` in the child process."
+        )
+    # 普通生产者可能持锁等待队列空位。消费者必须能退出回调才能继续排空队列。
+    if worker.current() == worker.CONSUMER:
+        while not run._api_lock.acquire(timeout=0.1):
+            if run._components.emitter.queue.full():
+                raise RuntimeError(f"Cannot call {cmd} from a callback while the Run queue is full")
+    else:
+        run._api_lock.acquire()
+    try:
+        # 与 finish 的状态转换互斥，避免检查后才拿到锁时消费者已经停止。
+        if must_alive and not run.alive and not (allow_setup and _callback_run() is run):
+            raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
+        yield
+    finally:
+        run._api_lock.release()
 
-    :param cmd: API 命令名，用于错误信息
-    :param must_alive: True 时要求 Run 存活，False 时仅做线程安全（如 finish 允许在非存活状态调用）
-    """
+
+def with_api(cmd: str, must_alive: bool = True, *, validate_only: bool = False, allow_setup: bool = False):
+    """校验 Run 状态。转调 log() 的便捷方法只做入口校验，由 log() 负责加锁。"""
 
     def decorator(f):
         @wraps(f)
         def wrapper(self: "Run", *args, **kwargs):
-            if fork.is_forked(self._init_pid):
-                raise RuntimeError(
-                    "SwanLab Run does not support fork yet. Use `multiprocessing.set_start_method('spawn')` "
-                    "or call `swanlab.init()` in the child process."
-                )
-            if must_alive and not self.alive:
-                raise RuntimeError(f"`{cmd}` requires an active Run, call `swanlab.init()` first.")
-            with self._api_lock:
-                return f(self, *args, **kwargs)
+            with _api_scope(self, cmd, must_alive, allow_setup=allow_setup):
+                if not validate_only:
+                    return f(self, *args, **kwargs)
+            return f(self, *args, **kwargs)
 
         return wrapper
 
@@ -168,7 +240,15 @@ class Run:
     _upload_warn_throttle: Optional[throttle.WarningThrottle] = None
     _status_timer: Optional[timer.Timer] = None
 
-    def __init__(self, ctx: RunContext, path: Optional[str] = None, *, fallback_error: Optional[str] = None):
+    @exclusive_phase("initializing")
+    def __init__(
+        self,
+        ctx: RunContext,
+        path: Optional[str] = None,
+        *,
+        fallback_error: Optional[str] = None,
+        config: Optional[ConfigLike] = None,
+    ):
         # 1. 基础状态、组件准备
         self._ctx = ctx
         self._is_main_thread = threading.current_thread() is threading.main_thread()
@@ -180,18 +260,10 @@ class Run:
         self._cloud_link_printed = bool(path)
         self._cloud_failure_reported = False
         self._upload_degraded = False
-        self._upload_warn_throttle = throttle.WarningThrottle(
-            self._UPLOAD_WARN_INTERVAL, clock=lambda: time.monotonic()
-        )
         self._status_timer = None
-        self._state: Union[FinishType, Literal["running"]] = "running"
-        self._init_pid = fork.current_pid()
-        # 外部API锁，防止并发调用
-        self._api_lock = threading.RLock()
+        self._state: Union[FinishType, Literal["initializing", "running"]] = "initializing"
         # skip_store 下 live 策略降级为 now 的告警是否已发出（每 Run 一次）
         self._skip_store_live_warned = False
-        # 运行时组件
-        self._components = Components(ctx)
         # 回调器
         self._callbacker = self._ctx.callbacker
         # 独立组件
@@ -206,8 +278,13 @@ class Run:
         self._components_started = False
         self._probe_started = False
         try:
-            # 设置全局运行实例
-            set_run(self)
+            self._init_pid = fork.current_pid()
+            self._api_lock = threading.RLock()
+            self._upload_warn_throttle = throttle.WarningThrottle(
+                self._UPLOAD_WARN_INTERVAL, clock=lambda: time.monotonic()
+            )
+            # 构建组件失败时，Core 也已启动，需走同一条回滚路径。
+            self._components = Components(ctx)
             # fork 子进程替换为不持有父进程资源的 Core 占位
             fork.register(self._handle_fork)
             self._fork_registered = True
@@ -215,20 +292,16 @@ class Run:
             self._sys_origin_excepthook = sys.excepthook
             atexit.register(self._handle_atexit)
             self._atexit_registered = True
-            sys.excepthook = self._handle_except
+            sys.excepthook = _exception_hook(self)
             self._excepthook_installed = True
             # 注册 SIGINT / SIGTERM handler，确保 Ctrl+C、kill、docker stop 等能可靠地将实验标记为 aborted。
             # SIGTERM 默认直接终止进程且不触发 atexit；sys.excepthook 在主线程阻塞于 C 扩展时也可能无法触发。
             # signal() 仅允许在主线程调用；Ray actor 等非主线程环境下跳过注册，
             # atexit / excepthook 钩子仍然生效
-            self._original_sigint_handler = signal.getsignal(signal.SIGINT)
-            sigterm_handler = signal.getsignal(signal.SIGTERM)
-            # getsignal() 对非 Python 安装的 handler 返回 None，此时按 SIG_DFL 处理
-            self._original_sigterm_handler = signal.SIG_DFL if sigterm_handler is None else sigterm_handler
             if self._is_main_thread:
-                signal.signal(signal.SIGINT, self._handle_sigint)
+                self._original_sigint_handler = _SignalForwarder.install(signal.SIGINT)
                 self._sigint_installed = True
-                signal.signal(signal.SIGTERM, self._handle_sigterm)
+                self._original_sigterm_handler = _SignalForwarder.install(signal.SIGTERM)
                 self._sigterm_installed = True
 
             # 3. 启动组件 + 初始化日志
@@ -238,7 +311,12 @@ class Run:
             assert run_settings.run.id, "run id is required when init run"
             run_path = path or f"/{run_settings.project.name}/{run_settings.run.id}"
             callback_settings = run_settings.model_copy(deep=True)
-            self._callbacker.on_run_initialized(self._ctx.run_dir, run_path, settings=callback_settings)
+            # 仅回调所在的线程可取得待提交实例，方便集成设置 config、指标定义与文件。
+            _initializing.run = self
+            try:
+                self._callbacker.on_run_initialized(self._ctx.run_dir, run_path, settings=callback_settings)
+            finally:
+                del _initializing.run
             # 启动组件（先置位，确保 start 中途失败也能回滚已创建的线程）
             self._components_started = True
             self._components.start()
@@ -261,6 +339,13 @@ class Run:
                 console.init(bind_to=self._ctx.debug_dir)
             greeting.welcome(self._ctx, self)
             self._start_status_monitor()
+            # 所有启动步骤均可回滚。配置合并成功后才允许其他线程写入。
+            send_webhook(ctx, path=path)
+            config_data = load_config(run_settings, config)
+            if config_data:
+                self.config.update(config_data)
+            self._state = "running"
+            set_run(self)
         except BaseException as exc:
             self._abort_init(exc)
             raise
@@ -281,14 +366,7 @@ class Run:
         try:
             _finish_on_signal(self, "KeyboardInterrupt by user", error)
         finally:
-            # 恢复原始 handler 并重新发送信号，让进程正常终止
-            signal.signal(signal.SIGINT, self._original_sigint_handler)
-            if self._original_sigint_handler is not signal.SIG_IGN:
-                if callable(self._original_sigint_handler):
-                    self._original_sigint_handler(signum, frame)
-                else:
-                    # The default handler (SIG_DFL) raises KeyboardInterrupt.
-                    raise KeyboardInterrupt
+            _restore_and_forward(signum, frame, self._original_sigint_handler)
 
     def _handle_sigterm(self, signum: int, frame: Any) -> None:
         """SIGTERM handler：在进程被终止前将实验标记为 aborted。
@@ -299,13 +377,7 @@ class Run:
         try:
             _finish_on_signal(self, "Terminated by SIGTERM", "Terminated by SIGTERM")
         finally:
-            signal.signal(signal.SIGTERM, self._original_sigterm_handler)
-            if self._original_sigterm_handler is not signal.SIG_IGN:
-                if callable(self._original_sigterm_handler):
-                    self._original_sigterm_handler(signum, frame)
-                else:
-                    # SIG_DFL：handler 已恢复为默认处理，重新发送信号让进程照常终止
-                    os.kill(os.getpid(), signal.SIGTERM)
+            _restore_and_forward(signum, frame, self._original_sigterm_handler)
 
     def _handle_atexit(self) -> None:
         """程序正常退出时自动结束当前运行"""
@@ -346,7 +418,7 @@ class Run:
 
         可重复调用；回滚过程不覆盖原始 init 异常。
         """
-        if self._state != "running":
+        if self._state not in ("initializing", "running"):
             return
         self._state = "crashed"
         self._stop_status_monitor()
@@ -356,6 +428,10 @@ class Run:
         if self._components_started:
             with safe.block(level="debug", message="components stop failed during init abort"):
                 self._components.stop()
+        else:
+            # Components 构造时已绑定配置代理，回调失败可能早于消费者启动。
+            with safe.block(level="debug", message="config cleanup failed during init abort"):
+                deactivate_run_config()
         with safe.block(level="debug", message="core abort failed during init"):
             self._core.abort(cause)
         self._cleanup_hooks()
@@ -368,8 +444,8 @@ class Run:
         """撤销 init 期注册的全局钩子；可重复调用。
 
         init() 在主线程、finish() 在子线程时，signal.signal() 会抛 ValueError，
-        因此信号 handler 只在当前确为主线程时才恢复；否则保留 _sigint_installed /
-        _sigterm_installed 标记，交给对应 handler 在真正收到信号的主线程上收尾。
+        因此只在主线程恢复原信号处理器。其他线程结束后，转发器可供下次主线程
+        init() 复用，也可在空闲时收到信号并恢复原处理器。
         """
         if self._fork_registered:
             with safe.block(level="debug", message="fork hook unregister failed"):
@@ -615,19 +691,32 @@ class Run:
     # ----------------------------------
     # 公开 API：只负责验证输入并发事件
     # ----------------------------------
-    @with_api("run.log()")
-    def log(self, data: Mapping[str, Any], step: Optional[int] = None):
+    def log(self, data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[bool] = None):
         """Log a dictionary of metrics for the current step.
 
         :param data: A mapping of metric names to values. Nested dicts are flattened.
 
         :param step: Optional step index. If None, the step is auto-incremented.
+
+        :param flush: Whether to block until all events queued before this call are consumed and
+            submitted to Core. If None (default), uses ``settings.flush``. On retryable Core errors
+            the call returns immediately and buffered records are retried in the background;
+            deterministic rejections follow the existing drop-with-warning behavior. Flush failures
+            never raise from ``log()``.
         """
-        self._log_impl(data, step)
+        with _api_scope(self, "run.log()"):
+            self._log_impl(data, step)
+        # consumer 在线程内同步执行用户回调，回调可能再次调用 define_metric 等 Run API。
+        # 等待 flush 时不能持有 _api_lock。
+        with safe.block(message="SwanLab failed to flush log records", level="debug", write_to_tty=False):
+            if flush is None:
+                flush = self._ctx.config.settings.flush
+            if flush:
+                self._components.consumer.flush()
 
     @safe.decorator(message="SwanLab failed to log data due to unexpected error")
     def _log_impl(self, data: Mapping[str, Any], step: Optional[int] = None):
-        """log 的无锁内部实现，供 async_log 回调调用以避免与 finish() 的 _api_lock 死锁。"""
+        """log 的无锁内部实现，供 async_log 回调在 finish 等待异步任务时继续提交。"""
         # 1. 验证输入
         if not (this_data := fmt.safe_validate_log_data(data)):
             console.error(f"Log data must be a dict, but got {type(data).__name__}. SwanLab will ignore this log.")
@@ -743,7 +832,7 @@ class Run:
             on_error=lambda: console.trace("swanlab.async_log run error"),
         )
 
-    @with_api("run.log_scalar()")
+    @with_api("run.log_scalar()", validate_only=True)
     def log_scalar(self, *, key: str, value: Union[float, int], step: Optional[int] = None):
         """
         Log a scalar value.
@@ -754,7 +843,7 @@ class Run:
         """
         self.log({key: value}, step=step)
 
-    @with_api("run.log_text()")
+    @with_api("run.log_text()", validate_only=True)
     def log_text(self, *, key: str, data: TextDatasType, caption: CaptionsType = None, step: Optional[int] = None):
         """
         A syntactic sugar for logging text data.
@@ -767,7 +856,7 @@ class Run:
         normalized_data = normalize_media_input(Text, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_image()")
+    @with_api("run.log_image()", validate_only=True)
     def log_image(
         self,
         *,
@@ -793,7 +882,7 @@ class Run:
         normalized_data = normalize_media_input(Image, data, mode=mode, caption=caption, size=size, file_type=file_type)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_audio()")
+    @with_api("run.log_audio()", validate_only=True)
     def log_audio(
         self,
         *,
@@ -815,7 +904,7 @@ class Run:
         normalized_data = normalize_media_input(Audio, data, caption=caption, sample_rate=sample_rate)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_video()")
+    @with_api("run.log_video()", validate_only=True)
     def log_video(
         self,
         *,
@@ -846,7 +935,7 @@ class Run:
         normalized_data = normalize_media_input(Video, data, caption=caption, fps=fps, format=format)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_echarts()")
+    @with_api("run.log_echarts()", validate_only=True)
     def log_echarts(
         self, *, key: str, data: EChartsDatasType, caption: CaptionsType = None, step: Optional[int] = None
     ):
@@ -861,7 +950,7 @@ class Run:
         normalized_data = normalize_media_input(ECharts, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_object3d()")
+    @with_api("run.log_object3d()", validate_only=True)
     def log_object3d(
         self, *, key: str, data: Object3DDatasType, caption: CaptionsType = None, step: Optional[int] = None
     ):
@@ -876,7 +965,7 @@ class Run:
         normalized_data = normalize_media_input(Object3D, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_molecule()")
+    @with_api("run.log_molecule()", validate_only=True)
     def log_molecule(
         self, *, key: str, data: MoleculeDatasType, caption: CaptionsType = None, step: Optional[int] = None
     ):
@@ -891,7 +980,7 @@ class Run:
         normalized_data = normalize_media_input(Molecule, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_html()")
+    @with_api("run.log_html()", validate_only=True)
     def log_html(self, *, key: str, data: HtmlDatasType, caption: CaptionsType = None, step: Optional[int] = None):
         """
         A syntactic sugar for logging HTML data.
@@ -904,7 +993,7 @@ class Run:
         normalized_data = normalize_media_input(Html, data, caption=caption)
         self.log({key: normalized_data}, step=step)
 
-    @with_api("run.log_histogram()")
+    @with_api("run.log_histogram()", validate_only=True)
     def log_histogram(
         self,
         *,
@@ -926,7 +1015,7 @@ class Run:
         num_bins = kwargs.pop("num_bins", None)
         self.log({key: Histogram(data, bins=bins, num_bins=num_bins)}, step=step)
 
-    @with_api("run.define_metric()")
+    @with_api("run.define_metric()", allow_setup=True)
     def define_metric(
         self,
         key: str,
@@ -1074,7 +1163,7 @@ class Run:
             )
         )
 
-    @with_api("run.save()")
+    @with_api("run.save()", allow_setup=True)
     def save(
         self,
         glob_str: Union[str, bytes, Path],
@@ -1154,7 +1243,7 @@ class Run:
             results.append(str(rel_path))
         return results
 
-    @with_api("run.finish()", must_alive=False)
+    @exclusive_phase("finishing")
     def finish(
         self,
         state: FinishType = "success",
@@ -1166,25 +1255,48 @@ class Run:
         :param state: Terminal state of the run. Defaults to ``"success"``.
         :param error: Optional error message, required when ``state`` is ``"crashed"``.
         :param async_log_timeout: Optional timeout for async_log tasks. None means no timeout.
+        :raises RuntimeError: If called from a logging callback or while the calling event loop
+            must run pending async logs. In async code use ``await asyncio.to_thread(run.finish)`` instead.
         """
-        # 1. 状态校验
-        if not self.alive:
-            console.warning("SwanLab Run has already finished or has not started.")
-            return
-        state = state.lower()  # type: ignore
-        if not (this_state := fmt.safe_validate_state(cast(FinishType, state))):
-            console.error(f"Invalid state: {state}, allowed values are {get_args(FinishType)}")
-            return
-        if state == "crashed" and error is None:
-            console.warning("Crashed reason has been set to 'unknown' due to missing error message.")
-            error = "unknown"
-        self._stop_status_monitor()
-        if self.mode == "online" and not self._path:
-            self._sync_cloud_status()
+        # 锁内完成状态转换，拒绝后续提交。等待消费者退出时释放锁，让在途回调能检查状态。
+        with _api_scope(self, "run.finish()", must_alive=False):
+            # 1. 状态校验
+            if not self.alive:
+                console.warning("SwanLab Run has already finished or has not started.")
+                return
+            state = state.lower()  # type: ignore
+            if not (this_state := fmt.safe_validate_state(cast(FinishType, state))):
+                console.error(f"Invalid state: {state}, allowed values are {get_args(FinishType)}")
+                return
+            if state == "crashed" and error is None:
+                console.warning("Crashed reason has been set to 'unknown' due to missing error message.")
+                error = "unknown"
+            if async_log_timeout is None:
+                self._components.asynctask.check_can_wait()
+            self._stop_status_monitor()
+            if self.mode == "online" and not self._path:
+                self._sync_cloud_status()
+            greeting.goodbye(self._ctx, self)
+            # 2. 运行结束，清理组件
+            self._state = this_state
+            media.bind(None)
+        try:
+            self._finish_components(this_state, error, async_log_timeout)
+            self._callbacker.on_run_finished(this_state, error)
+        finally:
+            # 退出回调可能抛出 CancelledError 等 BaseException。先撤销副作用，再向调用方传播。
+            self._cleanup_hooks()
+            if _current_run is self:
+                clear_run()
+            # 下次 init 需重新认证，避免复用结束后失效的 sid，跟踪 issue #1742。
+            if self.mode == "online" and client.exists():
+                client.reset()
+            console.reset()
+
+    def _finish_components(
+        self, this_state: FinishType, error: Optional[str], async_log_timeout: Optional[int]
+    ) -> None:
         had_cloud_path = bool(self._path)
-        greeting.goodbye(self._ctx, self)
-        # 2. 运行结束，清理组件
-        self._state = this_state
         try:
             # 停止所有内部组件（async_log → terminal → config → consumer）
             self._components.stop(async_log_timeout=async_log_timeout)
@@ -1219,26 +1331,15 @@ class Run:
             # 无论 deliver/confirm 是否成功，都必须回收 Core 进程与 channel
             with safe.block(message="core close failed during finish"):
                 self._core.close()
-        # finish 回调
-        self._callbacker.on_run_finished(this_state, error)
-        console.debug(f"SwanLab Run has finished with state: {self._state}, cleanup...")
-        # 4. 清理副作用
-        console.debug("Cleanup system hook...")
-        self._cleanup_hooks()
-        # 清理全局运行实例
-        console.debug("Cleanup global instance...")
-        clear_run()
-        # [随临时方案删除] online 模式下销毁全局 client 单例，确保下次 init() 重新认证获取新 sid，
-        # 避免服务端在实验结束后使 sid 失效导致 401；待 client 生命周期归属 Core 后删除，跟踪 issue: #1742
-        if self.mode == "online" and client.exists():
-            console.debug("Reset online client...")
-            client.reset()
-        console.debug("Clean & tidy! ciallo ( ∠・ω< ) ~ ★")
-        # 释放日志，本次运行结束
-        console.reset()
 
 
 _current_run: Optional[Run] = None
+_initializing = threading.local()
+
+
+def _callback_run() -> Optional[Run]:
+    """初始化回调期间只对当前线程提供待提交的 Run。"""
+    return getattr(_initializing, "run", None)
 
 
 def has_run() -> bool:
@@ -1256,7 +1357,18 @@ def has_run() -> bool:
         ... else:
         ...     print("No active run")
     """
-    return _current_run is not None and _current_run.alive
+    run = _current_run
+    return run is not None and run.alive
+
+
+def get_active_run(command: str) -> Run:
+    """绑定命令调用的 Run。实际写入时还会在该实例的 API 锁内复查状态。"""
+    if command in ("define_metric", "save") and (pending := _callback_run()) is not None:
+        return pending
+    run = _current_run
+    if run is None or not run.alive:
+        raise RuntimeError(f"`swanlab.{command}` requires an active Run, call `swanlab.init()` first.")
+    return run
 
 
 def get_run() -> Run:
@@ -1276,16 +1388,20 @@ def get_run() -> Run:
         >>> print(run.id)
         >>> swanlab.finish()
     """
-    if _current_run is None:
+    run = _callback_run() or _current_run
+    if run is None:
         raise RuntimeError("No active Run. Call swanlab.init() first.")
-    return _current_run
+    return run
 
 
 def set_run(run: Run) -> None:
     global _current_run
+    settings = run._ctx.config.settings
+    media.bind(None if settings.mode == "disabled" or settings.core.skip_store else run._ctx.media_dir)
     _current_run = run
 
 
 def clear_run() -> None:
     global _current_run
     _current_run = None
+    media.bind(None)

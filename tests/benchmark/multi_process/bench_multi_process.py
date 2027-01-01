@@ -112,6 +112,7 @@ def run_worker(args: argparse.Namespace) -> None:
         settings=settings,
     )
     init_ms = (time.perf_counter() - t_init_start) * 1000.0
+    env_info = H.runtime_env_info(run, core_binary=H.resolve_core_binary(args.core_binary))
     cores_seen = _cores_seen(bool(args.detach))
     _emit_phase("init_done", rank=args.rank, init_ms=round(init_ms, 2), cores_seen=cores_seen)
 
@@ -170,6 +171,8 @@ def run_worker(args: argparse.Namespace) -> None:
         "sleep": float(args.sleep),
         "detach": bool(args.detach),
         "core_impl": core_impl,
+        "core_class": env_info["core_class"],
+        "env_info": env_info,
         "isolation_problems": violations,
         "init_ms": round(init_ms, 2),
         "producer_s": round(producer_s, 4),
@@ -320,6 +323,7 @@ def run_case(args: argparse.Namespace, topology: str, workdir: Path, interpreter
                 root=rank_dir / "root",
                 cwd=rank_dir / "cwd",
                 core_impl=spec["core"],
+                core_binary=H.resolve_core_binary(args.core_binary),
             )
             stderr_path = rank_dir / "child.stderr.log"
             stderr_paths.append(stderr_path)
@@ -429,6 +433,22 @@ def run_case(args: argparse.Namespace, topology: str, workdir: Path, interpreter
             all(not item["isolation_problems"] for item in results),
             str([item["isolation_problems"] for item in results if item["isolation_problems"]]),
         )
+        expect_class = "CorePython" if spec["core"] == "python" else "CoreGo"
+        checks.add(
+            "后端实现类名与预期一致",
+            all(item.get("core_class") == expect_class for item in results),
+            str(sorted({str(item.get("core_class")) for item in results})),
+        )
+        if args.expect_version:
+            versions = sorted({str((item.get("env_info") or {}).get("swanlab_version")) for item in results})
+            checks.equal("子进程 swanlab 版本", versions, [args.expect_version])
+        if args.expect_path:
+            target = str(Path(args.expect_path).expanduser().resolve())
+            files = [str((item.get("env_info") or {}).get("swanlab_file") or "") for item in results]
+            checks.add("子进程 swanlab 导入路径", all(f.startswith(target) for f in files), f"{sorted(set(files))}")
+        if spec["core"] == "python":
+            grpc_flags = {(item.get("env_info") or {}).get("grpc_installed") for item in results}
+            checks.add("纯 Python core 环境无 grpcio", grpc_flags == {False}, f"{grpc_flags}")
     # 判断依据是子进程自己上报的 pid；父进程轮询可能错过短命进程。
     reported: List[int] = []
     for item in results:
@@ -502,6 +522,8 @@ def run_case(args: argparse.Namespace, topology: str, workdir: Path, interpreter
         "cpu_pct_total": round(100.0 * cpu_s / wall_s, 1),
         "core_count": len(set(reported)),
         "core_pids": sorted(set(reported)),
+        "core_class": sorted({str(item.get("core_class")) for item in results}),
+        "env_info": results[0].get("env_info", {}) if results else {},
         "disk_bytes": sum(item["run_file_bytes"] for item in results),
         "mock": {
             "by_type": mock_stats["metrics_by_type"],
@@ -699,8 +721,17 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--project", default="bench-project")
     parser.add_argument("--experiment", default="bench-mp")
     parser.add_argument("--latency-ms", type=int, default=0)
-    parser.add_argument("--repeats", type=int, default=1, help="每个拓扑重复次数，取墙钟中位数")
+    parser.add_argument("--repeats", type=int, default=1, help="每个拓扑正式重复次数，取墙钟中位数")
+    parser.add_argument("--warmup", type=int, default=0, help="每个拓扑正式计时前丢弃的预热轮数")
     parser.add_argument("--interpreter", default=None)
+    parser.add_argument(
+        "--core-binary",
+        default=None,
+        help="swanlab-core 路径；none 表示不注入 SWANLAB_CORE_BINARY（用被测包自带二进制）",
+    )
+    parser.add_argument("--expect-version", default=None, help="校验子进程 swanlab.__version__")
+    parser.add_argument("--expect-path", default=None, help="校验子进程 swanlab.__file__ 位于该目录下")
+    parser.add_argument("--output-dir", default=None, help="结果 JSON 落盘目录")
     parser.add_argument("--timeout", type=float, default=3600.0)
     parser.add_argument("--keep", action="store_true")
     parser.add_argument("--json", default=None)
@@ -723,12 +754,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         f"keys={args.keys} sleep={args.sleep} run_id={args.run_id}"
     )
     print(f"  topologies={','.join(topologies)}  workdir={workdir}")
+    print(f"  interpreter={interpreter}  core_binary={args.core_binary or '(repo default)'}")
 
-    environment = H.environment_info()
+    environment = H.environment_info(core_binary=H.resolve_core_binary(args.core_binary))
+    probe = H.probe_runtime(interpreter, args.expect_version, args.expect_path)
+    environment["runtime_probe"] = probe
+    print(
+        f"  自检：ver={probe['swanlab_version']} py={probe['python_version']} "
+        f"grpc={probe['grpc_installed']} path={probe['swanlab_file']}"
+    )
     records: List[Dict[str, Any]] = []
     try:
         for topology in topologies:
             runs: List[Dict[str, Any]] = []
+            for index in range(max(0, int(args.warmup))):
+                print(f"  ... topology={topology} warmup={index + 1}/{args.warmup}（不计入结果）", flush=True)
+                run_case(args, topology, workdir, interpreter)
             for index in range(max(1, args.repeats)):
                 print(f"  ... topology={topology} repeat={index + 1}/{args.repeats}", flush=True)
                 runs.append(run_case(args, topology, workdir, interpreter))
@@ -754,7 +795,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     payload = {"env": environment, "args": vars(args), "records": records}
     name = args.json or f"mp-{args.ranks}rank-sleep{args.sleep}"
-    path = H.write_result(payload, name)
+    path = H.write_result(payload, name, output_dir=args.output_dir)
     print(f"\n  结果已写入 {path}")
     return 0 if all(rec["ok"] for rec in records) else 1
 

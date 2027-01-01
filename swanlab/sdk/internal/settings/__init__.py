@@ -143,6 +143,12 @@ class Settings(BaseSettings):
     * `offline`: Run SwanLab in offline mode.
     """
 
+    flush: bool = True
+    """
+    Whether ``swanlab.log()`` blocks until queued records are flushed to Core by default.
+    Can be overridden per call via the ``flush`` argument of ``swanlab.log()``.
+    """
+
     @field_validator("mode", mode="before")
     def validate_mode(cls, v: Any) -> ModeType:
         if v in list(get_args(ModeType)):
@@ -155,8 +161,9 @@ class Settings(BaseSettings):
     """
     Online connection and authentication failure policy.
 
-    Transient connection/server failures and authentication errors (401/403) are handled
-    according to this policy; configuration errors always fail.
+    Server responses (non-auth 4xx/5xx, malformed responses), connection failures and
+    authentication errors (401/403) are handled according to this policy; local
+    configuration/parameter errors always fail.
 
     * `disabled`: Degrade to disabled mode and stop recording when SwanLab online service is unreachable or authentication fails.
     * `offline`: Keep online mode and save locally while retrying the connection on transient outages,

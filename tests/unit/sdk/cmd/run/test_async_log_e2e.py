@@ -70,6 +70,19 @@ class TestAsyncLogE2E:
         assert f.result() == {"acc": 0.95}
         run._log_impl.assert_called_once_with({"acc": 0.95}, step=2)
 
+    def test_finish_rejects_wait_on_own_event_loop(self):
+        async def exercise():
+            run = init(mode="disabled")
+            job = run.async_log(asyncio.sleep, 0, result={"loss": 1}, mode="asyncio")
+            with pytest.raises(RuntimeError, match="asyncio.to_thread"):
+                run.finish()
+            assert run.alive
+            await asyncio.wrap_future(job)
+            run.finish()
+            assert not swanlab.has_run()
+
+        asyncio.run(exercise())
+
     @pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGTERM semantics")
     def test_sigterm_does_not_deadlock_with_pending_asyncio_task(self, tmp_path):
         """存在未完成的 asyncio async_log 任务时，SIGTERM 仍应完成收尾并以 SIGTERM 退出"""

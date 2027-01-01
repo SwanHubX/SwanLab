@@ -577,3 +577,37 @@ func TestCheckpointSkipStoreProducesNoFile(t *testing.T) {
 		t.Fatalf("unexpected checkpoint files under skip_store: %v", matches)
 	}
 }
+
+// TestDeliverRunStartLegacyProjectUploadsDeprecatedColumns 覆盖历史项目（版本 0）：
+// 列定义必须上报到 /experiment/{id}/columns，不能走 series 接口。
+func TestDeliverRunStartLegacyProjectUploadsDeprecatedColumns(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeRun(clienttest.RunSpec{Legacy: true})
+	legacyPath := "/api/experiment/exp-1/columns"
+	cloud.ServeJSON(http.MethodPost, legacyPath, http.StatusCreated, nil)
+
+	mgr := newTestManager()
+	settings := startSettings(t, cloud)
+	result, err := mgr.DeliverRunStart(context.Background(), settings, &runv1.StartRecord{Project: "demo", Id: "run-1"})
+	if err != nil {
+		t.Fatalf("DeliverRunStart: %v", err)
+	}
+	t.Cleanup(func() { closeStartedSession(t, mgr, result.SessionID) })
+
+	if err := mgr.UpsertColumns(context.Background(), result.SessionID, []*columnv1.ColumnRecord{
+		{ColumnKey: "loss", ColumnType: columnv1.ColumnType_COLUMN_TYPE_SCALAR},
+	}); err != nil {
+		t.Fatalf("UpsertColumns: %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && cloud.CountFor(http.MethodPost, legacyPath) == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := cloud.CountFor(http.MethodPost, legacyPath); got != 1 {
+		t.Fatalf("legacy column requests = %d, want 1", got)
+	}
+	if got := cloud.CountFor(http.MethodPost, "/api/projects/alice/demo/series"); got != 0 {
+		t.Fatalf("series requests = %d, want 0 for a legacy project", got)
+	}
+}

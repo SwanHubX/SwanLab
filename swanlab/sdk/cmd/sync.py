@@ -23,7 +23,7 @@ from swanlab.proto.swanlab.settings.core.v1.core_pb2 import CoreSettings
 from swanlab.sdk.cmd import utils
 from swanlab.sdk.cmd.login import login_raw
 from swanlab.sdk.internal import impl
-from swanlab.sdk.internal.core_python import client
+from swanlab.sdk.internal import runtime_client as client
 from swanlab.sdk.internal.pkg import console, helper
 from swanlab.sdk.internal.run.progress import run_with_progress
 from swanlab.sdk.internal.settings import Settings, create_settings

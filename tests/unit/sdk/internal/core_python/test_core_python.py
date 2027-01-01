@@ -269,6 +269,34 @@ class TestCorePythonOnlineStartFailure:
         assert resp.success is False
         assert resp.error_kind == CORE_ERROR_KIND_TRANSIENT
 
+    @pytest.mark.parametrize("status", [400, 404, 408, 409, 422, 429, 500, 503])
+    def test_api_server_status_returns_transient(self, tmp_path, monkeypatch, status):
+        """服务端返回的任意非认证状态都应降级，而不是中断训练。"""
+        core = CorePython("online")
+        error = ApiError(
+            MagicMock(status_code=status, url="https://api.test/project"),
+            method="GET",
+            code=status,
+            message="server status",
+        )
+        monkeypatch.setattr(core, "_report_run_start", MagicMock(side_effect=error))
+
+        resp = core.deliver_run_start(make_start_request(tmp_path, make_start_record()))
+
+        assert resp.success is False
+        assert resp.error_kind == CORE_ERROR_KIND_TRANSIENT
+
+    def test_invalid_server_payload_api_error_returns_transient(self, tmp_path, monkeypatch):
+        """服务端响应缺少字段（ApiError, status=None）按云端失败降级。"""
+        core = CorePython("online")
+        error = ApiError(None, method="GET", code="invalid_experiment", message="missing createdAt", retryable=False)
+        monkeypatch.setattr(core, "_report_run_start", MagicMock(side_effect=error))
+
+        resp = core.deliver_run_start(make_start_request(tmp_path, make_start_record()))
+
+        assert resp.success is False
+        assert resp.error_kind == CORE_ERROR_KIND_TRANSIENT
+
     def test_business_error_returns_other(self, tmp_path, monkeypatch):
         core = CorePython("online")
         monkeypatch.setattr(core, "_report_run_start", MagicMock(side_effect=RuntimeError("experiment not found")))
@@ -293,12 +321,12 @@ class TestCorePythonOnlineStartFailure:
     @pytest.mark.parametrize(
         "error",
         [
-            ValueError("SwanLab online service did not return createdAt; please upgrade your SwanLab deployment"),
-            AssertionError("experiment without name"),
+            ValueError("invalid local run configuration"),
+            AssertionError("local state corrupted"),
         ],
     )
     def test_config_or_internal_error_returns_other(self, tmp_path, monkeypatch, error):
-        """配置 / 后端兼容性 / 内部断言等确定性错误不允许降级。"""
+        """本地配置 / 内部断言等确定性错误不允许降级。"""
         core = CorePython("online")
         monkeypatch.setattr(core, "_report_run_start", MagicMock(side_effect=error))
 

@@ -26,10 +26,10 @@ OnlineErrorPolicy = Literal["disabled", "offline", "raise"]
 """
 在线模式连接失败策略
 
-仅连接类 / 服务端瞬时错误参与降级；认证与配置错误始终抛错。
+启动时的服务端错误、无效响应、连接和认证失败按策略处理。本地配置错误直接抛出。
 
 * `disabled`: 服务不可用时降级为 disabled，训练继续但不记录数据。
-* `offline`: 服务不可用时降级为 offline，继续本地记录。
+* `offline`: 继续本地记录，Go Core 在满足恢复条件时尝试后台接入。
 * `raise`: 保持严格失败，连接异常时直接抛错。
 """
 

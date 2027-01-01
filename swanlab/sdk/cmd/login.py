@@ -19,7 +19,7 @@ from rich.text import Text
 from swanlab.exceptions import AuthenticationError
 from swanlab.sdk.cmd import utils
 from swanlab.sdk.cmd.guard import with_cmd_lock, without_run
-from swanlab.sdk.internal.core_python import client
+from swanlab.sdk.internal import runtime_client as client
 from swanlab.sdk.internal.pkg import console, helper, nrc, safe, scope
 from swanlab.sdk.internal.pkg.client import is_login_auth_error, is_transient_login_error
 from swanlab.sdk.internal.settings import Settings, create_settings, resolve_hosts, set_global_settings

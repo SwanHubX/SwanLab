@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
+	"github.com/swanhubx/swanlab/core/internal/pkg/console"
 )
 
 // 秒级 Unix 时间戳的合法区间，对齐 Python utils/time.TIMESTAMP_S_MIN/MAX。
@@ -45,10 +46,17 @@ func (c *Client) Username() string { return c.http.Username() }
 // 项目
 // ---------------------------------------------------------------------------
 
+// legacyProjectWarning 提示项目不支持视图，文案与 Python 端
+// swanlab/deprecated/project.py 中 get_or_create_old_project 的告警一致。
+const legacyProjectWarning = "You are accessing a legacy project that does not support views. " +
+	"Legacy projects will no longer be supported in v0.11 and will be removed soon. " +
+	"Please create a new project or upgrade this project in the web app."
+
 // GetOrCreateProject 获取项目，不存在时创建，返回最终的项目信息。
 //
 // 流程：先查询，已存在直接返回（避免只写权限用户触发创建接口的 403）；404 时调用
 // 新接口创建，新接口 404（旧后端）回退旧接口且 409 视为已存在；最后重新查询。
+// 回退到旧接口说明后端还不支持视图，此时打印与 Python 端相同的告警。
 func (c *Client) GetOrCreateProject(ctx context.Context, username, name string, public bool) (*Project, error) {
 	owner := username
 	if owner == "" {
@@ -90,6 +98,7 @@ func (c *Client) GetOrCreateProject(ctx context.Context, username, name string, 
 		if legacyErr != nil && client.StatusCode(legacyErr) != http.StatusConflict {
 			return nil, legacyErr
 		}
+		console.Warning(legacyProjectWarning)
 	}
 	return c.getProject(ctx, queryPath)
 }
@@ -114,6 +123,37 @@ func (c *Client) getProject(ctx context.Context, path string) (*Project, error) 
 // 实验
 // ---------------------------------------------------------------------------
 
+// ErrResumeCreated 表示要求续跑已有实验时服务端却创建了新实验。重试会误把新建实验当成历史实验。
+var ErrResumeCreated = errors.New("resume=must: server created a new experiment instead of resuming the existing one; refusing to upload")
+
+func (c *Client) requireExistingExperiment(ctx context.Context, params CreateExperimentParams) error {
+	if params.RunID == "" {
+		return errors.New("api: run_id is required when resume is \"must\"")
+	}
+	path := projectPath(params.Username, params.Project) + "/runs/" + pathSegment(params.RunID)
+	res, err := c.http.Do(ctx, client.Request{Method: http.MethodGet, Path: path})
+	if err != nil {
+		if client.IsNotFound(err) {
+			return fmt.Errorf("experiment %s does not exist in project %s: %w", params.RunID, params.Project, err)
+		}
+		return err
+	}
+	// 历史服务端只返回部分实验字段。至少要能识别实验对象，不能仅凭 2xx 就执行创建请求。
+	var existing struct {
+		Experiment
+		Code    json.RawMessage `json:"code"`
+		Message json.RawMessage `json:"message"`
+	}
+	if err := res.Decode(&existing); err != nil {
+		return err
+	}
+	if (existing.Code != nil && existing.Message != nil) ||
+		(existing.CUID == "" && existing.Slug == "" && existing.Name == "" && existing.CreatedAt == "") {
+		return client.NewProtocolError(res.Method, res.Endpoint, "invalid_experiment", "expected an existing experiment", nil)
+	}
+	return nil
+}
+
 // CreateOrResumeExperiment 创建或恢复实验，返回实验信息以及是否为新建实验。
 //
 // resume=must 时先校验实验存在（404 即报错，避免静默新建出第二个实验）；
@@ -124,15 +164,7 @@ func (c *Client) CreateOrResumeExperiment(
 	params CreateExperimentParams,
 ) (*Experiment, bool, error) {
 	if params.Resume == ResumeMust {
-		if params.RunID == "" {
-			return nil, false, errors.New("api: run_id is required when resume is \"must\"")
-		}
-		runPath := projectPath(params.Username, params.Project) + "/runs/" + pathSegment(params.RunID)
-		if _, err := c.http.Do(ctx, client.Request{Method: http.MethodGet, Path: runPath}); err != nil {
-			if client.IsNotFound(err) {
-				return nil, false, fmt.Errorf(
-					"experiment %s does not exist in project %s: %w", params.RunID, params.Project, err)
-			}
+		if err := c.requireExistingExperiment(ctx, params); err != nil {
 			return nil, false, err
 		}
 	}
@@ -161,6 +193,9 @@ func (c *Client) CreateOrResumeExperiment(
 	})
 	if err != nil {
 		return nil, false, err
+	}
+	if res.Status == http.StatusCreated && params.Resume == ResumeMust {
+		return nil, false, ErrResumeCreated
 	}
 	if res.Status != http.StatusOK && res.Status != http.StatusCreated {
 		return nil, false, client.NewProtocolError(
@@ -221,24 +256,60 @@ func (c *Client) ExperimentSummary(
 	ctx context.Context,
 	projectID, experimentID, createdAt string,
 ) (*Summary, error) {
+	path := fmt.Sprintf("/house/metrics/summaries/%s/%s", pathSegment(projectID), pathSegment(experimentID))
 	seconds, err := parseResponseTimestamp(createdAt)
 	if err != nil {
-		return nil, fmt.Errorf("api: invalid experiment createdAt %q: %w", createdAt, err)
+		return nil, client.NewProtocolError(
+			http.MethodGet, path, "invalid_experiment",
+			fmt.Sprintf("invalid experiment createdAt %q: %v", createdAt, err), err)
 	}
 	res, err := c.http.Do(ctx, client.Request{
 		Method: http.MethodGet,
-		Path:   fmt.Sprintf("/house/metrics/summaries/%s/%s", pathSegment(projectID), pathSegment(experimentID)),
+		Path:   path,
 		// "all" 取值与 Python requests 对 bool 的序列化保持一致（"True"）。
 		Query: map[string]string{"all": "True", "createdAt": strconv.FormatInt(seconds, 10)},
 	})
 	if err != nil {
 		return nil, err
 	}
-	var summary Summary
-	if err := res.Decode(&summary); err != nil {
+	var payload *struct {
+		Summary
+		Code    json.RawMessage `json:"code"`
+		Message json.RawMessage `json:"message"`
+	}
+	if err := res.Decode(&payload); err != nil {
 		return nil, err
 	}
-	return &summary, nil
+	if payload == nil {
+		return nil, client.NewProtocolError(res.Method, res.Endpoint, "invalid_summary", "missing experiment summary", nil)
+	}
+	// 个别服务会用 HTTP 200 返回错误对象。仅在可疑响应中区分组缺失和合法的 null 组。
+	if payload.Code != nil && payload.Message != nil {
+		var fields map[string]json.RawMessage
+		if err := res.Decode(&fields); err != nil {
+			return nil, err
+		}
+		if fields["log"] == nil && fields["media"] == nil && fields["scalar"] == nil && fields["histogram"] == nil {
+			return nil, client.NewProtocolError(res.Method, res.Endpoint, "invalid_summary", "expected experiment summary, got error response", nil)
+		}
+	}
+	return &payload.Summary, nil
+}
+
+// UnmarshalJSON 区分缺失的 step 和合法的 step=0。终端日志的 key 可以省略。
+func (c *ColumnStep) UnmarshalJSON(data []byte) error {
+	var item struct {
+		Key  string `json:"key"`
+		Step *int64 `json:"step"`
+	}
+	if err := json.Unmarshal(data, &item); err != nil {
+		return err
+	}
+	if item.Step == nil || *item.Step < 0 {
+		return fmt.Errorf("invalid experiment summary: expected non-negative step for %q", item.Key)
+	}
+	*c = ColumnStep{Key: item.Key, Step: *item.Step}
+	return nil
 }
 
 // StopExperiment 上报实验终态。
@@ -299,6 +370,20 @@ func (c *Client) UploadColumns(
 		Method:  http.MethodPost,
 		Path:    "/projects/" + pathSegment(username) + "/" + pathSegment(project) + "/series",
 		Body:    map[string]any{"series": columns},
+		Retries: client.NoRetries(),
+	})
+	return err
+}
+
+// UploadLegacyColumns 上报列定义（POST /experiment/{experimentID}/columns）。
+//
+// 只用于历史项目：后端在 Project.version != 0 时会拒绝该请求。
+// 请求体就是列定义数组，后端限制 3000 条以内。
+func (c *Client) UploadLegacyColumns(ctx context.Context, experimentID string, columns []LegacyColumn) error {
+	_, err := c.http.Do(ctx, client.Request{
+		Method:  http.MethodPost,
+		Path:    "/experiment/" + pathSegment(experimentID) + "/columns",
+		Body:    columns,
 		Retries: client.NoRetries(),
 	})
 	return err

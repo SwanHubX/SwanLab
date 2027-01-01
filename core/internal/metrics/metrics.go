@@ -98,9 +98,11 @@ type RunMetrics struct {
 type metric struct {
 	column  *columnv1.ColumnRecord
 	minStep int64
-	steps   *roaring64.Bitmap
-	kind    Kind
-	scalar  *scalarState
+	// 断网恢复期间新接纳的最小 step。普通会话为零，合法 step 不会触发更新。
+	pendingMin int64
+	steps      *roaring64.Bitmap
+	kind       Kind
+	scalar     *scalarState
 }
 
 // scalarState 追踪标量极值；仅有限浮点数参与更新（NaN/Inf 忽略）。
@@ -348,6 +350,9 @@ func (mt *metric) accept(step int64) (bool, error) {
 		return false, nil
 	}
 	mt.steps.Add(uint64(step))
+	if step < mt.pendingMin {
+		mt.pendingMin = step
+	}
 	// 周期性把连续游程压缩为 run 容器，收敛常驻内存
 	if mt.steps.GetCardinality()&optimizeMask == 0 {
 		mt.steps.RunOptimize()

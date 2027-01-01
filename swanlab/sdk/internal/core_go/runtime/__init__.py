@@ -88,7 +88,11 @@ class RuntimeLease:
 
 
 def locate_core_binary() -> Path:
-    """定位 swanlab-core：SWANLAB_CORE_BINARY 优先，其次包内 swanlab/bin。"""
+    """定位并校验 swanlab-core：SWANLAB_CORE_BINARY 优先，其次包内 swanlab/bin。
+
+    若二进制不存在或不可执行（如位于 noexec / 无 +x 权限的 SMB 挂载），
+    抛出 CoreGoError 以便上层回退内置 Python core。
+    """
     override = os.environ.get(CORE_BINARY_ENV, "").strip()
     binary = Path(override).expanduser() if override else _PACKAGED_BINARY
     if not binary.is_file():
@@ -98,7 +102,9 @@ def locate_core_binary() -> Path:
             f"swanlab-core binary not found: {binary}; "
             f"set {CORE_BINARY_ENV} or install a platform wheel that bundles swanlab-core",
         )
-    return binary.resolve()
+    resolved = binary.resolve()
+    validate_core_binary(resolved)
+    return resolved
 
 
 def validate_core_binary(binary: Path) -> None:

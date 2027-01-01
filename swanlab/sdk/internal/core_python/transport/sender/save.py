@@ -26,7 +26,7 @@ from swanlab.sdk.internal.core_python.api.save import (
 from swanlab.sdk.internal.core_python.api.upload import upload_saves
 from swanlab.sdk.internal.core_python.context import CoreContext
 from swanlab.sdk.internal.core_python.pkg.mime import guess_type
-from swanlab.sdk.internal.core_python.utils import ProgressFileWrapper
+from swanlab.sdk.internal.core_python.pkg.stream import ProgressFileWrapper
 from swanlab.sdk.internal.pkg import console, safe
 from swanlab.sdk.internal.pkg.client.session import SessionWithRetry
 from swanlab.sdk.internal.pkg.executor import SafeThreadPoolExecutor

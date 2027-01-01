@@ -2,12 +2,16 @@
 @author: cunyue
 @file: test_finish_hook.py
 @time: 2026/3/14
-@description: 测试 Run._atexit_cleanup / _excepthook / _sigint_handler 的单元行为（均 mock 依赖，不启动真实 Run）
+@description: 测试 Run 退出清理、异常钩子与信号处理器
 """
 
+import asyncio
+import gc
 import signal
 import sys
 import threading
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 from unittest.mock import ANY, MagicMock, patch
 
@@ -84,6 +88,25 @@ class TestAtexitCleanup:
 
 
 class TestFinish:
+    def test_callback_cancellation_still_cleans_hooks_and_run(self):
+        original = sys.excepthook
+
+        class Cancel(swanlab.Callback):
+            @property
+            def name(self):
+                return "cancel"
+
+            def on_run_finished(self, *args, **kwargs):
+                raise asyncio.CancelledError()
+
+        run = swanlab.init(project="cancel", mode="disabled", callbacks=[Cancel()])
+        with pytest.raises(asyncio.CancelledError):
+            run.finish()
+        assert swanlab.run is None
+        assert sys.excepthook is original
+        with swanlab.init(project="retry", mode="disabled") as next_run:
+            assert next_run.alive
+
     @pytest.mark.parametrize("pending", [False, True], ids=["drained", "retained"])
     def test_online_finish_uses_run_with_progress(self, pending):
         run = _make_real_finish_run()
@@ -319,6 +342,8 @@ class TestSigintRegistration:
     def _init_run(self) -> Run:
         """在重 mock 下执行一次真实的 Run.__init__"""
         ctx = MagicMock()
+        ctx.config.settings.integration.webhook.url = None
+        ctx.config.settings.run.config = None
         with (
             patch("swanlab.sdk.internal.run.Components"),
             patch("swanlab.sdk.internal.run.DeliverProbeStartRequest"),
@@ -332,8 +357,38 @@ class TestSigintRegistration:
         """主线程 init：正常注册 SIGINT 与 SIGTERM handler"""
         run = self._init_run()
         assert run._is_main_thread is True
-        assert signal.getsignal(signal.SIGINT) == run._handle_sigint
-        assert signal.getsignal(signal.SIGTERM) == run._handle_sigterm
+        for signum, method in ((signal.SIGINT, "_handle_sigint"), (signal.SIGTERM, "_handle_sigterm")):
+            handler = signal.getsignal(signum)
+            assert callable(handler)
+            with patch.object(run, method) as dispatch:
+                handler(signum, None)
+                dispatch.assert_called_once_with(signum, None)
+
+    @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM])
+    def test_worker_finish_does_not_chain_or_retain_runs(self, signum):
+        calls = []
+
+        def original(sig, frame):
+            calls.append((sig, frame))
+
+        signal.signal(signum, original)
+        refs = []
+        handlers = []
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for _ in range(3):
+                run = swanlab.init(project="worker-finish", mode="disabled")
+                refs.append(weakref.ref(run))
+                handlers.append(signal.getsignal(signum))
+                pool.submit(run.finish).result(timeout=5)
+                del run
+        gc.collect()
+        assert all(ref() is None for ref in refs)
+        assert all(handler is handlers[0] for handler in handlers)
+        handler = signal.getsignal(signum)
+        assert callable(handler)
+        handler(signum, None)
+        assert calls == [(signum, None)]
+        assert signal.getsignal(signum) is original
 
     def test_skip_in_non_main_thread(self):
         """非主线程 init（如 Ray actor）：跳过注册且不抛 ValueError"""

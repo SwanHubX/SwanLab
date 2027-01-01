@@ -421,6 +421,22 @@ func TestAttachImmediatePermanentFailure(t *testing.T) {
 			wantErr: "experiment name invalid",
 		},
 		{
+			name:   "resume must unexpectedly created experiment",
+			resume: api.ResumeMust,
+			setupAPI: func(c *clienttest.Cloud) {
+				c.ServeRun(clienttest.RunSpec{ExpStatus: http.StatusCreated})
+				c.ServeJSON(http.MethodGet, "/api/project/alice/demo/runs/run-1", http.StatusOK, map[string]string{"name": "existing"})
+			},
+			wantErr: "resume=must",
+			wantIs:  ErrResumeCreated,
+			check: func(t *testing.T, c *clienttest.Cloud) {
+				t.Helper()
+				if got := c.CountFor(http.MethodPost, "/api/project/alice/demo/experiment"); got != 1 {
+					t.Fatalf("unexpected creation must not be retried, got %d requests", got)
+				}
+			},
+		},
+		{
 			name:   "resume must missing cloud experiment",
 			resume: api.ResumeMust,
 			setupAPI: func(c *clienttest.Cloud) {

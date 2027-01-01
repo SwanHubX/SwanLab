@@ -93,7 +93,7 @@ func writeCheckpoint(path string, cp Checkpoint, durable bool) error {
 		return fmt.Errorf("store: marshal checkpoint: %w", err)
 	}
 
-	if err = fs.WriteAtomic(path, data, 0o644, durable); err != nil {
+	if err = fs.WriteAtomicBestEffortPerm(path, data, 0o644, durable); err != nil {
 		return fmt.Errorf("store: write checkpoint: %w", err)
 	}
 	return nil

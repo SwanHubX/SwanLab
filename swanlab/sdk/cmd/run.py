@@ -13,25 +13,31 @@ _make_run_cmd 将 Run 上的方法包装为顶层 cmd 函数：
 并同步更新 swanlab/__init__.pyi 中的函数声明。
 """
 
+from functools import wraps
 from typing import Any, Callable
 
 from swanlab.sdk.cmd.guard import with_cmd_lock, with_run
-from swanlab.sdk.internal.run import Run, get_run
+from swanlab.sdk.internal.run import Run, get_active_run, get_run
 
 
 def _make_run_cmd(method_name: str) -> Callable:
     run_method = getattr(Run, method_name)
-    allow_finished = method_name == "finish"
 
-    @with_cmd_lock
-    @with_run(method_name, allow_finished=allow_finished)
+    @wraps(run_method)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
-        return getattr(get_run(), method_name)(*args, **kwargs)
+        # 在同一份引用上检查状态并调用，避免 reinit 期间把旧事件写给新 Run。
+        run = get_active_run(method_name)
+        return getattr(run, method_name)(*args, **kwargs)
 
-    wrapper.__name__ = method_name
-    wrapper.__wrapped__ = run_method  # type: ignore[attr-defined]
-    wrapper.__doc__ = run_method.__doc__
     return wrapper
+
+
+# 生命周期命令仍与 init / reinit 串行执行。
+@wraps(Run.finish)
+@with_cmd_lock
+@with_run("finish", allow_finished=True)
+def finish(*args: Any, **kwargs: Any) -> None:
+    return get_run().finish(*args, **kwargs)
 
 
 # ── 每新增一个公开方法，在此追加一行 ──────────────────────────────────────────
@@ -47,5 +53,4 @@ log_html = _make_run_cmd("log_html")
 log_histogram = _make_run_cmd("log_histogram")
 async_log = _make_run_cmd("async_log")
 define_metric = _make_run_cmd("define_metric")
-finish = _make_run_cmd("finish")
 save = _make_run_cmd("save")

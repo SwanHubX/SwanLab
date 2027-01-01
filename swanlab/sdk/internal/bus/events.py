@@ -7,13 +7,15 @@
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple, Type, Union
+from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Type, Union
 
 from google.protobuf.timestamp_pb2 import Timestamp
 
 from swanlab.proto.swanlab.metric.data.v1.data_pb2 import HistogramRecord, MediaRecord, ScalarRecord
 from swanlab.proto.swanlab.terminal.v1.log_pb2 import LogLevel
-from swanlab.sdk.internal.context.transformer import TransformData
+
+if TYPE_CHECKING:
+    from swanlab.sdk.internal.context.transformer import TransformData
 
 
 @dataclass
@@ -92,4 +94,4 @@ EventPayload = Union[
 ]
 
 # 数据解析返回类型
-ParseResult = Tuple[Optional[Union[MediaRecord, ScalarRecord, HistogramRecord]], Type[TransformData]]
+ParseResult = Tuple[Optional[Union[MediaRecord, ScalarRecord, HistogramRecord]], Type["TransformData"]]

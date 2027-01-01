@@ -405,3 +405,52 @@ func TestRebuildPopulatesOffsetIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestRebuildUsesPreRecoveryHistory(t *testing.T) {
+	items := []SummaryItem{{Key: "loss", Step: 4}}
+	for _, tc := range []struct {
+		name    string
+		before  *recordv1.Record
+		after   *recordv1.Record
+		summary Summary
+	}{
+		{"scalar ahead", scalarDataRecord(1, "loss", 3, 1), scalarDataRecord(2, "loss", 5, 1), Summary{Scalar: items}},
+		{"sparse media", mediaDataRecord(1, "loss", 6), mediaDataRecord(2, "loss", 2), Summary{Media: items}},
+		{"histogram ahead", histogramDataRecord(1, "loss", 3), histogramDataRecord(2, "loss", 5), Summary{Histogram: items}},
+		{"new key", scalarDataRecord(1, "acc", 5, 1), scalarDataRecord(2, "loss", 5, 1), Summary{Scalar: items}},
+		{"log ahead", logDataRecord(1, 3), logDataRecord(2, 5), Summary{Log: []SummaryItem{{Step: 4}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, ends := writeStoreRecords(t, tc.before, tc.after)
+			local, err := Rebuild(path, store.Checkpoint{StoreSeq: 1, Offset: ends[0]})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err = MergeSummary(local, &tc.summary); !errors.Is(err, ErrReplayConflict) {
+				t.Fatalf("online restart accepted unverified history: %v", err)
+			}
+			cloud, err := NewFromSummary(&tc.summary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := local.BeginResume().ApplyResume(local.Metrics, cloud); err == nil {
+				t.Fatal("background attach accepted unverified history")
+			}
+			if _, err := MergeSummary(local, &Summary{}); err != nil {
+				t.Fatalf("empty cloud: %v", err)
+			}
+		})
+	}
+}
+
+func TestRebuildNoPendingRecordsAllowsCloudAdvance(t *testing.T) {
+	path, ends := writeStoreRecords(t, scalarDataRecord(1, "loss", 3, 1))
+	local, err := Rebuild(path, store.Checkpoint{StoreSeq: 1, Offset: ends[0]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := MergeSummary(local, &Summary{Scalar: []SummaryItem{{Key: "loss", Step: 4}}})
+	if err != nil || merged.GlobalStep != 4 {
+		t.Fatalf("ordinary online resume: got %+v, err=%v", merged, err)
+	}
+}

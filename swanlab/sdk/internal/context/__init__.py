@@ -14,7 +14,7 @@ from typing import Generator, Optional
 
 from swanlab.sdk.internal.context.components.probe import create_probe
 from swanlab.sdk.internal.settings import Settings
-from swanlab.sdk.typings.context import CallbacksType
+from swanlab.sdk.protocol.callbacker import CallbacksType
 
 from .components import CallbackManager, CoreBackend, create_callback_manager, create_core
 from .transformer import TransformData, TransformHistogram, TransformMedia
