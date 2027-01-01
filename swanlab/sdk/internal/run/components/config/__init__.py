@@ -87,7 +87,8 @@ class Config(MutableMapping):
     def _set_value(self, key: str, value: Any) -> None:
         """解析并写入单个 key，自动维护 sort 序号。"""
         is_new = key not in self._config
-        self._config[key] = parse(value)
+        # parse() 面向整个 config，会把 None 当作空配置返回 {}；作为值时 None 应原样保留
+        self._config[key] = None if value is None else parse(value)
         if is_new:
             self._sort[key] = self._seq
             self.__dict__["_seq"] = self._seq + 1

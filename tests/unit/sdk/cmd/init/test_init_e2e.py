@@ -1331,6 +1331,20 @@ class TestInitConfigIntegration:
         assert run.config["lr"] == 0.01
         assert run.config["batch_size"] == 32
 
+    def test_none_values_from_init_and_proxy(self):
+        """初始化和代理赋值都应在内存和 config.yaml 中保留 None。"""
+        run = init(mode="offline", config={"checkpoint": None, "model": {"lr": None}})
+        assert global_config["checkpoint"] is None
+        assert run.config["model"]["lr"] is None
+
+        global_config.warmup = None
+        assert run.config["warmup"] is None
+
+        data = yaml.safe_load(run._ctx.config_file.read_text())
+        assert data["checkpoint"]["value"] is None
+        assert data["model"]["value"]["lr"] is None
+        assert data["warmup"]["value"] is None
+
     def test_proxy_points_to_run_config_after_init(self):
         """验证 global_config 在 run 活跃时指向 run.config"""
         run = init(mode="local")
