@@ -65,11 +65,11 @@ def test_metric_counts_are_separate_from_dataset_size_and_page_total(service):
     counts = dict(reported=1, valued=1, correct=1, incorrect=0, failed=0, unjudged=0)
     assert service.bodies("aggregate")[0]["metrics"] == [dict(metric="ok", avgValue=1.0, **counts)]
 
-    with swanlab.eval.Client(**ACCESS) as api:
-        record = api.evaluation(ev.eval_id)
-        assert vars(record.summary()["ok"]) == dict(value=1.0, **counts)
-        assert record.target_samples == 100
-        assert record.samples(metric="ok").total == 1
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    record = api.eval(ev.eval_id)
+    assert vars(record.summary()["ok"]) == dict(value=1.0, **counts)
+    assert record.target_samples == 100
+    assert record.samples(metric="ok").total == 1
 
 
 @pytest.mark.parametrize("width", [1, 3, 100])
@@ -124,10 +124,10 @@ def test_dynamic_metrics_are_registered_once_in_order_before_publication(service
     assert json.loads(first.body) == dict(metrics=["accuracy", "loss"])
     assert json.loads(second.body) == dict(metrics=["f1"])
     assert len(service.requests["status"]) == 1
-    with swanlab.eval.Client(**ACCESS) as api:
-        record = api.evaluation(ev.eval_id)
-        assert record.rule is None and record.metrics == ev.metrics
-        assert record.summary() == ev.summary
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    record = api.eval(ev.eval_id)
+    assert record.rule is None and record.metrics == ev.metrics
+    assert record.summary() == ev.summary
 
 
 @pytest.mark.parametrize("limit, expected", [("default", 1000), (0, 0), (2, 2), (None, 1005)])

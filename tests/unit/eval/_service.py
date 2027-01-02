@@ -13,7 +13,7 @@ import swanlab
 
 HOST = "https://api.example.invalid"
 PROJECT = dict(project="demo", workspace="org")
-ACCESS: dict[str, Any] = dict(**PROJECT, api_key="test-key", host=HOST)
+ACCESS: dict[str, Any] = dict(api_key="test-key", host=HOST)
 DATA = swanlab.Dataset("demo", path=["hf://datasets/demo", "./local"])
 CONFIG = dict(api_host=HOST, api_key="test-key")
 CONNECTION: dict[str, Any] = dict(**PROJECT, settings=CONFIG)
@@ -36,6 +36,7 @@ class Service:
         self.rows = {}
         self.slugs = {}
         self.summaries = defaultdict(dict)
+        self.samples = defaultdict(list)
         self.weights = {}
         self.datasets = {}
         self.lose = set()
@@ -55,7 +56,14 @@ class Service:
             raise requests.Timeout("private")
         if endpoint == "api_key":
             assert req.headers["authorization"] == "test-key"
-            return response(req, {"sid": f"independent-{len(self.requests[endpoint])}"})
+            return response(
+                req,
+                {
+                    "sid": f"independent-{len(self.requests[endpoint])}",
+                    "expiredAt": "2099-01-01T00:00:00.000Z",
+                    "userInfo": {"username": "org"},
+                },
+            )
         assert "authorization" not in req.headers
         assert req.headers["cookie"].startswith("sid=independent-")
         payload = json.loads(req.body) if req.body else {}
@@ -115,7 +123,18 @@ class Service:
                 rows = [row for row in rows if row["datasetCuid"] == query["datasetCuid"][0]]
             if "runId" in query:
                 rows = [row for row in rows if row["runId"] == query["runId"][0]]
-            row = dict(list=rows, total=len(rows), size=20)
+            page, size = int(query["page"][0]), int(query["size"][0])
+            start = (page - 1) * size
+            row = dict(list=rows[start : start + size], total=len(rows), size=size, page=page)
+        elif endpoint == "lineage":
+            row = dict(
+                projectId="project",
+                returnedEvals=len(self.rows),
+                evalsTotal=len(self.rows),
+                truncated=False,
+                nodes=[],
+                edges=[],
+            )
         elif endpoint == "status":
             row = self.rows[url.path.split("/")[-2]]
             if payload.get("ifStatus", row["status"]) == row["status"]:
@@ -125,6 +144,8 @@ class Service:
             cells = payload["samples" if endpoint == "samples" else "metrics"]
             if endpoint == "aggregate":
                 self.summaries[parent.split("/")[-1]].update((item["metric"], item) for item in cells)
+            else:
+                self.samples[parent.split("/")[-1]].extend(cells)
             row = {"accepted": len(cells) - int(self.short)}
         elif "/datasets/" in url.path:
             if endpoint not in self.datasets:
@@ -133,9 +154,18 @@ class Service:
         elif endpoint == "summary":
             row = list(self.summaries[parent.split("/")[-1]].values())
         elif endpoint == "samples":
-            row = dict(evalId=url.path.split("/")[-2], list=self.bodies("samples")[-1]["samples"], size=20, total=1)
+            uid = parent.split("/")[-1]
+            items = self.samples[uid]
+            row = dict(evalId=uid, list=items, size=20, total=len(items))
         elif endpoint == "sample":
-            row = dict(self.bodies("samples")[-1]["samples"][0], evalId=url.path.split("/")[-2])
+            uid = parent.split("/")[-1]
+            query = parse_qs(url.query)
+            cell = next(
+                c
+                for c in self.samples[uid]
+                if c["sampleId"] == query["sampleId"][0] and c["metric"] == query["metric"][0]
+            )
+            row = dict(cell, evalId=uid)
         elif endpoint in self.weights:
             row = self.weights[endpoint]
         elif endpoint in self.rows:

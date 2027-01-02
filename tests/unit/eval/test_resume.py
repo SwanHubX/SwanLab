@@ -10,7 +10,7 @@ import pytest
 import swanlab
 from swanlab.sdk.internal import runtime_client as training
 
-from ._service import ACCESS, CONFIG, CONNECTION, DATA, HOST, OPTIONS, PROJECT, START
+from ._service import ACCESS, CONFIG, CONNECTION, DATA, HOST, OPTIONS, START
 
 
 def test_default_evaluation_id_is_independent_of_training_and_existing_positional_arguments(service, monkeypatch):
@@ -53,8 +53,9 @@ def test_invalid_slug_does_not_start_a_request_or_interrupt_training(service, ru
         assert not ev.log({"ok": True})
     assert ev.error and "private" not in ev.error + "".join(eval_warnings)
     assert not service.requests and run.config == {"lr": 1}
-    with swanlab.eval.Client(**PROJECT) as api, pytest.raises(ValueError):
-        api.evaluation(slug)
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    with pytest.raises(ValueError):
+        api.eval(slug)
     request = training._get_client().request
     assert isinstance(request, Mock)
     request.assert_not_called()
@@ -88,19 +89,19 @@ def test_resume_uses_the_saved_id_for_metrics_samples_status_and_queries(service
         assert service.requests[endpoint][-1].url == f"{HOST}/api/house/eval/{uid}/{endpoint}"
     assert service.requests["status"][-1].url.endswith(f"/evals/{uid}/status")
 
-    with swanlab.eval.Client(**ACCESS) as api:
-        record = api.evaluation(slug)
-        assert service.requests[quote(slug, safe="")][0].url.endswith("/evals/" + quote(slug, safe=""))
-        assert record.eval_id == api.evaluation(uid).eval_id == uid
-        assert record.slug == api.evaluations().items[0].slug == slug
-        assert record.id == f"eval:{uid}" and record.url == ev.url and record.lineage_url == ev.lineage_url
-        assert record.summary() == {**first.summary, **ev.summary}
-        sample = record.sample("b", metric="loss")
-        assert record.samples().items[0].sample_id == sample.sample_id == "b"
-        assert sample.output == "answer"
-        assert not hasattr(sample, "media")
-        for endpoint in ("summary", "samples", "sample"):
-            assert f"/evals/{uid}/{endpoint}" in service.requests[endpoint][-1].url
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    record = api.eval(slug)
+    assert record.eval_id == api.eval(uid).eval_id == uid
+    assert service.requests[quote(slug, safe="")][0].url.endswith("/evals/" + quote(slug, safe=""))
+    assert record.slug == api.evals().items[0].slug == slug
+    assert record.id == f"eval:{uid}" and record.url == ev.url and record.lineage_url == ev.lineage_url
+    assert record.summary() == {**first.summary, **ev.summary}
+    sample = record.sample("b", metric="loss")
+    assert sample.sample_id == "b" and sample in record.samples().items
+    assert sample.output == "answer"
+    assert not hasattr(sample, "media")
+    for endpoint in ("summary", "samples", "sample"):
+        assert f"/evals/{uid}/{endpoint}" in service.requests[endpoint][-1].url
 
 
 @pytest.mark.parametrize("slug", ["a" * 32, "🚀" * 512, ".v1.", "x\x85y"])
@@ -110,10 +111,10 @@ def test_custom_id_is_project_scoped_and_preserved_verbatim(service, slug):
     with swanlab.eval.init(**dict(START, workspace="other"), id=slug) as second:
         assert second.log({"ok": 0})
     assert first.finish() and second.finish() and first.eval_id != second.eval_id
-    with swanlab.eval.Client(**ACCESS) as api:
-        assert api.evaluation(slug).eval_id == first.eval_id
-    with swanlab.eval.Client(**dict(ACCESS, workspace="other")) as api:
-        assert api.evaluation(slug).eval_id == second.eval_id
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    assert api.eval(slug).eval_id == first.eval_id
+    api = swanlab.Api(**ACCESS).project("other/demo")
+    assert api.eval(slug).eval_id == second.eval_id
 
 
 def test_resume_explicit_metrics_allow_only_declared_subset_and_preserve_unreported_history(service):
@@ -128,8 +129,8 @@ def test_resume_explicit_metrics_allow_only_declared_subset_and_preserve_unrepor
         assert empty.status == "RUNNING"
     assert empty.finish() and not empty.summary
     assert len(service.requests["aggregate"]) == 2
-    with swanlab.eval.Client(**ACCESS) as api:
-        assert api.evaluation("val").summary() == {**first.summary, **ev.summary}
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    assert api.eval("val").summary() == {**first.summary, **ev.summary}
 
 
 @pytest.mark.parametrize(
@@ -161,13 +162,13 @@ def test_slug_query_rejects_wrong_identity_and_invalid_internal_id(service):
     with swanlab.eval.init(**START, id="val") as ev:
         assert ev.log({"ok": 1})
     assert ev.finish()
-    with swanlab.eval.Client(**ACCESS) as api:
-        service.rows[ev.eval_id]["slug"] = "other"
-        with pytest.raises(ValueError, match="mismatch"):
-            api.evaluation("val")
-        service.rows[ev.eval_id].update(slug="val", evalId="wrong")
-        with pytest.raises(ValueError, match="Invalid evaluation ID"):
-            api.evaluation("val")
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    service.rows[ev.eval_id]["slug"] = "other"
+    with pytest.raises(ValueError, match="mismatch"):
+        api.eval("val").json()
+    service.rows[ev.eval_id].update(slug="val", evalId="wrong")
+    with pytest.raises(ValueError, match="Invalid evaluation ID"):
+        api.eval("val").json()
 
 
 def test_overlapping_writers_follow_the_registered_union_and_only_publish_their_own_metrics(service):
@@ -181,8 +182,8 @@ def test_overlapping_writers_follow_the_registered_union_and_only_publish_their_
     assert second.metrics == ("ok", "loss", "latency")
     assert first.finish() and second.finish()
     assert list(first.summary) == ["loss"] and list(second.summary) == ["ok", "latency"]
-    with swanlab.eval.Client(**ACCESS) as api:
-        assert api.evaluation("shared").summary() == {**first.summary, **second.summary}
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    assert api.eval("shared").summary() == {**first.summary, **second.summary}
 
 
 def test_late_registration_can_publish_and_a_failed_writer_cannot_reverse_completion(service):
@@ -209,8 +210,8 @@ def test_resume_uses_checkpoint_identity_from_create_response_and_reads_server_m
         assert ev.checkpoint_id == "w" and ev.run_id == "experiment" and ev.step == 1
         assert ev.log({".accuracy": 0.7, "loss/": 0.1})
     assert ev.finish() and not service.requests["w"]
-    with swanlab.eval.Client(**ACCESS) as api:
-        assert api.evaluations().items[0].metrics == api.evaluation("check").metrics == ("ok", ".accuracy", "loss/")
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    assert api.evals().items[0].metrics == api.eval("check").metrics == ("ok", ".accuracy", "loss/")
     service.override["checkpointName"] = "other"
     assert not swanlab.eval.init(**args).finish()
     assert len(service.requests["status"]) == 2

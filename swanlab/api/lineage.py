@@ -2,20 +2,21 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, overload, runtime_checkable
 
-from swanlab.sdk.typings.eval import Coverage, Edge, Neighbors, Node, Page, TrainingPage
+from swanlab.sdk.internal.eval.resources import Checkpoint, Dataset
+from swanlab.sdk.internal.eval.validation import Invalid, check, identifier, integer, paging
 
-from .resources import Checkpoint, Dataset
-from .validation import Invalid, check, identifier, integer, paging
+from .evaluation import Evaluations, _ProjectEntity
+from .typings.evaluation import Coverage, Edge, Neighbors, Node, Page, TrainingPage
 
 if TYPE_CHECKING:
-    from .client import Client
+    from .project import Project
 
 
 @runtime_checkable
 class _ProjectReference(Protocol):
-    def _lineage_key(self, api: Client) -> str: ...
+    def _lineage_key(self, project_url: str, api_host: str) -> str: ...
 
 
 _EDGE_ROLES = dict(
@@ -33,11 +34,11 @@ _EDGE_ROLES = dict(
 class _Index:
     """Build the adjacency list once per snapshot, including auxiliary producers only once."""
 
-    def __init__(self, api: Client, catalog: dict, graph: dict, pages: dict[int, dict]):
+    def __init__(self, project: Project, catalog: dict, graph: dict, pages: dict[int, dict]):
         parts = (graph, *pages.values())
         rows = {row["id"]: row for part in parts for row in part["nodes"]}
         rows.update(catalog)
-        self.nodes = {key: Node(key, row["type"], row, api._focus(key)) for key, row in rows.items()}
+        self.nodes = {key: Node(key, row["type"], row, project._focus(key)) for key, row in rows.items()}
         self.edges: list[Edge] = []
         self.adjacent: dict[str, list[Edge]] = {}
         unique = {edge["id"]: edge for part in parts for edge in part["edges"]}
@@ -49,14 +50,12 @@ class _Index:
                 self.adjacent.setdefault(edge.target.id, []).append(edge)
 
 
-class ProjectLineage:
+class ProjectLineage(_ProjectEntity):
     """A bounded evaluation graph. Fetch training relationships explicitly with load_training()."""
 
-    def __init__(self, api: Client, limit: int):
+    def __init__(self, project: Project, limit: int):
         check(1 <= integer(limit) <= 500, "Lineage limit must be between 1 and 500.")
-        self._api = api
-        self._graph = api._get("lineage", limit=limit)
-        self.project_id = identifier(self._graph["projectId"])
+        super().__init__(project, "lineage", params={"limit": limit})
         self._catalog: dict[str, dict] = {}
         self._pages: dict[int, dict] = {}
         self._index: _Index | None = None
@@ -66,16 +65,25 @@ class ProjectLineage:
         self._initial_checkpoints: dict[str, str] = {}
         self._next_page = 1
 
+    def _validate(self, data: dict) -> None:
+        identifier(data["projectId"])
+        check(isinstance(data["nodes"], list) and isinstance(data["edges"], list), "Invalid lineage graph.")
+
+    @property
+    def project_id(self) -> str:
+        return identifier(self._ensure_data()["projectId"])
+
     @property
     def coverage(self) -> Coverage:
         loaded = len(self._primary_ids)
-        complete = loaded == self._total and not self._graph["truncated"]
-        return Coverage(self._graph["returnedEvals"], self._graph["evalsTotal"], loaded, self._total, complete)
+        graph = self._ensure_data()
+        complete = loaded == self._total and not graph["truncated"]
+        return Coverage(graph["returnedEvals"], graph["evalsTotal"], loaded, self._total, complete)
 
     @property
     def _view(self) -> _Index:
         if self._index is None:
-            self._index = _Index(self._api, self._catalog, self._graph, self._pages)
+            self._index = _Index(self._project, self._catalog, self._ensure_data(), self._pages)
         return self._index
 
     @property
@@ -86,14 +94,25 @@ class ProjectLineage:
     def edges(self) -> list[Edge]:
         return self._view.edges.copy()
 
-    def entities(self, kind, q=None, *, page=1, size=20) -> Page:
+    @overload
+    def entities(
+        self, kind: Literal["eval"], q: str | None = None, *, page: int = 1, size: int = 20
+    ) -> Evaluations: ...
+
+    @overload
+    def entities(
+        self, kind: Literal["dataset", "checkpoint", "run"], q: str | None = None, *, page: int = 1, size: int = 20
+    ) -> Page[Node]: ...
+
+    def entities(self, kind: str, q: str | None = None, *, page: int = 1, size: int = 20) -> Page[Node] | Evaluations:
         if kind == "eval":
-            return self._api.evaluations(q=q, page=page, size=size)
+            return self._project.evals(q=q, page=page, size=size)
         check(kind in ("run", "dataset", "checkpoint"), "Unknown lineage entity type.")
-        data = self._api._get("lineage/entities", type=kind, q=q, **paging(page, size))
+        self._ensure_data()
+        data = self._project._read_resource("lineage/entities", type=kind, q=q, **paging(page, size))
         check(data["projectId"] == self.project_id and data["type"] == kind, "Lineage directory mismatch.")
         check(all(item["type"] == kind for item in data["list"]), "Incorrect directory entry.")
-        items = [Node(item["id"], kind, item, self._api._focus(item["id"])) for item in data["list"]]
+        items = [Node(item["id"], kind, item, self._project._focus(item["id"])) for item in data["list"]]
         self._catalog.update((node.id, node.data) for node in items)
         self._index = None
         return Page(items, data["total"], page, data["size"])
@@ -107,7 +126,9 @@ class ProjectLineage:
 
     def load_training(self, *, page=1, size=20) -> TrainingPage:
         """Fetch one page of training relationships. Auxiliary edges do not count towards coverage."""
-        data = self._api._get("lineage/training", **paging(page, size, any_size=True))
+        query = paging(page, size, any_size=True)
+        self._ensure_data()
+        data = self._project._read_resource("lineage/training", **query)
         total = integer(data["total"])
         check(
             data["projectId"] == self.project_id
@@ -175,16 +196,15 @@ class ProjectLineage:
             owner = obj._owner
             if owner:
                 check(
-                    owner.host in (None, self._api.ctx.host)
+                    owner.host in (None, self._project._api_origin)
                     and owner.project_id == self.project_id
-                    and owner.workspace == self._api.workspace
-                    and owner.project == self._api.project,
+                    and f"{owner.workspace}/{owner.project}" == self._project._path,
                     "Project mismatch.",
                 )
                 node = self._view.nodes.get(key)
                 check(node is None or node.data.get("runId") == owner.run_id, "Checkpoint owner mismatch.")
         elif isinstance(obj, _ProjectReference):
-            key = obj._lineage_key(self._api)
+            key = obj._lineage_key(self._project._resource_url, self._project._api_origin)
         else:
             key = obj if isinstance(obj, str) else obj.id
         matches = [

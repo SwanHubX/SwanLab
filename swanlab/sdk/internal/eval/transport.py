@@ -96,18 +96,11 @@ def resolve_settings(settings: Settings | dict | None, *, host_hint=None, web_hi
 
 
 class Connection:
-    def __init__(self, *, client=None, api_key=None, host=None, web_host=None, expected_host=None):
-        check(client is None or api_key is None, "Choose either client or api_key.")
+    def __init__(self, *, api_key=None, host=None, web_host=None, expected_host=None):
         active = runtime_client._get_client() if runtime_client.exists() else None
         configured = getenv("SWANLAB_API_HOST")
-        if client is None and api_key is None:
-            client = active
-        if isinstance(client, Connection):
-            check(not client.closed, "The supplied evaluation client is closed.")
-            api_key, host_from_client = client._key, client.host
-            web_host = web_host or client.web_host
-            client = client.client
-        elif client is not None:
+        client = active if api_key is None else None
+        if client is not None:
             host_from_client = _host(client)
             key = getattr(client, "api_key", None)
             api_key = key if isinstance(key, str) else None
@@ -136,7 +129,6 @@ class Connection:
         self.host = target
         configured_web = getenv("SWANLAB_WEB_HOST") if not configured or origin(configured) == target else None
         self.web_host = origin(web_host or configured_web or ("https://swanlab.cn" if target == _DEFAULT else target))
-        self._key = api_key
         self.closed = False
         self.client: Any
         self._owned = api_key is not None
@@ -151,7 +143,6 @@ class Connection:
     def close(self):
         if not self.closed:
             self.closed = True
-            self._key = None
             if self._owned:
                 self.client.session.cookies.clear()
                 self.client.session.close()

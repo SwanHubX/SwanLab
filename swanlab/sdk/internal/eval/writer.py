@@ -7,8 +7,9 @@ from typing import Any
 
 from requests import RequestException
 
-from .client import Client, EvaluationRecord
 from .metrics import Aggregate, Score, registered_metrics
+from .records import EvaluationInfo
+from .reporting import ReportingProject
 from .resources import Checkpoint, Dataset
 from .validation import Invalid, check
 
@@ -22,7 +23,7 @@ _SCORE_BOUND = 6 * (64 + 128) + 256
 class Writer:
     """Keep a single batch. A terminal request is never followed by the opposite status."""
 
-    def __init__(self, client: Client, eval_id: str):
+    def __init__(self, client: ReportingProject, eval_id: str):
         self.client = client
         self.eval_id = eval_id
         self.slug: str | None = None
@@ -47,7 +48,7 @@ class Writer:
         run_id: str | None,
         step: int | None,
         checkpoint: Checkpoint | None,
-    ) -> EvaluationRecord:
+    ) -> EvaluationInfo:
         body: dict[str, Any] = {"evalId": self.eval_id, **data._metadata(path_field="datasetPaths")}
         if slug is not None:
             body["slug"] = slug
@@ -69,7 +70,7 @@ class Writer:
         row = self.client.ctx.request("POST", self.client.base + "/evals", payload=body)
         # Only a matching custom ID may resolve to an earlier evaluation. Keep
         # the writer unconfirmed until the response matches the full definition.
-        saved = EvaluationRecord(self.client, row)
+        saved = EvaluationInfo(row)
         resumed = saved.eval_id != self.eval_id
         check(
             saved.status == "RUNNING"

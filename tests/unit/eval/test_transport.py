@@ -9,6 +9,7 @@ import requests
 
 import swanlab
 from swanlab.sdk.internal import runtime_client as training
+from swanlab.sdk.internal.eval.transport import Connection
 
 from ._service import CONNECTION, HOST, OPTIONS, PROJECT, START, response
 
@@ -129,7 +130,7 @@ def test_environment_key_without_host_stays_on_default_origin(monkeypatch, servi
     rejected = swanlab.eval.init(**args)
     assert rejected.error and not rejected.finish()
     with pytest.raises(ValueError, match="environment key"):
-        swanlab.eval.Client(**PROJECT, host=HOST)
+        Connection(host=HOST)
     assert not service.requests["api_key"]
 
     with swanlab.eval.init(**dict(args, settings={"api_host": "https://api.swanlab.cn:443/api"})) as public:
@@ -175,8 +176,8 @@ def test_environment_hosts_accept_the_same_defaults_as_settings(service, monkeyp
     with swanlab.eval.init(**PROJECT, **OPTIONS) as ev:
         assert ev.log({"ok": 1})
     assert ev.finish() and ev.url and ev.url.startswith("https://web.example.invalid/")
-    with swanlab.eval.Client(**PROJECT) as api:
-        assert api.project_id == "project"
+    api = swanlab.Api().project("org/demo")
+    assert api.project_id == "project"
     assert [req.url for req in service.requests["api_key"]] == [HOST + ":8888/api/login/api_key"] * 2
 
 

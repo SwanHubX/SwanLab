@@ -20,8 +20,12 @@ def service(monkeypatch):
     api = Service()
 
     def send(session, request, **kwargs):
-        assert not session.trust_env and kwargs["allow_redirects"] is False
-        assert kwargs["timeout"] <= 2.5
+        if session.trust_env:
+            # The public Api uses the SDK session defaults and must only read after authentication.
+            assert request.method == "GET" or request.url.endswith("/login/api_key")
+        else:
+            assert kwargs["allow_redirects"] is False
+            assert kwargs["timeout"] <= 2.5
         return api.handle(request)
 
     monkeypatch.setattr(requests.Session, "send", send)

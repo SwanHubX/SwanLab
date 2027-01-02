@@ -55,26 +55,31 @@ if first.status == "FINISHED":
 
 ## 按 ID 查询评估和汇总
 
-用 `Client.evaluation()` 传入自定义 ID 或内部 ID，调用返回记录的 `summary()` 获取服务端的各项汇总。只读取结果时可以直接运行下面的代码，无需重新调用 `init`。
+查询使用和实验相同的 `swanlab.Api()`。把工作空间、项目与自定义 ID 或内部 ID 拼成路径，传给 `api.eval()`。同一项目内查询多次时可以先取 `project`，再调用 `project.eval(id)`。两种写法共用登录会话，读取结果无需启动训练或评估。查询和命令行都沿用 `swanlab.Api` 的认证配置。切换私有服务时，请同时设置匹配的 `SWANLAB_API_HOST` 和 `SWANLAB_API_KEY`，也可以成对传入 `Api(host=..., api_key=...)` 或命令行的 `--host` 与 `--api-key`。
 
 ```python
 import os
 import swanlab
 
-with swanlab.eval.Client(
-    workspace=os.environ["SWANLAB_WORKSPACE"],
-    project=os.environ["SWANLAB_PROJ_NAME"],
-) as api:
-    saved = api.evaluation("addition-val")
-    print(saved.status, saved.slug, saved.eval_id)
-    for metric, result in saved.summary().items():
-        print(metric, result.value, result.reported)
-    print(api.evaluation(saved.eval_id).samples(metric="accuracy").total)
+api = swanlab.Api()
+path = f"{os.environ['SWANLAB_WORKSPACE']}/{os.environ['SWANLAB_PROJ_NAME']}"
+saved = api.eval(f"{path}/addition-val")
+print(saved.status, saved.slug, saved.eval_id)
+for metric, result in saved.summary().items():
+    print(metric, result.value, result.reported)
+print(saved.samples(metric="accuracy").total)
+print(saved.sample("q1", metric="accuracy").output)
+
+project = api.project(path)
+for item in project.evals(status="FINISHED", size=20):
+    print(item.eval_id, item.name)
 ```
 
-查找时优先匹配内部 ID。`saved.id` 是血缘图中的节点键 `eval:<内部 ID>`，可用于 `api.lineage().neighbors(saved.id)`。详情链接和明细都使用内部 ID。
+查询优先匹配内部 ID。自定义 ID 原样传入，不用自行编码。详情链接和逐题查询使用内部 ID。`saved.id` 是血缘节点键 `eval:<内部 ID>`，可传给 `project.lineage().neighbors(saved.id)`。
 
-退出 `with swanlab.eval.Client(...) as api:` 只会关闭查询连接，不会调用 `finish()`。`saved.summary()` 读取服务端已有的汇总，不会根据明细临时计算。尚未上报任何汇总时，查询返回空字典 `{}`。服务端使用异步写入时，评估结束后汇总或明细可能稍有延迟，稍后再查询即可。
+`api.evals(path)` 和 `project.evals()` 默认读取第一页，每页 20 项。可设置 `page` 和 `size`，通过 `.total` 和 `.next_page` 查看总数和下一页，或用 `all=True` 从指定页开始迭代所有后续页。可以按 `status`、`rule`、`q` 筛选，再从 `standalone=True`、`run_id` 和 `dataset_cuid` 中选择至多一种范围。
+
+查询对象按需加载。要显式检查请求是否成功，可调用 `saved.wrapper()` 查看 `.ok` 和 `.errmsg`。`saved.summary()` 只读取服务端已有的汇总，尚未上报时返回空字典 `{}`。服务端异步写入时，评估结束后汇总或明细可能稍有延迟，稍后再查询即可。
 
 ## 一百万个结果，只上传五十条明细
 
@@ -148,27 +153,41 @@ weight = swanlab.Checkpoint(id=os.environ["CHECKPOINT_ID"])
 with swanlab.eval.init(dataset=data, checkpoint=weight) as ev:
     ev.log({"accuracy": 1.0}, count=2)
 
-with swanlab.eval.Client(
-    workspace=os.environ["SWANLAB_WORKSPACE"],
-    project=os.environ["SWANLAB_PROJ_NAME"],
-) as api:
-    if ev.eval_id:
-        saved = api.evaluation(ev.eval_id)
-        print(saved.status, saved.summary(), saved.samples(metric="accuracy").total)
-    print(api.dataset(data).paths, api.checkpoint(weight).paths)
-    print(api.evaluations(dataset_cuid=data.id).total)
-    graph = api.lineage(limit=200)
-    batch = graph.load_training()
-    while batch.next_page is not None:
-        batch = graph.load_training(page=batch.next_page)
-    print(graph.coverage)
-    for edge in graph.neighbors(weight, role="produce").items:
-        print(edge.source.name, edge.target.name)
+api = swanlab.Api()
+path = f"{os.environ['SWANLAB_WORKSPACE']}/{os.environ['SWANLAB_PROJ_NAME']}"
+project = api.project(path)
+if ev.eval_id:
+    saved = project.eval(ev.eval_id)
+    print(saved.status, saved.summary(), saved.samples(metric="accuracy").total)
+print(project.dataset(data).paths, project.checkpoint(weight).paths)
+print(project.evals(dataset_cuid=data.id).total)
+graph = project.lineage(limit=200)
+batch = graph.load_training()
+while batch.next_page is not None:
+    batch = graph.load_training(page=batch.next_page)
+print(graph.coverage)
+for edge in graph.neighbors(weight, role="produce").items:
+    print(edge.source.name, edge.target.name)
 ```
 
-`api.evaluations()` 可按 `standalone=True`、`run_id` 或 `dataset_cuid` 三选一筛选。用 `graph.entities("dataset", q="addition")` 或 `graph.entities("checkpoint")` 查找资源。返回的血缘节点没有 `.ref` 属性。要在评估中引用资源，请使用 `api.dataset(dataset_cuid).ref` 或 `api.checkpoint(checkpoint_id).ref`。
+也可直接使用 `api.dataset(f"{path}/{dataset_cuid}")`、`api.checkpoint(f"{path}/{checkpoint_id}")` 和 `api.lineage(path)`。数据集和权重详情的 `.evals()` 分别返回关联评估分页和权重详情中的评估预览。`graph.entities("dataset", q="addition")`、`graph.entities("checkpoint")` 返回血缘节点。要在评估中引用资源，请使用 `project.dataset(dataset_cuid).ref` 或 `project.checkpoint(checkpoint_id).ref`。
 
-`api.lineage()` 先读取近期评估，`load_training` 每页加载 1 至 100 条训练关系，包括训练集到实验、初始权重到实验和实验到产出权重。翻页保持相同的 `size`。遇到关系重叠或初始权重冲突时，SDK 清空已加载的训练关系并抛出异常，请从第一页重新读取。`graph.coverage.complete` 表示评估列表未截断且已读取服务端报告的全部训练关系。跨页请求期间仍可能有其他人修改关系。
+`project.lineage()` 先读取近期评估，`load_training` 每页加载 1 至 100 条训练关系，包括训练集到实验、初始权重到实验和实验到产出权重。翻页保持相同的 `size`。遇到关系重叠或初始权重冲突时，SDK 清空已加载的训练关系并抛出异常，请从第一页重新读取。`graph.coverage.complete` 表示评估列表未截断且已读取服务端报告的全部训练关系。跨页请求期间仍可能有其他人修改关系。
+
+## 使用命令行查询
+
+以下命令使用与 `swanlab api run` 相同的登录和 JSON 输出格式。将工作空间、项目和资源 ID 换成自己的值。各命令支持 `--host`、`--api-key` 和 `--save`，建议通过环境变量提供密钥。
+
+```bash
+swanlab api eval info team/demo/addition-val
+swanlab api eval list team/demo --standalone --status FINISHED -n 1 -s 20
+swanlab api eval summary team/demo/addition-val --save scores.json
+swanlab api eval samples team/demo/addition-val --metric accuracy --judged incorrect
+swanlab api eval sample team/demo/addition-val --sample-id q1 --metric accuracy
+swanlab api dataset info team/demo/DATASET_CUID
+swanlab api checkpoint info team/demo/CHECKPOINT_ID
+swanlab api project lineage team/demo --limit 200
+```
 
 ## 处理失败
 

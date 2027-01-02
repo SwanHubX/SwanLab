@@ -33,27 +33,27 @@ def test_independent_evaluations_and_post_training_replay(service, run, tmp_path
     assert second.log_sample({"ok": False}, sample_id="q") and second.finish()
     assert first.status == "RUNNING" and first.finish()
     assert {c.headers["cookie"] for c in service.requests["status"]} == {"sid=independent-2", "sid=independent-3"}
-    with swanlab.eval.Client(**ACCESS) as reader:
-        assert reader.project_id == "project" and reader.evaluations().total == 2
-        assert first.eval_id
-        with swanlab.eval.init(
-            **CONNECTION,
-            checkpoint=swanlab.Checkpoint(id="w"),
-            dataset=reader.dataset("data").ref,
-            metrics=["ok"],
-            rule="check@v1",
-        ) as replay:
-            assert replay.step == 4 and replay.run_id == "experiment" and replay.eval_id != first.eval_id
-            assert replay.log({"ok": 0.2})
-        assert replay.finish() and replay.eval_id
-        replay_body = service.bodies("evals")[-1]
-        assert replay_body["checkpointId"] == "w" and "runId" not in replay_body and "step" not in replay_body
-        assert not service.requests["w"]
-        saved = reader.evaluation(replay.eval_id)
-        assert saved.status == "FINISHED" and saved.summary()["ok"].value == 0.2
-        assert [item.sample_id for item in reader.evaluation(first.eval_id).samples().items] == ["q"]
-        assert reader.evaluation(first.eval_id).sample("q", metric="ok").output == "7"
-        assert reader.checkpoint(swanlab.Checkpoint(id="w")).paths == ["weights/model.bin"]
+    reader = swanlab.Api(**ACCESS).project("org/demo")
+    assert reader.project_id == "project" and reader.evals().total == 2
+    assert first.eval_id
+    with swanlab.eval.init(
+        **CONNECTION,
+        checkpoint=swanlab.Checkpoint(id="w"),
+        dataset=reader.dataset("data").ref,
+        metrics=["ok"],
+        rule="check@v1",
+    ) as replay:
+        assert replay.step == 4 and replay.run_id == "experiment" and replay.eval_id != first.eval_id
+        assert replay.log({"ok": 0.2})
+    assert replay.finish() and replay.eval_id
+    replay_body = service.bodies("evals")[-1]
+    assert replay_body["checkpointId"] == "w" and "runId" not in replay_body and "step" not in replay_body
+    assert not service.requests["w"]
+    saved = reader.eval(replay.eval_id)
+    assert saved.status == "FINISHED" and saved.summary()["ok"].value == 0.2
+    assert [item.sample_id for item in reader.eval(first.eval_id).samples().items] == ["q"]
+    assert reader.eval(first.eval_id).sample("q", metric="ok").output == "7"
+    assert reader.checkpoint(swanlab.Checkpoint(id="w")).paths == ["weights/model.bin"]
     assert not training.exists() and not swanlab.has_run() and not list(tmp_path.iterdir())
 
 
@@ -121,28 +121,28 @@ def test_path_only_training_pending_or_other_project_does_not_produce_a_binding(
 
 
 def test_dataset_upsert_and_project_queries(service):
-    with swanlab.eval.Client(**ACCESS) as api:
-        with pytest.raises(ApiError) as failure:
-            api.dataset("data")
-        assert failure.value.response.status_code == 404
-        for paths in (DATA.paths, None, []):
-            data = swanlab.Dataset("demo", paths, size=6)
-            with swanlab.eval.init(**dict(START, dataset=data), name="independent") as ev:
-                assert ev.log_sample({"ok": True}, sample_id="1")
-            body = service.bodies("evals")[-1]
-            assert body["datasetName"] == "demo" and body["targetSamples"] == 6
-            assert ("datasetPaths" in body) == (paths is not None)
-            assert ev.finish() and ev.dataset_cuid == "data"
-            saved = api.dataset(ev.dataset_cuid)
-            assert saved.paths == (DATA.paths if paths is None else paths)
-            assert saved.target_samples == 6
-            assert ev.eval_id and api.evaluation(ev.eval_id).name == "independent"
-            assert api.evaluation(ev.eval_id).dataset_paths == saved.paths
-        with swanlab.eval.init(**dict(START, dataset=swanlab.Dataset(id="data"))) as by_id:
-            assert by_id.log({"ok": True})
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    with pytest.raises(ApiError) as failure:
+        api.dataset("data").json()
+    assert failure.value.response.status_code == 404
+    for paths in (DATA.paths, None, []):
+        data = swanlab.Dataset("demo", paths, size=6)
+        with swanlab.eval.init(**dict(START, dataset=data), name="independent") as ev:
+            assert ev.log_sample({"ok": True}, sample_id="1")
         body = service.bodies("evals")[-1]
-        assert body["datasetCuid"] == "data" and "datasetName" not in body and "datasetPaths" not in body
-        assert api.dataset("data").evaluations().total == 4
+        assert body["datasetName"] == "demo" and body["targetSamples"] == 6
+        assert ("datasetPaths" in body) == (paths is not None)
+        assert ev.finish() and ev.dataset_cuid == "data"
+        saved = api.dataset(ev.dataset_cuid)
+        assert saved.paths == (DATA.paths if paths is None else paths)
+        assert saved.target_samples == 6
+        assert ev.eval_id and api.eval(ev.eval_id).name == "independent"
+        assert api.eval(ev.eval_id).dataset_paths == saved.paths
+    with swanlab.eval.init(**dict(START, dataset=swanlab.Dataset(id="data"))) as by_id:
+        assert by_id.log({"ok": True})
+    body = service.bodies("evals")[-1]
+    assert body["datasetCuid"] == "data" and "datasetName" not in body and "datasetPaths" not in body
+    assert api.dataset("data").evals().total == 4
 
 
 def test_registered_checkpoint_detail_timeout_closes_only_the_created_evaluation(service):
@@ -240,16 +240,16 @@ def test_standalone_evaluation_and_run_without_step_are_distinct(service, run):
     assert linked.finish() and linked.run_id == "experiment" and linked.step is None
     assert "step" not in service.bodies("evals")[-1]
 
-    with swanlab.eval.Client(**ACCESS) as api:
-        assert api.evaluations().total == 2
-        selected = api.evaluations(standalone=True)
-        assert selected.total == 1 and selected.items[0].eval_id == standalone.eval_id
-        saved = api.evaluation(standalone.eval_id)
-        assert saved.status == "FINISHED" and saved.run_id is saved.run_name is saved.step is None
-        by_run = api.evaluations(run_id="experiment")
-        assert by_run.total == 1 and by_run.items[0].eval_id == linked.eval_id
-        with pytest.raises(ValueError):
-            api.evaluations(run_id="experiment", standalone=True)
+    api = swanlab.Api(**ACCESS).project("org/demo")
+    assert api.evals().total == 2
+    selected = api.evals(standalone=True)
+    assert selected.total == 1 and selected.items[0].eval_id == standalone.eval_id
+    saved = api.eval(standalone.eval_id)
+    assert saved.status == "FINISHED" and saved.run_id is saved.run_name is saved.step is None
+    by_run = api.evals(run_id="experiment")
+    assert by_run.total == 1 and by_run.items[0].eval_id == linked.eval_id
+    with pytest.raises(ValueError):
+        api.evals(run_id="experiment", standalone=True)
 
 
 @pytest.mark.parametrize("args", [dict(step=0), dict(checkpoint=swanlab.Checkpoint("new", step=0))])

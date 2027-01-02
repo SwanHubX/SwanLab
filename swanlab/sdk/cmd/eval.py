@@ -5,10 +5,10 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
-from swanlab.sdk.internal.eval.client import Client
 from swanlab.sdk.internal.eval.diagnostics import safe_cleanup
 from swanlab.sdk.internal.eval.evaluation import Evaluation
 from swanlab.sdk.internal.eval.metrics import metric_names
+from swanlab.sdk.internal.eval.reporting import ReportingProject
 from swanlab.sdk.internal.eval.resources import Checkpoint, Dataset
 from swanlab.sdk.internal.eval.source import TrainingSource
 from swanlab.sdk.internal.eval.transport import resolve_settings
@@ -98,7 +98,9 @@ def init(
             raise
     else:
         owner, run_id, step = _source(run, checkpoint, step)
-        api = Client(workspace=workspace, project=project, _expected_host=owner.host if owner else None, **options)
+        api = ReportingProject(
+            workspace=workspace, project=project, _expected_host=owner.host if owner else None, **options
+        )
     return Evaluation._start(
         api,
         owner=owner,

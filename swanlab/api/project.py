@@ -5,12 +5,19 @@
 @description: Project 实体类 — 单个项目的查询与操作
 """
 
-from typing import Any, Dict, Iterator, List, Optional, cast
+from functools import cached_property
+from typing import Any, Dict, Iterator, List, Optional, Union, cast
+from urllib.parse import urlencode
 
 from swanlab.api.base import ApiClientContext, BaseEntity
-from swanlab.api.helper import get_properties
+from swanlab.api.evaluation import EvaluationRecord, Evaluations, ProjectCheckpoint, ProjectDataset
+from swanlab.api.helper import get_properties, validate_api_path
+from swanlab.api.lineage import ProjectLineage
 from swanlab.api.typings.common import PaginatedQuery
 from swanlab.api.typings.project import ApiProjectCountType, ApiProjectLabelType, ApiProjectType
+from swanlab.sdk.internal.eval.resources import Checkpoint, Dataset
+from swanlab.sdk.internal.eval.transport import origin
+from swanlab.sdk.internal.eval.validation import check, identifier, segment
 from swanlab.sdk.internal.pkg import console
 
 
@@ -77,6 +84,82 @@ class Project(BaseEntity):
     @property
     def count(self) -> ApiProjectCountType:
         return cast(ApiProjectCountType, self._ensure_data().get("_count", {}))
+
+    @cached_property
+    def _resource_path(self) -> str:
+        validate_api_path(self._path, segments=2, label="project")
+        return "/".join(segment(name) for name in self._path.split("/"))
+
+    @cached_property
+    def _resource_url(self) -> str:
+        return f"{origin(self._ctx.web_host)}/@{self._resource_path}"
+
+    @cached_property
+    def _api_origin(self) -> str:
+        return origin(self._ctx.api_host)
+
+    def _focus(self, node: str) -> str:
+        return self._resource_url + "/lineage?" + urlencode({"focus": node})
+
+    def _read_resource(self, suffix: str, **query) -> Any:
+        params = {k: v for k, v in query.items() if v is not None}
+        return self._ctx.client.get(
+            f"/projects/{self._resource_path}/{suffix}", params=params or None, log_error=False
+        ).data
+
+    def eval(self, eval_id: str) -> EvaluationRecord:
+        """Find an evaluation by its internal ID or project-scoped slug."""
+        return EvaluationRecord(self, eval_id)
+
+    def evals(
+        self,
+        *,
+        run_id: Optional[str] = None,
+        standalone: bool = False,
+        dataset_cuid: Optional[str] = None,
+        status: Optional[str] = None,
+        rule: Optional[str] = None,
+        q: Optional[str] = None,
+        page: int = 1,
+        size: int = 20,
+        all: bool = False,
+    ) -> Evaluations:
+        """Select a page or iterate all matching evaluations in this project."""
+        check(
+            isinstance(standalone, bool) and sum((standalone, run_id is not None, dataset_cuid is not None)) <= 1,
+            "Choose one of run_id, standalone or dataset_cuid.",
+        )
+        check(isinstance(all, bool), "all must be a boolean.")
+        filters = {
+            "scope": "run" if run_id is not None else "dataset" if dataset_cuid is not None else "project",
+            "datasetCuid": identifier(dataset_cuid) if dataset_cuid is not None else None,
+            "runId": identifier(run_id) if run_id is not None else None,
+            "standalone": "true" if standalone else None,
+            "status": status,
+            "scoringRuleRef": rule,
+            "q": q,
+        }
+        return Evaluations(
+            self, page=page, size=size, all=all, filters={k: v for k, v in filters.items() if v is not None}
+        )
+
+    def dataset(self, dataset_cuid: Union[str, Dataset]) -> ProjectDataset:
+        """Get a dataset by CUID or an ID-bearing dataset declaration."""
+        key = dataset_cuid.id if isinstance(dataset_cuid, Dataset) else dataset_cuid
+        if not key:
+            raise ValueError("Provide a registered dataset ID.")
+        return ProjectDataset(self, key)
+
+    def checkpoint(self, checkpoint_id: Union[str, Checkpoint]) -> ProjectCheckpoint:
+        """Get a checkpoint by ID or an ID-bearing checkpoint declaration."""
+        key = checkpoint_id.id if isinstance(checkpoint_id, Checkpoint) else checkpoint_id
+        if not key:
+            raise ValueError("Provide a registered checkpoint ID.")
+        return ProjectCheckpoint(self, key)
+
+    def lineage(self, *, limit: int = 200) -> ProjectLineage:
+        """Read recent evaluations. Use load_training() to add training relationships."""
+        return ProjectLineage(self, limit)
 
     def runs(
         self,

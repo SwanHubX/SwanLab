@@ -7,7 +7,7 @@ from urllib.parse import quote
 from swanlab.sdk.internal import runtime_client
 from swanlab.sdk.typings.eval import RunInfo
 
-from .client import Client
+from .reporting import ReportingProject
 from .transport import origin, training_host
 from .validation import Invalid, check, eval_slug, identifier, label
 
@@ -66,16 +66,16 @@ class TrainingSource:
             )
             self.known = cached
 
-    def connect(self, **options) -> Client:
+    def connect(self, **options) -> ReportingProject:
         # A finished or background-attached run can have no active Python client.
         # Keep its key paired with the original host. RunInfo never holds credentials.
         if not runtime_client.exists() and not options.get("api_key") and self.host:
             if not options.get("host"):
                 options.update(host=self.host, web_host=self.web_host)
             options["api_key"] = getattr(self._settings, "api_key", None)
-        return Client(workspace=self.workspace, project=self.project, _expected_host=self.host, **options)
+        return ReportingProject(workspace=self.workspace, project=self.project, _expected_host=self.host, **options)
 
-    def resolve(self, api: Client) -> RunInfo:
+    def resolve(self, api: ReportingProject) -> RunInfo:
         if self.known:
             return self.known
         row = api.ctx.request("GET", f"/project/{api.path}/runs/{quote(self._ref, safe='')}")

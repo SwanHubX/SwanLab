@@ -10,9 +10,9 @@ from uuid import uuid4
 from swanlab.sdk.internal.pkg import fork
 from swanlab.sdk.typings.eval import RunInfo
 
-from .client import Client
 from .diagnostics import safe_cleanup, warn
 from .metrics import Aggregate, Metric, Score, metric_names, text
+from .reporting import ReportingProject
 from .validation import Invalid, check, sample_key
 from .writer import Writer
 
@@ -62,6 +62,7 @@ class Evaluation:
         self.summary: dict[str, Aggregate] = {}
         self._pid = fork.current_pid()
         self._lock = RLock()
+        self._api_host: str | None = None
         self._writer: Writer | None = None
         self._dynamic = False
         self._resumed = False
@@ -78,7 +79,7 @@ class Evaluation:
     @classmethod
     def _start(
         cls,
-        api: Client,
+        api: ReportingProject,
         *,
         owner: RunInfo | None,
         limit: int | None,
@@ -90,6 +91,7 @@ class Evaluation:
         ev._max_samples = limit
         ev._dynamic = metrics is None
         try:
+            ev._api_host = api.ctx.host
             candidate = uuid4().hex
             ev._writer = Writer(api, candidate)
             check(not owner or api.project_id == owner.project_id, "Training project identity mismatch.")
@@ -102,7 +104,8 @@ class Evaluation:
             saved = ev._writer.create(metrics=metrics or (), slug=slug, **fields)
             if slug is not None:
                 ev.eval_id, ev.slug = saved.eval_id, saved.slug
-                ev.url, ev.lineage_url = saved.url, saved.lineage_url
+                ev.url = f"{api.url}/evals/{saved.eval_id}"
+                ev.lineage_url = api._focus(f"eval:{saved.eval_id}")
                 ev._resumed = saved.eval_id != candidate
                 ev._metrics = {key: Metric() for key in saved.metrics if metrics is None or key in metrics}
             ev.name = saved.name
@@ -123,8 +126,11 @@ class Evaluation:
         """The custom evaluation ID if supplied, otherwise the internal evaluation ID."""
         return self.slug or self.eval_id
 
-    def _lineage_key(self, api: Client) -> str:
-        check(self.eval_id and self.url == f"{api.url}/evals/{self.eval_id}", "Project mismatch.")
+    def _lineage_key(self, project_url: str, api_host: str) -> str:
+        check(
+            self.eval_id and self._api_host in (None, api_host) and self.url == f"{project_url}/evals/{self.eval_id}",
+            "Project mismatch.",
+        )
         return f"eval:{self.eval_id}"
 
     @property

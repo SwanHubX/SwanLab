@@ -89,3 +89,14 @@ def create_project(name: str, visibility: str, description: str, workspace: str,
     if project is None:
         return ApiResponseType(ok=False, errmsg="Failed to create project")
     return project.wrapper()
+
+
+@project_cli.command("lineage")
+@click.argument("path")
+@click.option(
+    "--limit", type=click.IntRange(1, 500), default=200, show_default=True, help="Recent evaluations to include."
+)
+@api_command
+def get_lineage(path: str, limit: int, api: Api) -> ApiResponseType:
+    """Get the evaluation lineage graph for workspace/project."""
+    return api.lineage(path, limit=limit).wrapper()
