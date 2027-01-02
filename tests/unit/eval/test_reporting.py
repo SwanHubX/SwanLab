@@ -31,6 +31,20 @@ def test_log_overwrites_are_independent_of_batch_boundaries(service, explicit_fl
     assert service.bodies("aggregate")[0]["metrics"] == [{"metric": "ok", "avgValue": 1.0, "reported": 1_000_000}]
 
 
+def test_metric_counts_are_separate_from_dataset_size_and_page_total(service):
+    with swanlab.eval.init(**CONNECTION, dataset=swanlab.Dataset("demo", size=100)) as ev:
+        assert ev.log_sample({"ok": True}, sample_id="first")
+    assert ev.finish() and ev.eval_id
+    counts = dict(reported=1, valued=1, correct=1, incorrect=0, failed=0, unjudged=0)
+    assert service.bodies("aggregate")[0]["metrics"] == [dict(metric="ok", avgValue=1.0, **counts)]
+
+    with swanlab.eval.Client(**ACCESS) as api:
+        record = api.evaluation(ev.eval_id)
+        assert vars(record.summary()["ok"]) == dict(value=1.0, **counts)
+        assert record.target_samples == 100
+        assert record.samples(metric="ok").total == 1
+
+
 @pytest.mark.parametrize("width", [1, 3, 100])
 def test_bound_batches(service, width):
     scores = {f"m{i}": 1 for i in range(width)}

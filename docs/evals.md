@@ -101,6 +101,7 @@ if ev.status == "FINISHED":
 - 省略 `metrics` 时，按指标在 `ev.log` 和 `ev.log_sample` 中首次出现的顺序登记，首项为主指标，最多 100 项。也可传 `metrics=["accuracy", "loss"]` 限定指标和顺序。每次可提交其中一部分。可选的 `rule="exact@v1"` 用于标识评分规则，未指定时仅并排查看结果。
 - 数值用于求均值，布尔值还记录答对或答错。可用 `swanlab.eval.Score(0.8, reason="部分命中")` 加入说明，或用 `swanlab.eval.Score(None, judged="failed")` 标记评分失败。每个指标至少需一个有效数值或显式汇总。
 - `ev.log` 逐指标覆盖自动均值，重复调用保留最后一次有效值。可选的 `count` 表示实际评估数量，省略时不猜测。也可用 `swanlab.eval.Aggregate(0.95, reported=1_000_000)` 为不同指标分别指定计数。
+- 每项汇总可包含已评估数 `reported`、有分数的样本数 `valued`、正确数 `correct`、错误数 `incorrect`、评分失败数 `failed` 和未判定数 `unjudged`。数据集大小由 `Dataset` 的 `size` 参数声明，`saved.samples(metric="accuracy").total` 只统计该指标已上传的明细条数。
 - `ev.log_sample` 每次接收一条样本，SDK 自动分批发送，每批最多 100 个样本与指标组合，约 512 KiB。`flush=True` 立即发送待发明细。可用 `media={"output": ["example.png"]}` 显式上传附件，支持 `input`、`output`、`reason` 三个位置。达到明细上限后不再读取附件。
 - 正常退出 `with` 或调用 `finish()` 时，SDK 发送剩余明细和最终汇总，然后确认完成状态。重复调用只返回原来的结果。
 

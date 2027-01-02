@@ -56,7 +56,6 @@ class Aggregate:
     value: float
     reported: int | None = None
     valued: int | None = None
-    total: int | None = None
     correct: int | None = None
     incorrect: int | None = None
     failed: int | None = None
@@ -153,6 +152,5 @@ class Metric:
             self._sum / (self._denominator * self.count),
             reported=sum(self.counts.values()),
             valued=self.count,
-            total=self.count,
             **self.counts,
         )
