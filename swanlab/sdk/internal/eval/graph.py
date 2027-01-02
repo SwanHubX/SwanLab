@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from swanlab.sdk.typings.eval import Coverage, Edge, Neighbors, Node, Page, TrainingPage
 
@@ -11,6 +11,12 @@ from .validation import Invalid, check, identifier, integer, paging
 
 if TYPE_CHECKING:
     from .client import Client
+
+
+@runtime_checkable
+class _ProjectReference(Protocol):
+    def _lineage_key(self, api: Client) -> str: ...
+
 
 _EDGE_ROLES = dict(
     dataset_run="train",
@@ -159,16 +165,8 @@ class ProjectLineage:
         )
 
     def neighbors(self, obj, *, direction="both", role=None) -> Neighbors:
-        from .client import EvaluationRecord, ProjectCheckpoint, ProjectDataset
-        from .evaluation import Evaluation
-
         check(direction in ("in", "out", "both"), "Invalid direction.")
-        if isinstance(obj, (ProjectDataset, ProjectCheckpoint, EvaluationRecord)):
-            check(obj._api.url == self._api.url and obj._api.ctx.host == self._api.ctx.host, "Project mismatch.")
-        if isinstance(obj, Evaluation):
-            check(obj.eval_id and obj.url == f"{self._api.url}/evals/{obj.eval_id}", "Project mismatch.")
-            key = f"eval:{obj.eval_id}"
-        elif isinstance(obj, Dataset):
+        if isinstance(obj, Dataset):
             check(obj.id and not obj.error, "Provide a registered dataset ID.")
             key = f"dataset:{obj.id}"
         elif isinstance(obj, Checkpoint):
@@ -185,6 +183,8 @@ class ProjectLineage:
                 )
                 node = self._view.nodes.get(key)
                 check(node is None or node.data.get("runId") == owner.run_id, "Checkpoint owner mismatch.")
+        elif isinstance(obj, _ProjectReference):
+            key = obj._lineage_key(self._api)
         else:
             key = obj if isinstance(obj, str) else obj.id
         matches = [

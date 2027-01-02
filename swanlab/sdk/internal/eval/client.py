@@ -132,7 +132,16 @@ class Client:
         return ProjectLineage(self, limit)
 
 
-class EvaluationRecord:
+class _ProjectRecord:
+    _api: Client
+    id: str
+
+    def _lineage_key(self, api: Client) -> str:
+        check(self._api.url == api.url and self._api.ctx.host == api.ctx.host, "Project mismatch.")
+        return self.id
+
+
+class EvaluationRecord(_ProjectRecord):
     """An existing evaluation. id is the lineage node key, slug the optional custom ID."""
 
     def __init__(self, api: Client, row: dict):
@@ -177,7 +186,7 @@ class EvaluationRecord:
         return Sample.parse(row)
 
 
-class ProjectCheckpoint:
+class ProjectCheckpoint(_ProjectRecord):
     def __init__(self, api: Client, row: dict):
         self._api, self._row = api, row
         self.checkpoint_id = identifier(row["checkpointId"])
@@ -202,7 +211,7 @@ class ProjectCheckpoint:
         return Page(items, self._row["evalsTotal"], 1, 50)
 
 
-class ProjectDataset:
+class ProjectDataset(_ProjectRecord):
     def __init__(self, api: Client, row: dict):
         self._api = api
         self.dataset_cuid = identifier(row["datasetCuid"])

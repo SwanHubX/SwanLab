@@ -124,6 +124,10 @@ class Evaluation:
         """The custom evaluation ID if supplied, otherwise the internal evaluation ID."""
         return self.slug or self.eval_id
 
+    def _lineage_key(self, api: Client) -> str:
+        check(self.eval_id and self.url == f"{api.url}/evals/{self.eval_id}", "Project mismatch.")
+        return f"eval:{self.eval_id}"
+
     @property
     def metrics(self) -> tuple[str, ...]:
         return tuple(self._metrics)

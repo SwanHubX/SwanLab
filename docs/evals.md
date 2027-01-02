@@ -4,6 +4,8 @@
 
 ## 独立评估
 
+评估通过独立的 HTTP 接口上报，无需启动训练，也不经过 Python 或 Go 训练后端。只有显式关联训练时，SDK 才会解析对应的训练身份。
+
 用 `ev.log(data, count=None)` 记录已经算好的汇总指标，用 `ev.log_sample(data, *, sample_id, output=None, media=None, flush=False)` 记录一条样本。两者可以单独使用，也可以一起使用。
 
 下面记录两题，一题答对，准确率是 0.5。即使当前进程在训练，省略 `run` 和 `checkpoint` 时，这次评估只关联项目和数据集。
@@ -126,7 +128,7 @@ with swanlab.init(project=os.environ["SWANLAB_PROJ_NAME"], mode="online") as run
 
 - 同一项目按名称复用数据集。同一实验按步数和名称复用权重，同一步可登记多份不同名称的权重。新建评估或调用 `swanlab.link` 时，显式提供的路径和数据集大小会覆盖已有值，省略则保留，`path=[]` 清空路径。按自定义 ID 续跑时只复用已有数据集和权重，不更新路径、大小等元数据。历史关联展示最新元数据。
 - `swanlab.link` 可分次调用，保留 `run.config`。后续实验可用 `inputs=[swanlab.Checkpoint(id=已有权重ID)]` 登记来自同一项目其他实验的初始权重。一次关联多个资源时，部分资源可能已成功，失败后可用相同参数重试。
-- 只关联实验时传 `run=run`，有明确步数时再传 `step`。也可传 `run="实验CUID"` 引用已结束实验。内置 Python Core 在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 获取服务端 CUID。显示用的 `run.id` 与它不同。
+- 只关联实验时传 `run=run`，有明确步数时再传 `step`。也可传 `run="实验CUID"` 引用已结束实验。Go Core 和 Python Core 在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 获取服务端 CUID。显示用的 `run.id` 可能与它不同。只提供实验路径的后端需要首次联网查询，SDK 会为这次 Run 保留已确认的 CUID。后台接入尚未完成时，请等 `run.path` 可用后再关联。
 - 新权重需要产出实验和步数。引用已登记权重时可省略实验和步数，服务端会补齐来源，显式传入的来源必须一致。
 
 ## 按 ID 复评并回查

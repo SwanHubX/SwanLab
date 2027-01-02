@@ -10,7 +10,7 @@ import pytest
 
 import swanlab
 from swanlab import sdk
-from swanlab.sdk.internal.core_python import client as training
+from swanlab.sdk.internal import runtime_client as training
 
 
 def edge(kind, source, target):

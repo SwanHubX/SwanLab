@@ -1,45 +1,14 @@
-"""Project metadata and a read-only adapter to the training core."""
+"""Project dataset and checkpoint metadata."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Any
 
-from swanlab.sdk.internal.core_python import client as training
 from swanlab.sdk.typings.eval import Paths, RunInfo
 
 from .diagnostics import declaration
-from .transport import origin
 from .validation import Invalid, check, identifier, integer, label, parse_paths
-
-
-def run_info(run) -> RunInfo:
-    """Return the bound experiment CUID, distinct from the user-assigned run.id."""
-    # Isolate the Python Core adapter here. Other cores may not expose an experiment CUID.
-    context = getattr(getattr(run, "_core", None), "_run_ctx", None)
-    settings = getattr(getattr(getattr(run, "_ctx", None), "config", None), "settings", None)
-    if context is None:
-        workspace, project = getattr(run, "workspace", None), getattr(run, "project", None)
-        project_id, run_id = getattr(run, "project_id", None), getattr(run, "experiment_id", None)
-    else:
-        check(getattr(run, "mode", None) == "online", "An online training run is required.")
-        workspace, project = context.username, context.project
-        project_id, run_id = context.project_id, context.experiment_id
-    if not workspace or not project or not project_id or not run_id:
-        raise Invalid("No server identity. Supply an existing experiment CUID.")
-    active = training._default_client
-    host = (
-        getattr(settings, "api_host", None) or getattr(active, "base_url", None) or getattr(active, "_base_url", None)
-    )
-    web = getattr(settings, "web_host", None)
-    return RunInfo(
-        label(workspace),
-        label(project),
-        identifier(project_id),
-        identifier(run_id),
-        origin(host) if host else None,
-        origin(web) if web else None,
-    )
 
 
 @dataclass(frozen=True, init=False)

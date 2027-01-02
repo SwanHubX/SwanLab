@@ -17,7 +17,7 @@ import requests
 
 import swanlab
 from swanlab.exceptions import ApiError
-from swanlab.sdk.internal.core_python import client as training
+from swanlab.sdk.internal import runtime_client as training
 from swanlab.sdk.internal.pkg import console, fork
 
 HOST = "https://api.example.invalid"
@@ -51,6 +51,7 @@ class Service:
         self.offline = set()
         self.short = False
         self.override = {}
+        self.run_override = {}
 
     def bodies(self, name):
         return [json.loads(req.body) for req in self.requests[name] if req.body is not None]
@@ -73,6 +74,8 @@ class Service:
         code = 200
         if endpoint == "demo":
             row = {"cuid": "project"}
+        elif parent.endswith("/runs") and req.method == "GET":
+            row = {"cuid": "experiment", "slug": unquote(endpoint), **self.run_override}
         elif endpoint == "lineage" and req.method == "PATCH":
             assert url.path == "/api/projects/org/demo/runs/experiment/lineage"
             assert payload.pop("action") == "registerCheckpoint"
@@ -244,6 +247,69 @@ def test_default_evaluation_id_is_independent_of_training_and_existing_positiona
     assert "slug" not in service.bodies("evals")[0]
 
 
+def path_run(path="/@org/demo/训练 + 1"):
+    settings = swanlab.Settings.model_validate({**CONFIG, "project": {"workspace": "org", "name": "demo"}})
+    return SimpleNamespace(
+        mode="online", id="display", path=path, _ctx=SimpleNamespace(config=SimpleNamespace(settings=settings))
+    )
+
+
+@pytest.mark.parametrize("prefix", ["/@", "/", ""])
+def test_path_only_training_resolves_custom_id_in_the_bound_project_and_host(service, prefix):
+    run = path_run(prefix + "org/demo/训练 + 1")
+    weight = swanlab.Checkpoint("model", 2)
+    assert swanlab.link(run, outputs=[weight])
+    assert weight.run_id == "experiment" and not training.exists()
+    # A new run can take the same slug after deletion. Only the new instance may use its CUID.
+    service.run_override["cuid"] = "replacement"
+    run.alive = False
+    with swanlab.eval.init(run=run, dataset=DATA, id="val") as ev:
+        assert ev.log({"ok": True})
+    assert ev.finish() and ev.run_id == service.bodies("evals")[0]["runId"] == "experiment"
+    encoded = quote("训练 + 1", safe="")
+    assert service.requests[encoded][0].url == f"{HOST}/api/project/org/demo/runs/{encoded}"
+    assert not training.exists() and "test-key" not in repr(swanlab.eval.run_info(run))
+    assert len(service.requests[encoded]) == 1
+    assert swanlab.eval.run_info(path_run()).run_id == "replacement"
+
+
+@pytest.mark.parametrize(
+    "options", [{"mode": "offline"}, {"step": -1}, {"project": "other"}, {"settings": {"api_host": "elsewhere"}}]
+)
+def test_disabled_or_mismatched_path_lookup_does_not_contact_training(service, options):
+    ev = swanlab.eval.init(run=path_run(), dataset=DATA, **options)
+    assert ev.error and not ev.finish() and not service.requests
+
+
+def test_path_only_training_must_be_bound_and_resolve_the_requested_identity(service):
+    run = path_run()
+    assert not swanlab.link(run, inputs=[swanlab.Checkpoint("unregistered", 1)]) and not service.requests
+    run.mode = "offline"
+    assert not swanlab.eval.init(run=run, dataset=DATA).finish() and not service.requests
+    run.mode = "online"
+    run.path = None
+    assert not swanlab.eval.init(run=run, dataset=DATA).finish() and not service.requests
+    service.run_override = {"slug": "other", "cuid": "training"}
+    assert not swanlab.eval.init(run=path_run("/org/demo/training"), dataset=DATA).finish()
+    assert not service.requests["evals"] and not service.requests["status"]
+
+
+def test_path_only_training_pending_or_other_project_does_not_produce_a_binding(service):
+    class Pending:
+        mode = "online"
+
+        @property
+        def path(self):
+            raise ValueError("sensitive details")
+
+    with pytest.raises(ValueError, match="not bound") as error:
+        swanlab.eval.run_info(Pending())
+    assert "sensitive" not in str(error.value) and not service.requests
+    service.run_override["projectId"] = "other"
+    rejected = swanlab.eval.init(run=path_run(), dataset=DATA)
+    assert rejected.error and not service.requests["evals"] and not service.requests["status"]
+
+
 def test_lost_create_responses_only_expose_the_candidate_if_it_is_the_actual_lookup_key(service):
     service.offline.add("evals")
     failed = swanlab.eval.init(**START)
@@ -278,8 +344,9 @@ def test_invalid_slug_does_not_start_a_request_or_interrupt_training(service, ru
     assert not service.requests and run.config == {"lr": 1}
     with swanlab.eval.Client(**PROJECT) as api, pytest.raises(ValueError):
         api.evaluation(slug)
-    assert training._default_client is not None and isinstance(training._default_client.request, Mock)
-    training._default_client.request.assert_not_called()
+    request = training._get_client().request
+    assert isinstance(request, Mock)
+    request.assert_not_called()
 
 
 def test_resume_uses_the_saved_id_for_metrics_samples_media_status_and_queries(service):

@@ -6,9 +6,11 @@ import re
 from typing import Sequence
 
 from swanlab.sdk.internal.eval.client import Client
+from swanlab.sdk.internal.eval.diagnostics import safe_cleanup
 from swanlab.sdk.internal.eval.evaluation import Evaluation
 from swanlab.sdk.internal.eval.metrics import metric_names
-from swanlab.sdk.internal.eval.resources import Checkpoint, Dataset, run_info
+from swanlab.sdk.internal.eval.resources import Checkpoint, Dataset
+from swanlab.sdk.internal.eval.source import TrainingSource
 from swanlab.sdk.internal.eval.transport import resolve_settings
 from swanlab.sdk.internal.eval.validation import Invalid, check, eval_slug, identifier, integer, label
 from swanlab.sdk.internal.settings import Settings
@@ -17,25 +19,24 @@ from swanlab.sdk.typings.eval import RunInfo
 from .guard import on_command_error
 
 
-def _source(run, checkpoint: Checkpoint | None, step: int | None) -> tuple[RunInfo | None, str | None, int | None]:
+def _source(
+    run: RunInfo | str | None, checkpoint: Checkpoint | None, step: int | None
+) -> tuple[RunInfo | None, str | None, int | None]:
     owner = checkpoint._owner if checkpoint else None
     run_id = None
     if isinstance(run, str):
         run_id = run
     elif run is not None:
-        info = run_info(run)
         check(
-            not owner or (owner.project_id, owner.run_id, owner.host) == (info.project_id, info.run_id, info.host),
+            not owner or (owner.project_id, owner.run_id, owner.host) == (run.project_id, run.run_id, run.host),
             "Checkpoint belongs to another training run.",
         )
-        owner = info
+        owner = run
     if owner:
         check(run_id is None or run_id == owner.run_id, "Checkpoint belongs to another training run.")
         run_id = owner.run_id
     run_id = identifier(run_id) if run_id is not None else None
-    step = integer(step) if step is not None else checkpoint.step if checkpoint else None
     check(step is None or run_id or checkpoint, "A step requires a run or a checkpoint.")
-    check(checkpoint is None or checkpoint.step in (None, step), "Checkpoint step mismatch.")
     check(checkpoint is None or checkpoint.id or run_id, "A new checkpoint requires its producing run.")
 
     return owner, run_id, step
@@ -65,17 +66,21 @@ def init(
     if not isinstance(dataset, Dataset) or dataset.error:
         raise Invalid("Expected a valid Dataset.")
     check(checkpoint is None or isinstance(checkpoint, Checkpoint) and not checkpoint.error, "Invalid checkpoint.")
+    step = integer(step) if step is not None else checkpoint.step if checkpoint else None
+    check(checkpoint is None or checkpoint.step in (None, step), "Checkpoint step mismatch.")
     if name is not None:
         label(name)
     if rule is not None:
         check(re.fullmatch(r"[^@\s]+@[^@\s]+", label(rule)) and len(rule.encode()) <= 128, "Use rule='name@version'.")
     names = metric_names(metrics) if metrics is not None else None
-    owner, run_id, step = _source(run, checkpoint, step)
-    if owner:
-        check(project in (None, owner.project) and workspace in (None, owner.workspace), "Project mismatch.")
-        project, workspace = owner.project, owner.workspace
-
-    config, options = resolve_settings(settings, owner)
+    source = TrainingSource(run) if run is not None and not isinstance(run, str) else None
+    scope = source or (checkpoint._owner if checkpoint else None)
+    if scope:
+        check(project in (None, scope.project) and workspace in (None, scope.workspace), "Project mismatch.")
+        project, workspace = scope.project, scope.workspace
+    config, options = resolve_settings(
+        settings, host_hint=source.host if source else None, web_hint=scope.web_host if scope else None
+    )
     check((config.mode if mode is None else mode) == "online", "Evaluations require online mode.")
     limit = config.eval.max_samples
     check(limit is None or limit >= 0, "eval.max_samples must be a nonnegative integer or None.")
@@ -83,7 +88,17 @@ def init(
     workspace = config.project.workspace if workspace is None else workspace
     if not workspace or not project:
         raise Invalid("Specify workspace and project.")
-    api = Client(workspace=workspace, project=project, **options)
+    if source:
+        api = source.connect(**options)
+        try:
+            owner, run_id, step = _source(source.resolve(api), checkpoint, step)
+        except BaseException:
+            with safe_cleanup("close"):
+                api.close()
+            raise
+    else:
+        owner, run_id, step = _source(run, checkpoint, step)
+        api = Client(workspace=workspace, project=project, _expected_host=owner.host if owner else None, **options)
     return Evaluation._start(
         api,
         owner=owner,
