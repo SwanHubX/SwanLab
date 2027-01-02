@@ -42,6 +42,22 @@ def test_log_overwrites_are_independent_of_batch_boundaries(service, explicit_fl
     assert service.bodies("aggregate")[0]["metrics"] == [{"metric": "ok", "avgValue": 1.0, "reported": 1_000_000}]
 
 
+def test_log_rejects_unsafe_counts_without_losing_valid_metrics(service, eval_warnings):
+    limit = 2**53 - 1
+    with swanlab.eval.init(**CONNECTION, dataset=DATA) as ev:
+        assert ev.log({"ok": 1}, count=limit)
+        assert not ev.log({"ok": 0}, count=limit + 1)
+        assert ev.last_warning == eval_warnings[-1]
+        assert not ev.log({"ok": 0, "bad": swanlab.eval.Aggregate(1, valued=limit + 1)})
+        assert ev.dropped == 2 and ev.metrics == ("ok",)
+        assert ev.log({"empty": 0}, count=0)
+    assert ev.finish()
+    assert service.bodies("aggregate")[0]["metrics"] == [
+        {"metric": "ok", "avgValue": 1.0, "reported": limit},
+        {"metric": "empty", "avgValue": 0.0, "reported": 0},
+    ]
+
+
 def test_metric_counts_are_separate_from_dataset_size_and_page_total(service):
     with swanlab.eval.init(**CONNECTION, dataset=swanlab.Dataset("demo", size=100)) as ev:
         assert ev.log_sample({"ok": True}, sample_id="first")

@@ -101,7 +101,7 @@ if ev.status == "FINISHED":
 - 省略 `metrics` 时，按指标在 `ev.log` 和 `ev.log_sample` 中首次出现的顺序登记，首项为主指标，最多 100 项。也可传 `metrics=["accuracy", "loss"]` 限定指标和顺序。每次可提交其中一部分。可选的 `rule="exact@v1"` 用于标识评分规则，未指定时仅并排查看结果。
 - 数值用于求均值，布尔值还记录答对或答错。可用 `swanlab.eval.Score(0.8, reason="部分命中")` 加入说明，或用 `swanlab.eval.Score(None, judged="failed")` 标记评分失败。每个指标至少需一个有效数值或显式汇总。
 - `ev.log` 逐指标覆盖自动均值，重复调用保留最后一次有效值。可选的 `count` 表示实际评估数量，省略时不猜测。也可用 `swanlab.eval.Aggregate(0.95, reported=1_000_000)` 为不同指标分别指定计数。
-- 每项汇总可包含已评估数 `reported`、有分数的样本数 `valued`、正确数 `correct`、错误数 `incorrect`、评分失败数 `failed` 和未判定数 `unjudged`。数据集大小由 `Dataset` 的 `size` 参数声明，`saved.samples(metric="accuracy").total` 只统计该指标已上传的明细条数。
+- 每项汇总可包含已评估数 `reported`、有分数的样本数 `valued`、正确数 `correct`、错误数 `incorrect`、评分失败数 `failed` 和未判定数 `unjudged`。`count` 和上述计数都必须是 0 至 `2**53 - 1` 之间的整数（含两端）。数据集大小由 `Dataset` 的 `size` 参数声明，`saved.samples(metric="accuracy").total` 只统计该指标已上传的明细条数。
 - 同一样本的各个指标共享输出文本 `output`，每个指标可单独填写评分理由 `Score.reason`。两项文本各自最多 4096 个 UTF-8 字节。
 - `ev.log_sample` 每次接收一条样本，SDK 自动分批发送，每批最多 100 个样本与指标组合，约 512 KiB。`flush=True` 立即发送待发明细。
 - 正常退出 `with` 或调用 `finish()` 时，SDK 发送剩余明细和最终汇总，然后确认完成状态。重复调用只返回原来的结果。
@@ -166,7 +166,7 @@ with swanlab.eval.Client(
         print(edge.source.name, edge.target.name)
 ```
 
-`api.evaluations()` 可按 `standalone=True`、`run_id` 或 `dataset_cuid` 三选一筛选。用 `graph.entities("dataset", q="addition")` 或 `graph.entities("checkpoint")` 查找资源。查询返回的资源可用 `.ref` 引用。
+`api.evaluations()` 可按 `standalone=True`、`run_id` 或 `dataset_cuid` 三选一筛选。用 `graph.entities("dataset", q="addition")` 或 `graph.entities("checkpoint")` 查找资源。返回的血缘节点没有 `.ref` 属性。要在评估中引用资源，请使用 `api.dataset(dataset_cuid).ref` 或 `api.checkpoint(checkpoint_id).ref`。
 
 `api.lineage()` 先读取近期评估，`load_training` 每页加载 1 至 100 条训练关系，包括训练集到实验、初始权重到实验和实验到产出权重。翻页保持相同的 `size`。遇到关系重叠或初始权重冲突时，SDK 清空已加载的训练关系并抛出异常，请从第一页重新读取。`graph.coverage.complete` 表示评估列表未截断且已读取服务端报告的全部训练关系。跨页请求期间仍可能有其他人修改关系。
 

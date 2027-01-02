@@ -63,7 +63,8 @@ class Aggregate:
 
     def _counts(self) -> dict:
         counts = {k: v for k, v in vars(self).items() if k != "value" and v is not None}
-        check(all(type(n) is int and 0 <= n < 2**64 for n in counts.values()), "Invalid aggregate count.")
+        # Keep counts exactly representable by JavaScript clients.
+        check(all(type(n) is int and 0 <= n < 2**53 for n in counts.values()), "Invalid aggregate count.")
         return counts
 
     def wire(self, name: str) -> dict:
