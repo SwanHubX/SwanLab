@@ -4,6 +4,8 @@ from swanlab.converter.wb.sync import sync_wandb
 from swanlab.sdk import (
     Audio,
     Callback,
+    Checkpoint,
+    Dataset,
     ECharts,
     Histogram,
     Html,
@@ -18,10 +20,12 @@ from swanlab.sdk import (
     config,
     define_metric,
     echarts,
+    eval,
     finish,
     get_run,
     has_run,
     init,
+    link,
     log,
     log_audio,
     log_echarts,
@@ -50,6 +54,10 @@ from .deprecated.echarts import confusion_matrix, pr_curve, roc_curve
 __version__ = pkg.helper.get_swanlab_version()
 
 __all__ = [
+    "eval",
+    "Dataset",
+    "Checkpoint",
+    "link",
     # cmd
     "merge_callbacks",
     "merge_settings",

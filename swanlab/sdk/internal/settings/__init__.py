@@ -40,6 +40,7 @@ from swanlab.sdk.typings.run import ModeType, OnlineErrorPolicy
 
 from .compat import getenv, log_dir_factory, strip_env_quotes
 from .core import CoreSettings
+from .eval import EvalSettings
 from .experiment import ExperimentSettings, ProjectSettings, RunSettings
 from .global_settings import get_global_settings, set_global_settings
 from .integration import IntegrationSettings
@@ -118,6 +119,7 @@ class Settings(BaseSettings):
         # SWANLAB_SAVE_DIR 用于向下兼容历史环境变量
         return Path(getenv("SWANLAB_ROOT") or getenv("SWANLAB_SAVE_DIR", str(Path.home() / ROOT_FOLDER)))
 
+    Eval: ClassVar[Type[EvalSettings]] = EvalSettings
     Project: ClassVar[Type[ProjectSettings]] = ProjectSettings
     Run: ClassVar[Type[RunSettings]] = RunSettings
     Experiment: ClassVar[Type[ExperimentSettings]] = ExperimentSettings
@@ -210,6 +212,10 @@ class Settings(BaseSettings):
         如果出现部分字段需要识别None值，则在此校验之前定义model_validator
         """
         if isinstance(data, dict):
+            # An explicit None removes the evaluation sample limit. Keep it through merges.
+            evaluation = data.get("eval")
+            if isinstance(evaluation, dict) and "max_samples" in evaluation and evaluation["max_samples"] is None:
+                data = {**data, "eval": EvalSettings(**evaluation)}
             data = helper.strip_none(data)
         return data
 
@@ -276,7 +282,7 @@ class Settings(BaseSettings):
         if netrc_result is None:
             with safe.block(message="Failed to load credentials from root directory"):
                 netrc_result = _load_netrc(self.get_user_config_dir() / ".netrc")
-        console.debug(f"Loaded credentials: {netrc_result}")
+        console.debug(f"Found stored credentials: {netrc_result is not None}")
         if netrc_result is not None:
             api_key, api_host, web_host = netrc_result
             # 前提条件：读取到的 api_host 与当前配置的 api_host 匹配，或者 api_host 未被显式设置
@@ -305,6 +311,8 @@ class Settings(BaseSettings):
             )
         return self
 
+    eval: EvalSettings = Field(default_factory=EvalSettings)
+    """Detailed sample limit for online evaluations."""
     project: ProjectSettings = Field(default_factory=ProjectSettings)
     """
     Configuration for the project of this SwanLab run.
@@ -582,6 +590,18 @@ class Settings(BaseSettings):
         # 4. 验证新数据：通过类构造函数生成临时实例以触发校验和 Path 转换
         # 这一步能确保传入的路径字符串被 field_validator 处理成 Path 对象并创建目录
         validated_instance = self.__class__(**merged_data)
+        # A full dump includes the public default. Merging unrelated options
+        # must not turn it into an explicit choice of API host.
+        # Always keep a configured key paired with the host it was read for.
+        if (
+            "api_host" not in self.model_fields_set
+            and "api_host" not in update_data
+            and not validated_instance.api_key
+            and validated_instance.api_host == self.__class__.model_fields["api_host"].default
+        ):
+            validated_instance.model_fields_set.discard("api_host")
+            if "web_host" not in self.model_fields_set and "web_host" not in update_data:
+                validated_instance.model_fields_set.discard("web_host")
 
         # 5. 更新当前单例
         for field_name in self.__class__.model_fields.keys():

@@ -15,6 +15,8 @@ from .api import Api
 from .sdk import (
     Audio,
     Callback,
+    Checkpoint,
+    Dataset,
     ECharts,
     Histogram,
     Html,
@@ -27,6 +29,8 @@ from .sdk import (
     Video,
     config,
     echarts,
+    eval,
+    link,
     plot,
     sync,
 )
@@ -55,6 +59,10 @@ from .sdk.typings.run.transforms.video import VideoDatasType, VideoFormat
 __version__: str
 
 __all__ = [
+    "eval",
+    "Dataset",
+    "Checkpoint",
+    "link",
     # cmd
     "merge_callbacks",
     "merge_settings",

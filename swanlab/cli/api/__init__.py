@@ -7,6 +7,7 @@
 
 import click
 
+from .evaluation import checkpoint_cli, dataset_cli, eval_cli
 from .experiment import run_cli
 from .project import project_cli
 from .self_hosted import selfhosted_cli
@@ -22,6 +23,9 @@ def api_cli():
 
 api_cli.add_command(project_cli)
 api_cli.add_command(run_cli)
+api_cli.add_command(eval_cli)
+api_cli.add_command(dataset_cli)
+api_cli.add_command(checkpoint_cli)
 api_cli.add_command(workspace_cli)
 api_cli.add_command(selfhosted_cli)
 api_cli.add_command(user_cli)

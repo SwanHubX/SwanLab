@@ -17,8 +17,10 @@ from swanlab.sdk.internal.settings import create_settings, resolve_hosts
 
 from .base import ApiClientContext, BaseEntity
 from .column import Column, Columns
+from .evaluation import EvaluationRecord, Evaluations, ProjectCheckpoint, ProjectDataset
 from .experiment import Experiment, Experiments
 from .helper import validate_api_path, validate_non_empty_string
+from .lineage import ProjectLineage
 from .project import Project, Projects
 from .self_hosted import SelfHosted
 from .series import Series
@@ -45,7 +47,7 @@ class Api(BaseEntity):
         api = Api()                              # auto-read credentials from .netrc
         api = Api(api_key="...", host="...")      # explicit credentials
 
-        resp = api.project("username/project")
+        resp = api.project("username/project").wrapper()
         if resp.ok:
             project = resp.data
             print(project.name)
@@ -213,6 +215,56 @@ class Api(BaseEntity):
         validate_api_path(path, segments=3, label="run")
         return Experiment(self._ctx, path=path)
 
+    def eval(self, path: str) -> EvaluationRecord:
+        """Look up 'workspace/project/eval_id' by internal ID or custom slug."""
+        # Slugs may contain leading or trailing spaces. Validate only the project path here.
+        validate_non_empty_string(path, label="evaluation path")
+        project, _, key = path.rpartition("/")
+        return self.project(project).eval(key)
+
+    def evals(
+        self,
+        path: str,
+        *,
+        run_id: Optional[str] = None,
+        standalone: bool = False,
+        dataset_cuid: Optional[str] = None,
+        status: Optional[str] = None,
+        rule: Optional[str] = None,
+        q: Optional[str] = None,
+        page: int = 1,
+        size: int = 20,
+        all: bool = False,
+    ) -> Evaluations:
+        """List evaluations under 'workspace/project', optionally scoped to a run or dataset."""
+        return self.project(path).evals(
+            run_id=run_id,
+            standalone=standalone,
+            dataset_cuid=dataset_cuid,
+            status=status,
+            rule=rule,
+            q=q,
+            page=page,
+            size=size,
+            all=all,
+        )
+
+    def dataset(self, path: str) -> ProjectDataset:
+        """Get a dataset by 'workspace/project/dataset_cuid'."""
+        validate_api_path(path, segments=3, label="dataset")
+        project, key = path.rsplit("/", 1)
+        return self.project(project).dataset(key)
+
+    def checkpoint(self, path: str) -> ProjectCheckpoint:
+        """Get a checkpoint by 'workspace/project/checkpoint_id'."""
+        validate_api_path(path, segments=3, label="checkpoint")
+        project, key = path.rsplit("/", 1)
+        return self.project(project).checkpoint(key)
+
+    def lineage(self, path: str, *, limit: int = 200) -> ProjectLineage:
+        """Read lineage for 'workspace/project' on this API connection."""
+        return self.project(path).lineage(limit=limit)
+
     def runs(
         self,
         path: str,
@@ -342,4 +394,4 @@ class Api(BaseEntity):
         return SelfHosted(self._ctx)
 
 
-__all__ = ["Api", "Series"]
+__all__ = ["Api", "Series", "EvaluationRecord", "Evaluations", "ProjectCheckpoint", "ProjectDataset", "ProjectLineage"]
