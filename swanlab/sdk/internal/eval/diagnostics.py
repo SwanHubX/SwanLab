@@ -35,7 +35,7 @@ def warn(operation: str, error: BaseException) -> str:
             401: "SwanLab authentication failed.",
             403: "Check project permissions.",
             404: "Check the project, run and resource identifiers and server support for this API.",
-            409: "Resource conflict. Check the dataset or checkpoint on the server.",
+            409: "Resource conflict. Check the evaluation ID, source, dataset, scoring rule and metrics.",
         }.get(status, "Request rejected by the service.")
     elif isinstance(error, (requests.RequestException, TimeoutError)):
         reason = "Check the network connection and service availability."

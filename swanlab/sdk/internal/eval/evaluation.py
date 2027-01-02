@@ -50,6 +50,7 @@ class Evaluation:
         self.error: str | None = None
         self.last_warning: str | None = None
         self.eval_id: str | None = None
+        self.slug: str | None = None
         self.name: str | None = None
         self.run_id: str | None = None
         self.run_name: str | None = None
@@ -64,6 +65,7 @@ class Evaluation:
         self._lock = RLock()
         self._writer: Writer | None = None
         self._dynamic = False
+        self._resumed = False
         self._metrics: dict[str, Metric] = {}
         self._ids: set[str] = set()
         self._max_samples: int | None = None
@@ -76,19 +78,34 @@ class Evaluation:
 
     @classmethod
     def _start(
-        cls, api: Client, *, owner: RunInfo | None, limit: int | None, metrics: tuple[str, ...] | None, **fields
+        cls,
+        api: Client,
+        *,
+        owner: RunInfo | None,
+        limit: int | None,
+        metrics: tuple[str, ...] | None,
+        slug: str | None,
+        **fields,
     ) -> Evaluation:
         ev = cls()
         ev._max_samples = limit
         ev._dynamic = metrics is None
-        ev._metrics = {key: Metric() for key in metrics or ()}
         try:
-            ev._writer = Writer(api, uuid4().hex)
+            candidate = uuid4().hex
+            ev._writer = Writer(api, candidate)
             check(not owner or api.project_id == owner.project_id, "Training project identity mismatch.")
-            ev.eval_id = ev._writer.eval_id
-            ev.url = f"{api.url}/evals/{ev.eval_id}"
-            ev.lineage_url = api._focus(f"eval:{ev.eval_id}")
-            saved = ev._writer.create(metrics=ev.metrics, **fields)
+            if slug is None:
+                # With no alias, the caller can look up this exact request even if its response is lost.
+                ev.eval_id = candidate
+                ev.url = f"{api.url}/evals/{candidate}"
+                ev.lineage_url = api._focus(f"eval:{candidate}")
+                ev._metrics = {key: Metric() for key in metrics or ()}
+            saved = ev._writer.create(metrics=metrics or (), slug=slug, **fields)
+            if slug is not None:
+                ev.eval_id, ev.slug = saved.eval_id, saved.slug
+                ev.url, ev.lineage_url = saved.url, saved.lineage_url
+                ev._resumed = saved.eval_id != candidate
+                ev._metrics = {key: Metric() for key in saved.metrics if metrics is None or key in metrics}
             ev.name = saved.name
             ev.run_id, ev.run_name, ev.step = saved.run_id, saved.run_name, saved.step
             ev.dataset_cuid, ev.checkpoint_id = saved.dataset_cuid, saved.checkpoint_id
@@ -97,8 +114,15 @@ class Evaluation:
             if ev._writer is None:
                 with safe_cleanup("close"):
                     api.close()
+            elif ev._writer.confirmed:
+                ev.eval_id, ev.slug = ev._writer.eval_id, ev._writer.slug
             ev._fail("init", exc)
         return ev
+
+    @property
+    def id(self) -> str | None:
+        """The custom evaluation ID if supplied, otherwise the internal evaluation ID."""
+        return self.slug or self.eval_id
 
     @property
     def metrics(self) -> tuple[str, ...]:
@@ -133,8 +157,8 @@ class Evaluation:
 
     def _register(self, added: tuple[str, ...]):
         if added and self._writer:
-            self._writer.register_metrics(self.metrics, added)
-            self._metrics.update((name, Metric()) for name in added)
+            registered = self._writer.register_metrics(self.metrics, added)
+            self._metrics.update((name, Metric()) for name in registered)
 
     @_record
     def log_sample(self, data: Mapping, *, sample_id: str, output=None, media=None, flush: bool = False) -> bool:
@@ -179,12 +203,16 @@ class Evaluation:
 
     @_record
     def finish(self) -> bool:
-        """Publish all aggregates and confirm completion at most once."""
+        """Publish this session's aggregates and confirm completion at most once."""
         if self.status != "RUNNING":
             return self.status == "FINISHED"
         try:
             check(self._metrics, "Call log() or log_sample() before finishing.")
-            self.summary = {name: metric.result() for name, metric in self._metrics.items()}
+            self.summary = {
+                name: metric.result()
+                for name, metric in self._metrics.items()
+                if not (self._dynamic or self._resumed) or metric.recorded
+            }
             if self._writer:
                 self._writer.finish(self.summary)
         except Exception as exc:

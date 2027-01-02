@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace
 from numbers import Real
 from typing import Mapping
@@ -14,6 +15,23 @@ def metric_names(names) -> tuple[str, ...]:
     check(isinstance(names, (tuple, list, Mapping)) and 1 <= len(names) <= 100, "Provide 1 to 100 metrics.")
     check(len(set(names)) == len(names), "Provide unique metrics in order.")
     check(all(label(k).strip("./") == k and len(k.encode()) <= 128 for k in names), "Invalid metric name.")
+    return tuple(names)
+
+
+def registered_metrics(names) -> tuple[str, ...]:
+    """The service also accepts names with leading or trailing dots and slashes."""
+    check(isinstance(names, list) and len(names) <= 100, "Invalid evaluation metrics.")
+    check(
+        all(
+            isinstance(name, str)
+            and name == name.strip().strip("\ufeff")
+            and not re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", name)
+            and 1 <= len(name.encode()) <= 128
+            for name in names
+        ),
+        "Invalid registered metric name.",
+    )
+    check(len(set(names)) == len(names), "Duplicate registered metric.")
     return tuple(names)
 
 
@@ -121,6 +139,11 @@ class Metric:
                 self._denominator = denominator
             self._sum += numerator * (self._denominator // denominator)
             self.count += 1
+
+    @property
+    def recorded(self) -> bool:
+        """A failed judgement still counts as an attempt and needs a valid final value."""
+        return self.reported is not None or any(self.counts.values())
 
     def result(self) -> Aggregate:
         if self.reported is not None:

@@ -6,6 +6,7 @@ import re
 from os import PathLike, fspath
 from urllib.parse import quote, unquote, urlsplit
 
+from swanlab.sdk.internal.pkg.constraints import ta_run_id
 from swanlab.sdk.typings.eval import Paths
 
 
@@ -59,6 +60,16 @@ def parse_paths(value: Paths | None) -> tuple[str, ...] | None:
 
 def identifier(value: str) -> str:
     check(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value), "Invalid resource ID.")
+    return value
+
+
+def eval_slug(value: str) -> str:
+    """Use the training ID constraints without rewriting the project's lookup key."""
+    try:
+        value = ta_run_id.validate_python(value, strict=True)
+    except ValueError:
+        raise Invalid("Use an evaluation ID of 1 to 512 characters following the run ID rules.") from None
+    check(not value.isspace() and value not in (".", ".."), "Evaluation IDs cannot be blank, '.' or '..'.")
     return value
 
 

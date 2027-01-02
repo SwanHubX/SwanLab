@@ -10,7 +10,7 @@ from swanlab.sdk.internal.eval.evaluation import Evaluation
 from swanlab.sdk.internal.eval.metrics import metric_names
 from swanlab.sdk.internal.eval.resources import Checkpoint, Dataset, run_info
 from swanlab.sdk.internal.eval.transport import resolve_settings
-from swanlab.sdk.internal.eval.validation import Invalid, check, identifier, integer, label
+from swanlab.sdk.internal.eval.validation import Invalid, check, eval_slug, identifier, integer, label
 from swanlab.sdk.internal.settings import Settings
 from swanlab.sdk.typings.eval import RunInfo
 
@@ -54,8 +54,14 @@ def init(
     rule: str | None = None,
     mode: str | None = None,
     settings: Settings | dict | None = None,
+    id: str | None = None,
 ) -> Evaluation:
-    """Start an online evaluation. Link training only when a run or checkpoint is supplied."""
+    """Start an online evaluation. Supply a project-scoped id to resume a compatible evaluation.
+
+    Omit id for a new evaluation, even when linking a run or checkpoint. On resume, automatic
+    means cover only samples logged in this session. Use log() to supply an overall result.
+    """
+    slug = eval_slug(id) if id is not None else None
     if not isinstance(dataset, Dataset) or dataset.error:
         raise Invalid("Expected a valid Dataset.")
     check(checkpoint is None or isinstance(checkpoint, Checkpoint) and not checkpoint.error, "Invalid checkpoint.")
@@ -83,6 +89,7 @@ def init(
         owner=owner,
         limit=limit,
         metrics=names,
+        slug=slug,
         data=dataset,
         name=name,
         rule=rule,

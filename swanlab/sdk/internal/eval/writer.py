@@ -9,7 +9,7 @@ from requests import RequestException
 
 from . import media as attachments
 from .client import Client, EvaluationRecord
-from .metrics import Aggregate, Score
+from .metrics import Aggregate, Score, registered_metrics
 from .resources import Checkpoint, Dataset
 from .validation import Invalid, check
 
@@ -26,18 +26,23 @@ class Writer:
     def __init__(self, client: Client, eval_id: str):
         self.client = client
         self.eval_id = eval_id
+        self.slug: str | None = None
         self.scope = dict(projectId=client.project_id)
-        self.endpoint = f"{client.base}/evals/{eval_id}"
         self.confirmed = False
         self.terminal = False
         self._pending: list[dict] = []
         self._bytes = 0
+
+    @property
+    def endpoint(self) -> str:
+        return f"{self.client.base}/evals/{self.eval_id}"
 
     def create(
         self,
         *,
         data: Dataset,
         metrics: tuple[str, ...],
+        slug: str | None,
         name: str | None,
         rule: str | None,
         run_id: str | None,
@@ -45,6 +50,8 @@ class Writer:
         checkpoint: Checkpoint | None,
     ) -> EvaluationRecord:
         body: dict[str, Any] = {"evalId": self.eval_id, **data._metadata(path_field="datasetPaths")}
+        if slug is not None:
+            body["slug"] = slug
         if name is not None:
             body["name"] = name
         if rule is not None:
@@ -61,17 +68,29 @@ class Writer:
             else:
                 body["checkpoint"] = checkpoint._metadata()
         row = self.client.ctx.request("POST", self.client.base + "/evals", payload=body)
-        # A replay can return an older row. Check the identity before the first write.
+        # Only a matching custom ID may resolve to an earlier evaluation. Keep
+        # the writer unconfirmed until the response matches the full definition.
         saved = EvaluationRecord(self.client, row)
+        resumed = saved.eval_id != self.eval_id
         check(
             saved.status == "RUNNING"
-            and saved.eval_id == self.eval_id
-            and saved.metrics == metrics
+            and saved.slug == slug
+            and (not resumed or slug is not None)
             and saved.rule == rule
-            and (name is None or name == saved.name)
+            and (saved.name == name or slug is None and name is None)
             and (saved.dataset_cuid == data.id if data.id else saved.dataset_name == data.name),
             "The service returned a different evaluation.",
         )
+        if resumed:
+            check(
+                not metrics or (metrics[:1] == saved.metrics[:1] and set(metrics).issubset(saved.metrics)),
+                "The existing evaluation has incompatible metrics.",
+            )
+        else:
+            check(
+                saved.metrics == metrics or (slug is not None and saved.metrics[: len(metrics)] == metrics),
+                "Evaluation metrics mismatch.",
+            )
         if checkpoint and checkpoint.id:
             # Only a registered checkpoint can supply a missing run and step.
             check(
@@ -84,7 +103,9 @@ class Writer:
         else:
             check((saved.run_id, saved.step) == (run_id, step), "Unexpected training run or step.")
         weight_id = saved.checkpoint_id
-        if checkpoint and not checkpoint.id:
+        if checkpoint and not checkpoint.id and slug is not None:
+            check(weight_id and saved.checkpoint_name == checkpoint.name, "Registered checkpoint identity mismatch.")
+        elif checkpoint and not checkpoint.id:
             if weight_id is None:
                 raise Invalid("Missing checkpoint ID.")
             try:
@@ -100,16 +121,33 @@ class Writer:
             )
         else:
             check(weight_id == (checkpoint.id if checkpoint else None), "Unexpected checkpoint.")
+        self.eval_id, self.slug = saved.eval_id, saved.slug
         self.confirmed = True
-        check(data.size is None or row.get("targetSamples") in (None, data.size), "Registered dataset size mismatch.")
+        # A resumed evaluation reads the dataset's current metadata without updating it.
+        check(
+            resumed or data.size is None or saved.target_samples in (None, data.size),
+            "Registered dataset size mismatch.",
+        )
         return saved
 
-    def register_metrics(self, known: tuple[str, ...], added: tuple[str, ...]):
+    def register_metrics(self, known: tuple[str, ...], added: tuple[str, ...]) -> tuple[str, ...]:
+        # Other writers may have appended more metrics or already finished.
+        # A rejected or ambiguous registration must not fail a shared evaluation.
+        if self.slug is not None:
+            self.confirmed = False
         row = self.client.ctx.request("PATCH", self.endpoint, payload={"metrics": list(added)})
+        names = registered_metrics(row["metrics"])
         check(
-            row["evalId"] == self.eval_id and row["status"] == "RUNNING" and tuple(row["metrics"]) == known + added,
+            row["evalId"] == self.eval_id
+            and row.get("slug", self.slug) == self.slug
+            and (row["status"] == "RUNNING" or self.slug is not None and row["status"] in ("FINISHED", "FAILED"))
+            and names[: len(known)] == known
+            and set(added).issubset(names)
+            and (self.slug is not None or names == known + added),
             "Metric registration acknowledgement mismatch.",
         )
+        self.confirmed = True
+        return names[len(known) :]
 
     def _write(self, endpoint: str, field: str, rows: list):
         result = self.client.ctx.request(
@@ -152,16 +190,22 @@ class Writer:
 
     def finish(self, summary: dict[str, Aggregate]):
         self.flush()
-        self._write("aggregate", "metrics", [item.wire(name) for name, item in summary.items()])
+        if summary:
+            self._write("aggregate", "metrics", [item.wire(name) for name, item in summary.items()])
         self.terminal = True
         try:
             result = self.client.ctx.request("PATCH", self.endpoint + "/status", payload={"status": "FINISHED"})
             check(result["status"] == "FINISHED" and result["evalId"] == self.eval_id)
         except Exception:
             # The PATCH might have committed. A failure to read back is inconclusive.
-            check(self.client.evaluation(self.eval_id).status == "FINISHED", "Final status unconfirmed.")
+            saved = self.client.evaluation(self.eval_id)
+            check(saved.eval_id == self.eval_id and saved.status == "FINISHED", "Final status unconfirmed.")
 
     def fail(self):
         if self.confirmed and not self.terminal:
             self.terminal = True
-            self.client.ctx.request("PATCH", self.endpoint + "/status", payload={"status": "FAILED"}, retry=False)
+            payload = {"status": "FAILED"}
+            # Another writer may already have finished a shared evaluation.
+            if self.slug is not None:
+                payload["ifStatus"] = "RUNNING"
+            self.client.ctx.request("PATCH", self.endpoint + "/status", payload=payload, retry=False)

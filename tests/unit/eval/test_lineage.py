@@ -211,6 +211,23 @@ def test_invalid_training_page_is_not_merged(service, override):
         assert not graph.edges and not graph.coverage.complete
 
 
+def test_graph_matches_evaluation_by_internal_id_even_when_a_custom_id_is_present(service):
+    ev = swanlab.eval.Evaluation()
+    ev.eval_id, ev.slug = "a" * 32, "val"
+    key = f"eval:{ev.eval_id}"
+    service.graph.update(
+        nodes=[service.dataset, dict(id=key, type="eval", slug=ev.slug)],
+        edges=[edge("dataset_eval", "dataset:d", key)],
+    )
+    with client() as api:
+        ev.url = f"{api.url}/evals/{ev.eval_id}"
+        graph = api.lineage()
+        assert graph.neighbors(ev).items[0].target.id == key
+        ev.url = "https://other.invalid/"
+        with pytest.raises(ValueError, match="Project mismatch"):
+            graph.neighbors(ev)
+
+
 def test_graph_distinguishes_standalone_and_run_only_evaluations(service):
     service.graph.update(
         evalsTotal=2,

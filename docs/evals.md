@@ -16,13 +16,61 @@ with swanlab.eval.init(name="加法测试", dataset=test) as ev:
     ev.log_sample({"accuracy": True}, sample_id="q1", output=4)
     ev.log_sample({"accuracy": False}, sample_id="q2", output=8, flush=True)
 
-if ev.finish():
+if ev.status == "FINISHED":
     print(ev.eval_id, ev.summary["accuracy"].value, ev.url)
 else:
     print(ev.status, ev.error, ev.last_warning)
 ```
 
 可在 `init` 中显式指定 `project` 和 `workspace`，或传入 `settings=swanlab.Settings(...)`。评估仅支持 `online`，使用独立会话，不启动或结束实验，也没有离线队列。私有服务的地址和密钥应配套提供。SDK 会校验所选服务与关联实验的地址，避免将训练凭据发送到其他服务。
+
+## 用自定义 ID 续跑评估
+
+省略 `id` 时，每次 `init` 都会创建新评估，不会沿用训练 ID。要继续同一项目中的评估，指定相同的 `id`。例如，第一次记录第一题和耗时，第二次补充第二题，并用 `log` 写入两题的全量准确率。
+
+```python
+import swanlab
+
+test = swanlab.Dataset("addition-test")
+with swanlab.eval.init(id="addition-val", dataset=test) as first:
+    first.log_sample({"accuracy": True}, sample_id="q1")
+    first.log({"latency_ms": 20})
+
+if first.status == "FINISHED":
+    with swanlab.eval.init(id="addition-val", dataset=test) as ev:
+        ev.log_sample({"accuracy": False}, sample_id="q2")
+        ev.log({"accuracy": 0.5}, count=2)
+    if ev.status == "FINISHED":
+        print(ev.id, ev.eval_id, ev.summary["accuracy"].value)
+```
+
+- `ev.id` 是自定义 ID，未指定时等于内部 ID `ev.eval_id`。`ev.slug` 仅表示自定义 ID，未指定时为 `None`。不同项目可使用相同的自定义 ID。
+- 自定义 ID 区分大小写，保留原始空格，长度为 1 至 512 个 Unicode 字符。不能只含空白，不能为 `.` 或 `..`，不能包含 `<>:"/\|?*#%`、U+0000 至 U+001F 或 U+007F。
+- 续跑会恢复 `RUNNING`，保留历史明细和已登记的指标顺序。请沿用相同的名称、训练来源、数据集和评分规则。省略 `metrics` 可追加指标，显式声明时须保持主指标不变，其余指标须已登记。定义冲突时初始化失败。
+- 自动均值只统计本次调用 `init` 后上报的样本。`ev.summary` 只包含本次提交的汇总。上例中，第二次调用 `log` 显式覆盖自动均值，未上报的 `latency_ms` 保留原值。续跑时请给新样本分配新的 `sample_id`。
+
+## 按 ID 查询评估和汇总
+
+用 `Client.evaluation()` 传入自定义 ID 或内部 ID，调用返回记录的 `summary()` 获取服务端的各项汇总。只读取结果时可以直接运行下面的代码，无需重新调用 `init`。
+
+```python
+import os
+import swanlab
+
+with swanlab.eval.Client(
+    workspace=os.environ["SWANLAB_WORKSPACE"],
+    project=os.environ["SWANLAB_PROJ_NAME"],
+) as api:
+    saved = api.evaluation("addition-val")
+    print(saved.status, saved.slug, saved.eval_id)
+    for metric, result in saved.summary().items():
+        print(metric, result.value, result.reported)
+    print(api.evaluation(saved.eval_id).samples(metric="accuracy").total)
+```
+
+查找时优先匹配内部 ID。`saved.id` 是血缘图中的节点键 `eval:<内部 ID>`，可用于 `api.lineage().neighbors(saved.id)`。详情链接、媒体和明细都使用内部 ID。
+
+退出 `with` 时 SDK 自动调用 `finish()`。服务端使用异步写入时，评估结束后汇总或明细可能稍有延迟，稍后再查询即可。
 
 ## 一百万个结果，只上传五十条明细
 
@@ -38,7 +86,7 @@ with swanlab.eval.init(
         ev.log_sample({"accuracy": True}, sample_id=str(i))
     ev.log({"accuracy": 0.95}, count=1_000_000)
 
-if ev.finish():
+if ev.status == "FINISHED":
     print(ev.summary["accuracy"].value, ev.summary["accuracy"].reported)
 ```
 
@@ -76,7 +124,7 @@ with swanlab.init(project=os.environ["SWANLAB_PROJ_NAME"], mode="online") as run
 
 `Dataset` 和 `Checkpoint` 仅声明元数据，SDK 不打开资源文件，不上传权重。路径可指向本地文件、对象存储、Hugging Face 等，项目成员可见，请勿包含凭据或签名参数。SDK 会拒绝包含登录信息、查询参数或明显密钥赋值（如 `secret_key=...`）的路径。训练关联或创建评估时才登记资源。
 
-- 同一项目按名称复用数据集。同一实验按步数和名称复用权重，同一步可登记多份不同名称的权重。再次声明时显式提供的路径和数据集大小会覆盖已有值，省略则保留，`path=[]` 清空路径。历史关联展示最新元数据。
+- 同一项目按名称复用数据集。同一实验按步数和名称复用权重，同一步可登记多份不同名称的权重。新建评估或调用 `swanlab.link` 时，显式提供的路径和数据集大小会覆盖已有值，省略则保留，`path=[]` 清空路径。按自定义 ID 续跑时只复用已有数据集和权重，不更新路径、大小等元数据。历史关联展示最新元数据。
 - `swanlab.link` 可分次调用，保留 `run.config`。后续实验可用 `inputs=[swanlab.Checkpoint(id=已有权重ID)]` 登记来自同一项目其他实验的初始权重。一次关联多个资源时，部分资源可能已成功，失败后可用相同参数重试。
 - 只关联实验时传 `run=run`，有明确步数时再传 `step`。也可传 `run="实验CUID"` 引用已结束实验。内置 Python Core 在线绑定后，可用 `swanlab.eval.run_info(run).run_id` 获取服务端 CUID。显示用的 `run.id` 与它不同。
 - 新权重需要产出实验和步数。引用已登记权重时可省略实验和步数，服务端会补齐来源，显式传入的来源必须一致。
@@ -120,4 +168,4 @@ with swanlab.eval.Client(
 
 主动查询失败会抛出异常，便于区分读取失败和空结果。上报操作同步执行，调用方会等待响应或超时。参数错误、认证和网络故障会产生脱敏提示，训练和推理可继续。资源声明或评估初始化失败时可查看 `.error`，初始化失败仍可进入 `with`。`ev.log` 和 `ev.log_sample` 返回 `True` 表示 SDK 已接收数据。评估运行期间传入无效参数时，方法返回 `False` 并增加 `ev.dropped`，具体提示见 `ev.last_warning`。业务代码在 `with` 内抛出的异常和中断原样传出。
 
-每次 `init` 创建新评估，同一请求的自动重试复用 ID 和数据。完成请求回执丢失时，SDK 会回查状态。若回查也失败，本地可能显示 `FAILED`，远端已是 `FINISHED`。此时请保留 `ev.eval_id` 回查，SDK 不会发送相反的状态。
+同一请求的自动重试复用 ID 和数据。完成请求回执丢失时，SDK 会回查状态。若回查也失败，本地可能显示 `FAILED`，远端已是 `FINISHED`。此时请保留 `ev.eval_id` 回查，SDK 不会发送相反的状态。

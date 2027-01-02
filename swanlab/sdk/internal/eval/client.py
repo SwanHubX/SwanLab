@@ -5,15 +5,15 @@ from __future__ import annotations
 import re
 from functools import cached_property
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from swanlab.sdk.typings.eval import Page, RunInfo, Sample
 
 from .graph import ProjectLineage
-from .metrics import Aggregate
+from .metrics import Aggregate, registered_metrics
 from .resources import Checkpoint, Dataset
 from .transport import Connection
-from .validation import check, identifier, integer, paging, sample_key, segment
+from .validation import check, eval_slug, identifier, integer, paging, sample_key, segment
 
 
 class Client:
@@ -105,9 +105,10 @@ class Client:
         return Page(items, rows["total"], page, rows["size"])
 
     def evaluation(self, eval_id: str) -> EvaluationRecord:
-        check(re.fullmatch("[0-9a-f]{32}", eval_id), "Expected a 32-character evaluation ID.")
-        item = EvaluationRecord(self, self._get(f"evals/{eval_id}"))
-        check(item.eval_id == eval_id, "Evaluation ID mismatch.")
+        """Look up a project's evaluation by internal ID or custom ID (slug)."""
+        key = eval_slug(eval_id)
+        item = EvaluationRecord(self, self._get(f"evals/{quote(key, safe='')}"))
+        check(key in (item.eval_id, item.slug), "Evaluation ID mismatch.")
         return item
 
     def checkpoint(self, value: str | Checkpoint) -> ProjectCheckpoint:
@@ -132,18 +133,20 @@ class Client:
 
 
 class EvaluationRecord:
-    """An existing evaluation. Summaries and sample data are fetched on demand."""
+    """An existing evaluation. id is the lineage node key, slug the optional custom ID."""
 
     def __init__(self, api: Client, row: dict):
         self._api = api
-        self.eval_id = identifier(row["evalId"])
+        self.eval_id: str = row["evalId"]
+        check(isinstance(self.eval_id, str) and re.fullmatch("[0-9a-f]{32}", self.eval_id), "Invalid evaluation ID.")
+        self.slug = eval_slug(row["slug"]) if row.get("slug") is not None else None
         self.id = f"eval:{self.eval_id}"
         self._path = f"evals/{self.eval_id}"
         self.name = row.get("name")
         self.run_id = identifier(row["runId"]) if row["runId"] is not None else None
         self.run_name = row.get("runName")
         self.step = integer(row["step"]) if row["step"] is not None else None
-        self.metrics = tuple(row["metrics"])
+        self.metrics = registered_metrics(row["metrics"])
         self.status = row["status"]
         self.rule = row.get("scoringRuleRef") or None
         self.checkpoint_id = identifier(row["checkpointId"]) if row["checkpointId"] is not None else None

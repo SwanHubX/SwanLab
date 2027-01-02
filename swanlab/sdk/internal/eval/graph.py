@@ -159,12 +159,16 @@ class ProjectLineage:
         )
 
     def neighbors(self, obj, *, direction="both", role=None) -> Neighbors:
-        from .client import ProjectCheckpoint, ProjectDataset
+        from .client import EvaluationRecord, ProjectCheckpoint, ProjectDataset
+        from .evaluation import Evaluation
 
         check(direction in ("in", "out", "both"), "Invalid direction.")
-        if isinstance(obj, (ProjectDataset, ProjectCheckpoint)):
+        if isinstance(obj, (ProjectDataset, ProjectCheckpoint, EvaluationRecord)):
             check(obj._api.url == self._api.url and obj._api.ctx.host == self._api.ctx.host, "Project mismatch.")
-        if isinstance(obj, Dataset):
+        if isinstance(obj, Evaluation):
+            check(obj.eval_id and obj.url == f"{self._api.url}/evals/{obj.eval_id}", "Project mismatch.")
+            key = f"eval:{obj.eval_id}"
+        elif isinstance(obj, Dataset):
             check(obj.id and not obj.error, "Provide a registered dataset ID.")
             key = f"dataset:{obj.id}"
         elif isinstance(obj, Checkpoint):
