@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,16 @@ from swanlab.sdk.internal import runtime_client as training
 from swanlab.sdk.internal.pkg import console, fork
 
 from ._service import ACCESS, CONNECTION, DATA, HOST, START
+
+
+def test_unsupported_sample_argument_does_not_interrupt_reporting(service):
+    with swanlab.eval.init(**START) as ev:
+        assert "media" not in inspect.signature(ev.log_sample).parameters
+        unsupported: dict[str, Any] = {"media": {}}
+        assert not ev.log_sample({"ok": False}, sample_id="q", **unsupported)
+        assert ev.dropped == 1 and ev.last_warning
+        assert ev.log_sample({"ok": True}, sample_id="q", output="42")
+    assert ev.finish() and ev.summary["ok"].value == 1
 
 
 @pytest.mark.parametrize("explicit_flush", [False, True])
@@ -130,11 +141,11 @@ def test_log_by_itself_with_settings_and_global_defaults(service, monkeypatch):
         assert ev.log({"b": 0, "a": swanlab.eval.Aggregate(0.1, reported=10)})
         assert not ev.log({"a": 0, "b": float("nan")})
         assert ev.log({"a": 0.9}, count=0)
-        assert ev.log_sample({"a": True}, sample_id="0", media={"input": "not-read.png"})
+        assert ev.log_sample({"a": True}, sample_id="0", output="not retained")
         assert not service.requests["aggregate"]
     assert ev.finish() and list(ev.summary) == ["b", "a"]
     assert ev.summary == {"a": swanlab.eval.Aggregate(0.9, reported=0), "b": swanlab.eval.Aggregate(0)}
-    assert not service.requests["samples"] and not service.requests["presign"]
+    assert not service.requests["samples"]
     assert not swanlab.has_run() and not training.exists()
 
 

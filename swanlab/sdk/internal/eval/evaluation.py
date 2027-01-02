@@ -10,7 +10,6 @@ from uuid import uuid4
 from swanlab.sdk.internal.pkg import fork
 from swanlab.sdk.typings.eval import RunInfo
 
-from . import media as media_files
 from .client import Client
 from .diagnostics import safe_cleanup, warn
 from .metrics import Aggregate, Metric, Score, metric_names, text
@@ -165,7 +164,7 @@ class Evaluation:
             self._metrics.update((name, Metric()) for name in registered)
 
     @_record
-    def log_sample(self, data: Mapping, *, sample_id: str, output=None, media=None, flush: bool = False) -> bool:
+    def log_sample(self, data: Mapping, *, sample_id: str, output=None, flush: bool = False) -> bool:
         """Record scores for one sample and queue its details up to the limit. Use a unique ID per call."""
         key = sample_key(sample_id)
         check(key not in self._ids, "Sample already counted in the mean.")
@@ -173,16 +172,12 @@ class Evaluation:
         added = self._new_metrics(data)
         values = {name: Score.parse(value) for name, value in data.items()}
         keep = self._max_samples is None or len(self._ids) < self._max_samples
-        attachments = None
-        if keep:
-            if output is not None:
-                output = text(str(output) if type(output) in (bool, int, float) else output)
-            if media is not None:
-                attachments = media_files.snapshot(media)
+        if keep and output is not None:
+            output = text(str(output) if type(output) in (bool, int, float) else output)
         try:
             self._register(added)
             if keep and self._writer:
-                self._writer.add(key, values, output, attachments)
+                self._writer.add(key, values, output)
                 self._ids.add(key)
             if flush and self._writer:
                 self._writer.flush()

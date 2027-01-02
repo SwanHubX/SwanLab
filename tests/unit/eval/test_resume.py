@@ -60,7 +60,7 @@ def test_invalid_slug_does_not_start_a_request_or_interrupt_training(service, ru
     request.assert_not_called()
 
 
-def test_resume_uses_the_saved_id_for_metrics_samples_media_status_and_queries(service):
+def test_resume_uses_the_saved_id_for_metrics_samples_status_and_queries(service):
     slug = " 加法 + e\u0301 & 检查 "
     with swanlab.eval.init(**CONNECTION, id=slug, dataset=DATA) as first:
         assert first.log_sample({"ok": True, "loss": 1, "old": 2}, sample_id="a")
@@ -73,7 +73,7 @@ def test_resume_uses_the_saved_id_for_metrics_samples_media_status_and_queries(s
         assert ev.metrics == ("ok", "loss", "old")
         assert ev.url == f"{HOST}/@org/demo/evals/{uid}"
         assert ev.lineage_url == f"{HOST}/@org/demo/lineage?focus=eval%3A{uid}"
-        assert ev.log_sample({"loss": 0.5, "ok": False}, sample_id="b", media={"input": b"\x89PNG\r\n\x1a\nbody"})
+        assert ev.log_sample({"loss": 0.5, "ok": False}, sample_id="b", output="answer")
         assert ev.log({"new": 8, "ok": 0.5}, count=2)
         assert ev.metrics == ("ok", "loss", "old", "new")
     assert ev.finish()
@@ -86,7 +86,6 @@ def test_resume_uses_the_saved_id_for_metrics_samples_media_status_and_queries(s
     assert ev.summary["loss"].value == 0.5 and ev.summary["loss"].reported == 1
     for endpoint in ("aggregate", "samples"):
         assert service.requests[endpoint][-1].url == f"{HOST}/api/house/eval/{uid}/{endpoint}"
-    assert service.requests["presign"][-1].url.endswith(f"/evals/{uid}/media/presign")
     assert service.requests["status"][-1].url.endswith(f"/evals/{uid}/status")
 
     with swanlab.eval.Client(**ACCESS) as api:
@@ -96,7 +95,10 @@ def test_resume_uses_the_saved_id_for_metrics_samples_media_status_and_queries(s
         assert record.slug == api.evaluations().items[0].slug == slug
         assert record.id == f"eval:{uid}" and record.url == ev.url and record.lineage_url == ev.lineage_url
         assert record.summary() == {**first.summary, **ev.summary}
-        assert record.samples().items[0].sample_id == record.sample("b", metric="loss").sample_id == "b"
+        sample = record.sample("b", metric="loss")
+        assert record.samples().items[0].sample_id == sample.sample_id == "b"
+        assert sample.output == "answer"
+        assert not hasattr(sample, "media")
         for endpoint in ("summary", "samples", "sample"):
             assert f"/evals/{uid}/{endpoint}" in service.requests[endpoint][-1].url
 

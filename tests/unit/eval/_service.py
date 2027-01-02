@@ -57,9 +57,6 @@ class Service:
             assert req.headers["authorization"] == "test-key"
             return response(req, {"sid": f"independent-{len(self.requests[endpoint])}"})
         assert "authorization" not in req.headers
-        if url.hostname == "media.example.invalid":
-            assert "cookie" not in req.headers
-            return response(req, {}, 204)
         assert req.headers["cookie"].startswith("sid=independent-")
         payload = json.loads(req.body) if req.body else {}
         code = 200
@@ -129,8 +126,6 @@ class Service:
             if endpoint == "aggregate":
                 self.summaries[parent.split("/")[-1]].update((item["metric"], item) for item in cells)
             row = {"accepted": len(cells) - int(self.short)}
-        elif endpoint == "presign":
-            row = dict(url="https://media.example.invalid/store", key="media-key", fields={"policy": "test"})
         elif "/datasets/" in url.path:
             if endpoint not in self.datasets:
                 return response(req, {}, 404)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from unittest.mock import Mock
-from urllib.parse import urlsplit
 
 import pytest
 import requests
@@ -22,7 +21,7 @@ def service(monkeypatch):
 
     def send(session, request, **kwargs):
         assert not session.trust_env and kwargs["allow_redirects"] is False
-        assert kwargs["timeout"] <= (10 if urlsplit(request.url).hostname == "media.example.invalid" else 2.5)
+        assert kwargs["timeout"] <= 2.5
         return api.handle(request)
 
     monkeypatch.setattr(requests.Session, "send", send)

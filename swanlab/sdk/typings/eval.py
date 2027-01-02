@@ -48,7 +48,6 @@ class Sample:
     reason: str | None
     output_state: str | None
     reason_state: str | None
-    media: dict = field(repr=False)
 
     @classmethod
     def parse(cls, row):
@@ -62,7 +61,6 @@ class Sample:
             row.get("reason"),
             row.get("outputState"),
             row.get("reasonState"),
-            row.get("media", {}),
         )
 
 

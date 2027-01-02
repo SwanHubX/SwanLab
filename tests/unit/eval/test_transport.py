@@ -76,21 +76,20 @@ def test_partial_ack_fails_one_evaluation(service):
     assert service.bodies("status") == [{"status": "FAILED"}] and not service.requests["aggregate"]
 
 
-def test_media_upload_has_its_own_session_and_one_reference_per_sample(service, tmp_path):
-    image = tmp_path / "test.png"
-    image.write_bytes(b"\x89PNG\r\n\x1a\nextra")
+def test_sample_shares_output_but_keeps_each_metric_reason(service):
     with swanlab.eval.init(**dict(START, metrics=["ok", "loss"])) as ev:
         assert ev.log_sample(
             {"ok": False, "loss": swanlab.eval.Score(0.7, reason="low confidence")},
             sample_id="q",
             output="",
-            media={"input": [image], "reason": []},
         )
-        assert len(service.requests["samples"]) == 1
-    assert ev.finish() and len(service.requests["store"]) == 1
-    first, second = service.bodies("samples")[0]["samples"]
-    assert first["media"] == second["media"] and first["media"]["reason"] == []
-    assert second["reason"] == "low confidence" and first["output"] == ""
+        assert not service.requests["samples"]
+    assert ev.finish()
+    (batch,) = service.bodies("samples")
+    assert batch["samples"] == [
+        {"sampleId": "q", "metric": "ok", "value": 0, "judged": "incorrect", "output": ""},
+        {"sampleId": "q", "metric": "loss", "value": 0.7, "reason": "low confidence", "output": ""},
+    ]
 
 
 def test_credentials_never_cross_hosts(service, run, monkeypatch):

@@ -163,8 +163,7 @@ class Connection:
             options["params"] = params
         else:
             options["json"] = payload
-        # Construct the body outside this loop. Retrying a write must preserve identity,
-        # order, media references and exactly the same metric values.
+        # Reuse the body so retries preserve identity, order and metric values.
         for attempt in range(2):
             try:
                 result = self.client.request(method, path, **options)

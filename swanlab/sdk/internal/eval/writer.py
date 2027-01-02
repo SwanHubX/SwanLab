@@ -7,7 +7,6 @@ from typing import Any
 
 from requests import RequestException
 
-from . import media as attachments
 from .client import Client, EvaluationRecord
 from .metrics import Aggregate, Score, registered_metrics
 from .resources import Checkpoint, Dataset
@@ -161,22 +160,18 @@ class Writer:
             self._pending = []
             self._bytes = 0
 
-    def add(self, key: str, scores: dict[str, Score], output: str | None, media: dict | None):
-        common: dict[str, Any] = {"sampleId": key}
-        if media is not None:
-            common["media"] = attachments.upload(self.client, self.endpoint, media)
-        if output is not None:
-            common["output"] = output
+    def add(self, key: str, scores: dict[str, Score], output: str | None):
         for metric, score in scores.items():
-            cell = dict(common, metric=metric, value=score.value)
+            cell: dict[str, Any] = dict(sampleId=key, metric=metric, value=score.value)
+            if output is not None:
+                cell["output"] = output
             if score.judged is not None:
                 cell["judged"] = score.judged
             if score.reason is not None:
                 cell["reason"] = score.reason
-            # Score-only cells always fit a full batch. Avoid serializing each
-            # one twice. Text or media can dominate the payload, so measure them.
+            # Score-only cells always fit a full batch. Measure only cells with text.
             size = _SCORE_BOUND
-            if output is not None or media is not None or score.reason is not None:
+            if output is not None or score.reason is not None:
                 size = len(json.dumps(cell)) + 2
                 check(size <= _MAX_CELL_BYTES, "Sample exceeds the request size limit.")
             if self._bytes + size > _MAX_CELL_BYTES:
@@ -185,8 +180,6 @@ class Writer:
             self._pending.append(cell)
             if len(self._pending) == _MAX_CELLS:
                 self.flush()
-        if media is not None:
-            self.flush()
 
     def finish(self, summary: dict[str, Aggregate]):
         self.flush()

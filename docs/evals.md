@@ -6,7 +6,7 @@
 
 评估通过独立的 HTTP 接口上报，无需启动训练，也不经过 Python 或 Go 训练后端。只有显式关联训练时，SDK 才会解析对应的训练身份。
 
-用 `ev.log(data, count=None)` 记录已经算好的汇总指标，用 `ev.log_sample(data, *, sample_id, output=None, media=None, flush=False)` 记录一条样本。两者可以单独使用，也可以一起使用。
+用 `ev.log(data, count=None)` 记录已经算好的汇总指标，用 `ev.log_sample(data, *, sample_id, output=None, flush=False)` 记录一条样本。两者可以单独使用，也可以一起使用。
 
 下面记录两题，一题答对，准确率是 0.5。即使当前进程在训练，省略 `run` 和 `checkpoint` 时，这次评估只关联项目和数据集。
 
@@ -72,7 +72,7 @@ with swanlab.eval.Client(
     print(api.evaluation(saved.eval_id).samples(metric="accuracy").total)
 ```
 
-查找时优先匹配内部 ID。`saved.id` 是血缘图中的节点键 `eval:<内部 ID>`，可用于 `api.lineage().neighbors(saved.id)`。详情链接、媒体和明细都使用内部 ID。
+查找时优先匹配内部 ID。`saved.id` 是血缘图中的节点键 `eval:<内部 ID>`，可用于 `api.lineage().neighbors(saved.id)`。详情链接和明细都使用内部 ID。
 
 退出 `with swanlab.eval.Client(...) as api:` 只会关闭查询连接，不会调用 `finish()`。`saved.summary()` 读取服务端已有的汇总，不会根据明细临时计算。尚未上报任何汇总时，查询返回空字典 `{}`。服务端使用异步写入时，评估结束后汇总或明细可能稍有延迟，稍后再查询即可。
 
@@ -102,7 +102,8 @@ if ev.status == "FINISHED":
 - 数值用于求均值，布尔值还记录答对或答错。可用 `swanlab.eval.Score(0.8, reason="部分命中")` 加入说明，或用 `swanlab.eval.Score(None, judged="failed")` 标记评分失败。每个指标至少需一个有效数值或显式汇总。
 - `ev.log` 逐指标覆盖自动均值，重复调用保留最后一次有效值。可选的 `count` 表示实际评估数量，省略时不猜测。也可用 `swanlab.eval.Aggregate(0.95, reported=1_000_000)` 为不同指标分别指定计数。
 - 每项汇总可包含已评估数 `reported`、有分数的样本数 `valued`、正确数 `correct`、错误数 `incorrect`、评分失败数 `failed` 和未判定数 `unjudged`。数据集大小由 `Dataset` 的 `size` 参数声明，`saved.samples(metric="accuracy").total` 只统计该指标已上传的明细条数。
-- `ev.log_sample` 每次接收一条样本，SDK 自动分批发送，每批最多 100 个样本与指标组合，约 512 KiB。`flush=True` 立即发送待发明细。可用 `media={"output": ["example.png"]}` 显式上传附件，支持 `input`、`output`、`reason` 三个位置。达到明细上限后不再读取附件。
+- 同一样本的各个指标共享输出文本 `output`，每个指标可单独填写评分理由 `Score.reason`。两项文本各自最多 4096 个 UTF-8 字节。
+- `ev.log_sample` 每次接收一条样本，SDK 自动分批发送，每批最多 100 个样本与指标组合，约 512 KiB。`flush=True` 立即发送待发明细。
 - 正常退出 `with` 或调用 `finish()` 时，SDK 发送剩余明细和最终汇总，然后确认完成状态。重复调用只返回原来的结果。
 
 ## 训练期间登记资源
