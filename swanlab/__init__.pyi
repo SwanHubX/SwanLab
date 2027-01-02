@@ -34,8 +34,8 @@ from .sdk import (
     plot,
     sync,
 )
+from .sdk.protocol.callbacker import CallbacksType
 from .sdk.typings.cmd import ConfigLike, LoginType
-from .sdk.typings.context import CallbacksType
 from .sdk.typings.run import (
     AsyncLogType,
     FinishType,
@@ -152,8 +152,9 @@ def init(
     :param mode: Run mode. Options: "online" (sync to cloud), "local" (local only),
         "offline" (save locally for later sync), "disabled" (no logging). Defaults to "online".
     :param on_online_error: Behavior when SwanLab online service fails to connect or authenticate
-        in online mode. Transient connection/server failures and authentication errors (401/403)
-        are handled according to this policy; configuration errors still raise. Options: "offline"
+        during startup in online mode. Server responses (non-auth 4xx/5xx, malformed responses),
+        connection failures and authentication errors (401/403) are handled according to this policy;
+        local configuration/parameter errors still raise. Options: "offline"
         (keep online mode and save locally while retrying the connection on transient outages, or
         fall back to offline mode on auth/unrecoverable errors; stop pending cloud recovery when the
         run finishes and keep data locally for sync), "disabled" (no logging), "raise".
@@ -172,7 +173,7 @@ def init(
     :param resume: Cloud resume behavior. Options: "must" (must resume), "allow" (resume if exists),
         "never" (always create new). Defaults to "never". Only governs cloud experiment reuse;
         to resume a local run directory after a crash, explicitly set ``run.dir`` or ``SWANLAB_RUN_DIR``
-        (requires the Go core, e.g. ``SWANLAB_REQUIRE=core``).
+        (requires a working Go core, which is the default).
     :param parallel: Parallel execution policy. Options: "none", "shared".
         ``"shared"`` lets several processes write one experiment: it forces ``resume="allow"``,
         suffixes the run directory with hostname + pid, and (unless ``core.detach`` is set
@@ -229,7 +230,12 @@ def finish(
     :param state: Final state of the run. Must be one of: "success", "crashed", "aborted".
         Defaults to "success".
     :param error: Error message if state is "crashed". Required when state="crashed".
-    :raises RuntimeError: If called without an active run.
+    :param async_log_timeout: Timeout in seconds for pending async logs. Defaults to no timeout.
+    :raises RuntimeError: If called from a logging worker, during a lifecycle callback,
+        or when waiting would block the event loop needed by a pending async log.
+        In async code use ``await asyncio.to_thread(swanlab.finish)``.
+
+    If no run is active, this function warns and returns.
 
     Examples:
 
@@ -336,11 +342,12 @@ def merge_callbacks(callbacks: CallbacksType) -> None:
 def require(*requirements: str) -> List[str]:
     """Select a SwanLab runtime backend (process-global).
 
-    Must be called before ``swanlab.init()``. By default, SwanLab uses the built-in
-    Python core (``CorePython``). Supported requirements:
+    Must be called before ``swanlab.init()``. By default, SwanLab uses the Go core
+    (``CoreGo``), falling back to the built-in Python core if the binary is unavailable.
+    Supported requirements:
 
-    - ``"core"``: switch to the SwanLab Go core runtime (falling back to the Python core if the binary is unavailable).
-    - ``"core_python"``: explicitly use the built-in Python core (default).
+    - ``"core"``: use the SwanLab Go core runtime (default).
+    - ``"core_python"``: switch back to the built-in Python core.
     - ``"probe"``: switch to the SwanLab Rust probe runtime.
     - ``"probe_python"``: explicitly use the built-in Python probe.
 
@@ -348,22 +355,22 @@ def require(*requirements: str) -> List[str]:
     This is a transitional API: once all new backends become stable defaults,
     it will degrade to a no-op or be deprecated.
 
-    :param requirements: One or more requirement tokens, e.g. ``"core"``, ``"core_python"``.
+    :param requirements: One or more requirement tokens, e.g. ``"core_python"``, ``"core"``.
     :return: The list of activated requirement tokens.
     :raises ValueError: If a requirement token is unknown.
     :raises RuntimeError: If called while a run is active.
 
     Examples:
 
-        Switch to the SwanLab Go core:
+        Switch back to the built-in Python core:
 
         >>> import swanlab
-        >>> swanlab.require("core")
+        >>> swanlab.require("core_python")
         >>> swanlab.init()
 
         Configure via environment variable instead:
 
-        >>> # SWANLAB_REQUIRE=core python train.py
+        >>> # SWANLAB_REQUIRE=core_python python train.py
     """
     ...
 
@@ -405,11 +412,16 @@ def get_run() -> Run:
 
 # ── logging ────────────────────────────────────────────────────────────────────
 
-def log(data: Mapping[str, Any], step: Optional[int] = None) -> None:
+def log(data: Mapping[str, Any], step: Optional[int] = None, flush: Optional[bool] = None) -> None:
     """Log metrics and data to the current run.
 
     :param data: Dictionary of metric names and values to log.
     :param step: Optional step number. If not provided, auto-increments.
+    :param flush: Whether to block until all events queued before this call are consumed and
+        submitted to Core. If None (default), uses ``settings.flush``. On retryable Core errors
+        the call returns immediately and buffered records are retried in the background;
+        deterministic rejections follow the existing drop-with-warning behavior. Flush failures
+        never raise from ``log()``.
     :raises RuntimeError: If called without an active run.
 
     Examples:

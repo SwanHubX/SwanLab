@@ -80,6 +80,7 @@ def run_worker(args: argparse.Namespace) -> None:
         probe=swanlab.Settings.Probe(monitor=False),
     )
 
+    mem_before_init = H.process_memory()
     t_init_start = time.perf_counter()
     run = swanlab.init(
         mode="online",
@@ -88,6 +89,8 @@ def run_worker(args: argparse.Namespace) -> None:
         settings=settings,
     )
     init_ms = (time.perf_counter() - t_init_start) * 1000.0
+    mem_after_init = H.process_memory()
+    env_info = H.runtime_env_info(run, core_binary=H.resolve_core_binary(args.core_binary))
     core_pids = H.core_pids(parent_pid=os.getpid())
     _emit_phase("init_done", init_ms=round(init_ms, 2), core_pids=core_pids)
 
@@ -161,6 +164,8 @@ def run_worker(args: argparse.Namespace) -> None:
         "ok": error is None,
         "error": error,
         "core_impl": core_impl,
+        "core_class": env_info["core_class"],
+        "env_info": env_info,
         "isolation_problems": violations,
         "steps": int(args.steps),
         "keys": int(args.keys),
@@ -168,11 +173,16 @@ def run_worker(args: argparse.Namespace) -> None:
         "record_batch": int(args.record_batch),
         "record_interval": float(args.record_interval),
         "init_ms": round(init_ms, 2),
+        "mem_before_init": mem_before_init,
+        "mem_after_init": mem_after_init,
+        "init_rss_delta": mem_after_init["rss"] - mem_before_init["rss"],
+        "init_phys_delta": mem_after_init["phys"] - mem_before_init["phys"],
         "producer_s": round(producer_s, 4),
         "finish_ms": round(finish_ms, 2),
         "total_s": round(total_s, 4),
         "scalar_expected": int(args.steps) * int(args.keys),
         "latency_us": H.latency_stats(latencies),
+        "latency_max_us": round(max(latencies), 2) if latencies else 0.0,
         "latency_head_us": round(latencies[0], 2) if latencies else latency_head_us,
         "run_dir": run_dir_str,
         "local_records": local_counts,
@@ -340,6 +350,7 @@ def run_case(args: argparse.Namespace, core: str, workdir: Path, interpreter: st
             root=child_root,
             cwd=child_cwd,
             core_impl=None if core == "none" else core,
+            core_binary=H.resolve_core_binary(args.core_binary),
         )
         stderr_path = case_dir / "child.stderr.log"
         stdout_lines: List[str] = []
@@ -427,6 +438,29 @@ def run_case(args: argparse.Namespace, core: str, workdir: Path, interpreter: st
         checks.equal("Python core 不应启动 core 进程", len(core_pids), 0)
     if core != "none":
         checks.equal("实际使用的 core 与预期一致", result["core_impl"], expect_impl)
+        env_info = result.get("env_info") or {}
+        if args.expect_version:
+            checks.equal("子进程 swanlab 版本", env_info.get("swanlab_version"), args.expect_version)
+        if args.expect_path:
+            target = str(Path(args.expect_path).expanduser().resolve())
+            checks.add(
+                "子进程 swanlab 导入路径",
+                str(env_info.get("swanlab_file") or "").startswith(target),
+                f"{env_info.get('swanlab_file')} 不在 {target} 下",
+            )
+        expect_class = "CorePython" if core == "python" else "CoreGo"
+        checks.equal("后端实现类名", result.get("core_class"), expect_class)
+        if core == "python":
+            checks.add(
+                "纯 Python core 环境无 grpcio",
+                not env_info.get("grpc_installed") or bool(args.allow_grpc),
+                "发现 grpc" if not args.allow_grpc else "已豁免（交叉核对运行）",
+            )
+        checks.add(
+            "Go core 二进制 SHA256 非空",
+            bool(env_info.get("core_binary_sha256")) if core == "go" else True,
+            f"path={env_info.get('core_binary_path')}",
+        )
         checks.equal("mock 收到标量条数", mock_stats["metrics_by_type"]["scalar"], result["scalar_expected"])
         local = result["local_records"]
         if not args.skip_store:
@@ -497,6 +531,10 @@ def run_case(args: argparse.Namespace, core: str, workdir: Path, interpreter: st
         "media_logged": result.get("media_logged", 0),
         "save_files": result.get("save_files", 0),
         "init_ms": result["init_ms"],
+        "mem_before_init": result.get("mem_before_init"),
+        "mem_after_init": result.get("mem_after_init"),
+        "init_rss_delta": result.get("init_rss_delta"),
+        "init_phys_delta": result.get("init_phys_delta"),
         "producer_s": result["producer_s"],
         "finish_ms": result["finish_ms"],
         "total_s": result["total_s"],
@@ -504,7 +542,10 @@ def run_case(args: argparse.Namespace, core: str, workdir: Path, interpreter: st
         "producer_rec_per_s": round(result["scalar_expected"] / max(result["producer_s"], 1e-9), 1),
         "e2e_rec_per_s": round(result["scalar_expected"] / max(result["total_s"], 1e-9), 1),
         "latency_us": result["latency_us"],
+        "latency_max_us": result.get("latency_max_us", 0.0),
         "latency_head_us": result["latency_head_us"],
+        "core_class": result.get("core_class", ""),
+        "env_info": result.get("env_info", {}),
         "has_phys_footprint": sampler.has_phys_footprint if sampler else False,
         "rss_child_peak": sampler.peak_rss([child_pid], init_at, finish_at) if sampler else 0,
         "rss_core_peak": sampler.peak_rss(core_pids, init_at, finish_at) if sampler else 0,
@@ -569,9 +610,11 @@ def render(records: List[Dict[str, Any]]) -> str:
                 rec["producer_s"],
                 rec["finish_ms"],
                 rec["total_s"],
+                rec.get("spread_pct", 0.0),
                 rec["producer_rec_per_s"],
                 rec["e2e_rec_per_s"],
                 rec["latency_us"]["p99"],
+                rec.get("latency_max_us", 0.0),
                 _fmt_bytes(rec["rss_total_peak"]),
                 _fmt_bytes(rec.get("phys_total_peak", 0)) if rec.get("has_phys_footprint") else "—",
                 _fmt_bytes(rec["run_file_bytes"]),
@@ -584,15 +627,17 @@ def render(records: List[Dict[str, Any]]) -> str:
         "produce(s)",
         "finish(ms)",
         "total(s)",
+        "spread",
         "prod rec/s",
         "e2e rec/s",
         "log p99(us)",
+        "log max(us)",
         "peak RSS",
         "phys RSS",
         "runfile",
         "checks",
     ]
-    out = [H.render_table(headers, rows, widths=[16, 12, 12, 12, 11, 13, 13, 13, 12, 12, 11, 9])]
+    out = [H.render_table(headers, rows, widths=[16, 12, 12, 12, 11, 8, 13, 13, 13, 13, 12, 12, 11, 9])]
     out.append("")
     out.append("  上传状态（0.2s 采样）与 mock 计数：")
     detail_rows = []
@@ -647,14 +692,28 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     parser.add_argument("--skip-store", action="store_true", help="对比 core.skip_store=True")
     parser.add_argument("--media-every", type=int, default=0, help="每 N 步记一张 16x16 图片（0=不开）")
     parser.add_argument("--save-count", type=int, default=0, help="run.save 的文件数（policy=end，0=不开）")
-    parser.add_argument("--repeats", type=int, default=1, help="每个 case 重复次数，取中位数")
+    parser.add_argument("--repeats", type=int, default=1, help="每个 case 正式重复次数，取中位数")
+    parser.add_argument("--warmup", type=int, default=0, help="每组正式计时前丢弃的预热轮数")
     parser.add_argument("--latency-ms", type=int, default=0, help="mock 响应注入的固定延迟")
     parser.add_argument("--interpreter", default=None, help="被测子进程解释器（用于抽跑旧版本）")
+    parser.add_argument(
+        "--core-binary",
+        default=None,
+        help="swanlab-core 路径；none 表示不注入 SWANLAB_CORE_BINARY（用被测包自带二进制）",
+    )
+    parser.add_argument("--expect-version", default=None, help="校验子进程 swanlab.__version__")
+    parser.add_argument("--expect-path", default=None, help="校验子进程 swanlab.__file__ 位于该目录下")
+    parser.add_argument(
+        "--allow-grpc",
+        action="store_true",
+        help="豁免「纯 Python core 环境无 grpcio」检查（跨环境抽检 core_python 时用）",
+    )
+    parser.add_argument("--output-dir", default=None, help="结果 JSON 落盘目录（绝对或相对仓库根）")
     parser.add_argument("--project", default="bench-project")
     parser.add_argument("--experiment", default="bench")
     parser.add_argument("--timeout", type=float, default=3600.0)
     parser.add_argument("--keep", action="store_true", help="保留子进程工作目录")
-    parser.add_argument("--json", default=None, help="结果落盘文件名（写入 tests/benchmark/results）")
+    parser.add_argument("--json", default=None, help="结果落盘文件名（写入 --output-dir 或 tests/benchmark/results）")
     args = parser.parse_args(argv)
 
     preset = SCENARIOS[args.scenario]
@@ -683,6 +742,14 @@ def pick_best(records: List[Dict[str, Any]]) -> Dict[str, Any]:
     return min(records, key=lambda rec: abs(rec["total_s"] - target))
 
 
+def _spread(values: List[float]) -> float:
+    """同一配置多次重复的相对离散度：(max-min)/中位数，百分比。"""
+    if len(values) < 2:
+        return 0.0
+    middle = _median(values)
+    return round((max(values) - min(values)) / middle * 100, 1) if middle else 0.0
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     if args.worker_none:
@@ -698,20 +765,34 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"  SwanLab L2 e2e benchmark  scenario={args.scenario} steps={args.steps} keys={args.keys}")
     print(
         f"  profile={args.profile} record_batch={args.record_batch} "
-        f"record_interval={args.record_interval} skip_store={args.skip_store} repeats={args.repeats}"
+        f"record_interval={args.record_interval} skip_store={args.skip_store} repeats={args.repeats} warmup={args.warmup}"
     )
     print(f"  core={','.join(cores)}  workdir={workdir}")
+    print(f"  interpreter={interpreter}  core_binary={args.core_binary or '(repo default)'}")
 
-    environment = H.environment_info()
+    environment = H.environment_info(core_binary=H.resolve_core_binary(args.core_binary))
+    if args.core != "none":
+        probe = H.probe_runtime(interpreter, args.expect_version, args.expect_path)
+        environment["runtime_probe"] = probe
+        print(
+            f"  自检：ver={probe['swanlab_version']} py={probe['python_version']} "
+            f"grpc={probe['grpc_installed']} path={probe['swanlab_file']}"
+        )
     records: List[Dict[str, Any]] = []
     try:
         for core in cores:
             runs: List[Dict[str, Any]] = []
+            for index in range(max(0, int(args.warmup))):
+                print(f"  ... core={core} warmup={index + 1}/{args.warmup}（不计入结果）", flush=True)
+                run_case(args, core, workdir, interpreter)
             for index in range(max(1, args.repeats)):
                 print(f"  ... core={core} repeat={index + 1}/{args.repeats}", flush=True)
                 runs.append(run_case(args, core, workdir, interpreter))
             best = pick_best(runs)
             best["all_totals_s"] = [rec["total_s"] for rec in runs]
+            best["all_finish_ms"] = [rec["finish_ms"] for rec in runs]
+            best["spread_pct"] = _spread([rec["total_s"] for rec in runs])
+            best["spread_finish_pct"] = _spread([rec["finish_ms"] for rec in runs])
             records.append(best)
     finally:
         if not args.keep:
@@ -732,7 +813,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     payload = {"env": environment, "args": vars(args), "records": records}
     name = args.json or f"e2e-{args.scenario}-{args.profile}"
-    path = H.write_result(payload, name)
+    path = H.write_result(payload, name, output_dir=args.output_dir)
     print(f"\n  结果已写入 {path}")
 
     return 0 if all(rec["ok"] for rec in records) else 1

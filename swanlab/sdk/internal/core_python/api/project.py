@@ -7,10 +7,11 @@
 
 from typing import Optional
 
-from swanlab.deprecated.project import get_or_create_old_project
 from swanlab.exceptions import ApiError
 from swanlab.sdk.internal.core_python import client
 from swanlab.sdk.typings.core_python.api.project import ProjectType
+
+from .legacy import get_or_create_old_project
 
 
 def get_or_create_project(

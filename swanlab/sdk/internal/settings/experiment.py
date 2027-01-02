@@ -183,6 +183,16 @@ class RunSettings(BaseModel):
     If the generated directory name conflicts with an existing one, a new name will be generated after a short delay, up to this many times.
     """
 
+    max_buffered_records: int = Field(default=1_000_000, gt=0)
+    """
+    Maximum number of buffered records in the Python background consumer before dropping new records.
+    """
+
+    max_buffered_bytes: int = Field(default=512 * 1024 * 1024, gt=0)
+    """
+    Maximum serialized bytes of buffered records in the Python background consumer before dropping new records.
+    """
+
     @model_validator(mode="before")
     @classmethod
     def force_resume_for_parallel(cls, data: Any) -> Any:

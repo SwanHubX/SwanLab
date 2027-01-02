@@ -6,15 +6,10 @@
 """
 
 from abc import ABC, abstractmethod
-from enum import Enum
 
 from swanlab.proto.swanlab.grpc.probe.v1.probe_pb2 import DeliverProbeStartRequest, GetMetadataSnapshotResponse
 from swanlab.sdk.internal.pkg import safe
-
-
-class ProbeEnum(str, Enum):
-    PROBE_PYTHON = "ProbePython"
-    PROBE = "Probe"
+from swanlab.sdk.typings.backend import ProbeEnum as ProbeEnum
 
 
 class ProbeProtocol(ABC):

@@ -3,7 +3,9 @@ package api
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,31 @@ import (
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/clienttest"
 )
+
+// captureStderr 捕获 fn 执行期间写到 os.Stderr 的内容。
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	old := os.Stderr
+	os.Stderr = w
+	done := make(chan string, 1)
+	go func() {
+		b, _ := io.ReadAll(r)
+		done <- string(b)
+	}()
+	defer func() { os.Stderr = old }()
+
+	fn()
+
+	os.Stderr = old
+	_ = w.Close()
+	out := <-done
+	_ = r.Close()
+	return out
+}
 
 // TestCreateExperimentCreatesNew 覆盖 201 分支：新建实验以「发起请求的当前 UTC 时间」
 // 作为 createdAt，且缺失字段从请求体中剔除。
@@ -165,6 +192,42 @@ func TestCreateExperimentResumeMustRequiresExisting(t *testing.T) {
 	}
 }
 
+func TestResumeMustChecksLookupBeforePost(t *testing.T) {
+	for _, body := range []string{"", "<html>bad gateway</html>", "null", "[]", "{}", `{"cuid":42}`, `{"ok":true}`, `{"code":"not_found","message":"no run"}`} {
+		t.Run(body, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.Handle(http.MethodGet, "/api/project/alice/demo/runs/r", func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, body)
+			})
+			svc, _ := newTestClient(t, cloud, client.Options{})
+			_, _, err := svc.CreateOrResumeExperiment(context.Background(), CreateExperimentParams{
+				Username: "alice", Project: "demo", Name: "demo", RunID: "r", Resume: ResumeMust,
+			})
+			if !client.IsInvalidResponse(err) || cloud.CountFor(http.MethodPost, "/api/project/alice/demo/experiment") != 0 {
+				t.Fatalf("lookup %q: got %v, want protocol error before POST", body, err)
+			}
+		})
+	}
+}
+
+func TestResumeMustAllowsPartialLookupButRejectsCreation(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	svc, _ := newTestClient(t, cloud, client.Options{})
+	params := CreateExperimentParams{Username: "alice", Project: "demo", Name: "demo", RunID: "r", Resume: ResumeMust}
+	cloud.ServeExperiment(clienttest.ExperimentSpec{Cuid: "r", Status: http.StatusOK, CreatedAt: "2026-01-02T00:00:00Z"})
+	for _, data := range []map[string]string{{"cuid": "r"}, {"name": "legacy"}, {"createdAt": "2026-01-02T00:00:00Z"}} {
+		cloud.ServeJSON(http.MethodGet, "/api/project/alice/demo/runs/r", http.StatusOK, data)
+		if _, created, err := svc.CreateOrResumeExperiment(context.Background(), params); err != nil || created {
+			t.Fatalf("lookup %v: created=%t err=%v", data, created, err)
+		}
+	}
+	// 即便新建响应体为空，也不能将其归类为允许重试的普通协议错误。
+	cloud.ServeJSON(http.MethodPost, "/api/project/alice/demo/experiment", http.StatusCreated, nil)
+	if _, _, err := svc.CreateOrResumeExperiment(context.Background(), params); !errors.Is(err, ErrResumeCreated) {
+		t.Fatalf("unexpected creation: got %v, want ErrResumeCreated", err)
+	}
+}
+
 // TestCreateExperimentResumeMustRequiresRunID 覆盖 resume=must 时缺少 run_id。
 func TestCreateExperimentResumeMustRequiresRunID(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
@@ -242,7 +305,7 @@ func TestGetOrCreateProjectCreates(t *testing.T) {
 }
 
 // TestGetOrCreateProjectFallsBackToLegacy 覆盖旧后端：新接口 404 时调用旧接口，
-// 409（已存在）视为成功。
+// 409（已存在）视为成功，并打印与 Python 端相同的告警。
 func TestGetOrCreateProjectFallsBackToLegacy(t *testing.T) {
 	cloud := clienttest.NewCloud(t)
 	var created bool
@@ -260,8 +323,15 @@ func TestGetOrCreateProjectFallsBackToLegacy(t *testing.T) {
 	})
 
 	svc, _ := newTestClient(t, cloud, client.Options{})
-	if _, err := svc.GetOrCreateProject(context.Background(), "alice", "demo", false); err != nil {
-		t.Fatalf("get or create project: %v", err)
+	var projectErr error
+	stderr := captureStderr(t, func() {
+		_, projectErr = svc.GetOrCreateProject(context.Background(), "alice", "demo", false)
+	})
+	if projectErr != nil {
+		t.Fatalf("get or create project: %v", projectErr)
+	}
+	if !strings.Contains(stderr, legacyProjectWarning) {
+		t.Fatalf("stderr = %q, want it to contain %q", stderr, legacyProjectWarning)
 	}
 	legacyReqs := cloud.RequestsFor(http.MethodPost, "/api/project")
 	if len(legacyReqs) != 1 {
@@ -310,6 +380,45 @@ func TestExperimentSummary(t *testing.T) {
 	}
 }
 
+func TestExperimentSummaryRejectsInvalidData(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body any
+	}{
+		{"null", nil},
+		{"error envelope", map[string]any{"code": "server_error", "message": "summary unavailable"}},
+		{"missing step", map[string]any{"scalar": []map[string]any{{"key": "loss"}}}},
+		{"null step", map[string]any{"log": []map[string]any{{"step": nil}}}},
+		{"negative step", map[string]any{"media": []ColumnStep{{Key: "img", Step: -1}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cloud := clienttest.NewCloud(t)
+			cloud.ServeJSON(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-1", http.StatusOK, tc.body)
+			svc, _ := newTestClient(t, cloud, client.Options{})
+			_, err := svc.ExperimentSummary(context.Background(), "proj-1", "exp-1", "2026-01-02T03:04:05Z")
+			if !client.IsInvalidResponse(err) {
+				t.Fatalf("experiment summary error = %v, want ErrInvalidResponse", err)
+			}
+		})
+	}
+}
+
+func TestExperimentSummaryAllowsEmptyGroups(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	svc, _ := newTestClient(t, cloud, client.Options{})
+	for _, body := range []map[string]any{
+		{},
+		{"scalar": nil},
+		{"code": "ok", "message": "empty", "log": nil},
+		{"extra": "extension"},
+	} {
+		cloud.ServeSummary("proj-1", "exp-1", body)
+		if _, err := svc.ExperimentSummary(context.Background(), "proj-1", "exp-1", "2026-01-02T03:04:05Z"); err != nil {
+			t.Fatalf("summary %v rejected: %v", body, err)
+		}
+	}
+}
+
 // TestExperimentSummaryRejectsInvalidCreatedAt 覆盖 createdAt 非法：直接报错，
 // 不回退到全历史扫描。
 func TestExperimentSummaryRejectsInvalidCreatedAt(t *testing.T) {
@@ -317,6 +426,8 @@ func TestExperimentSummaryRejectsInvalidCreatedAt(t *testing.T) {
 	svc, _ := newTestClient(t, cloud, client.Options{})
 	if _, err := svc.ExperimentSummary(context.Background(), "proj-1", "exp-1", ""); err == nil {
 		t.Fatal("expected error for empty createdAt")
+	} else if !client.IsInvalidResponse(err) {
+		t.Fatalf("err = %v, want ErrInvalidResponse so startup treats it as a cloud failure", err)
 	}
 	if got := cloud.CountFor(http.MethodGet, "/api/house/metrics/summaries/proj-1/exp-1"); got != 0 {
 		t.Fatalf("summary requests = %d, want 0", got)

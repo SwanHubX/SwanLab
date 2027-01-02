@@ -13,17 +13,13 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/swanhubx/swanlab/core/internal/client"
 	"github.com/swanhubx/swanlab/core/internal/clienttest"
+	"github.com/swanhubx/swanlab/core/internal/pkg/rpcstatus"
 	"github.com/swanhubx/swanlab/core/internal/server"
 	"github.com/swanhubx/swanlab/core/internal/store"
 	"github.com/swanhubx/swanlab/core/internal/syncer"
@@ -154,64 +150,54 @@ func (f *fakeSyncManager) Disconnect(ctx context.Context, sessionID string) erro
 }
 
 type syncTestEnv struct {
-	syncClient corev1.CoreSyncServiceClient
-	coreClient corev1.CoreServiceClient
-	ctrl       *server.Controller
-	svc        *SyncService
-	mgr        *fakeSyncManager
-	lis        *bufconn.Listener
-}
-
-func dialSyncBufconn(
-	t *testing.T,
-	lis *bufconn.Listener,
-) (*grpc.ClientConn, corev1.CoreServiceClient, corev1.CoreSyncServiceClient) {
-	t.Helper()
-	conn, err := grpc.NewClient(
-		"passthrough:///bufnet",
-		grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) {
-			return lis.DialContext(context.Background())
-		}),
-	)
-	if err != nil {
-		t.Fatalf("grpc.NewClient: %v", err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	return conn, corev1.NewCoreServiceClient(conn), corev1.NewCoreSyncServiceClient(conn)
+	client *httpTestClient
+	ctrl   *server.Controller
+	svc    *SyncService
+	mgr    *fakeSyncManager
+	addr   string
 }
 
 func newSyncTestEnv(t *testing.T, tracked bool) *syncTestEnv {
 	t.Helper()
-	var opts []grpc.ServerOption
+	var cfg server.Config
 	var tracker *server.ConnTracker
 	if tracked {
 		tracker = server.NewConnTracker()
-		opts = append(opts, grpc.StatsHandler(tracker))
+		cfg.ConnContext = tracker.ConnContext
+		cfg.ConnState = tracker.ConnState
 	}
-	g := grpc.NewServer(opts...)
-	ctrl := server.NewController(g, 2*time.Second)
+	srv := server.NewServer(cfg)
+	ctrl := server.NewController(srv, 2*time.Second)
 	mgr := newFakeSyncManager()
 	svc := NewSyncService(ctrl, mgr)
-	svc.Register(g)
+	server.RegisterSyncService(srv, svc)
 	if tracker != nil {
 		tracker.SetOnDisconnect(svc.HandleConnDisconnect)
 	}
-	lis := bufconn.Listen(bufconnSize)
-	go func() { _ = g.Serve(lis) }()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(lis)
+	}()
+	client := newHTTPTestClient(t, lis.Addr().String())
 	t.Cleanup(func() {
+		_ = client.Close()
 		_ = svc.WaitDisconnectCleanups(context.Background())
 		ctrl.Shutdown("test-cleanup")
 		<-ctrl.Done()
+		_ = lis.Close()
+		<-serveDone
 	})
-	_, coreCli, syncCli := dialSyncBufconn(t, lis)
 	return &syncTestEnv{
-		syncClient: syncCli,
-		coreClient: coreCli,
-		ctrl:       ctrl,
-		svc:        svc,
-		mgr:        mgr,
-		lis:        lis,
+		client: client,
+		ctrl:   ctrl,
+		svc:    svc,
+		mgr:    mgr,
+		addr:   lis.Addr().String(),
 	}
 }
 
@@ -219,7 +205,7 @@ func TestSyncServiceFullLifecycleWithFake(t *testing.T) {
 	env := newSyncTestEnv(t, false)
 	ctx := callCtx(t)
 
-	startResp, err := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+	startResp, err := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 		CoreSettings: validSettings(t),
 		Workspace:    "ws-override",
 		Project:      "proj-override",
@@ -229,17 +215,17 @@ func TestSyncServiceFullLifecycleWithFake(t *testing.T) {
 		t.Fatalf("DeliverSyncStart: resp=%v err=%v", startResp, err)
 	}
 
-	flushResp, err := env.syncClient.DeliverSyncFlush(ctx, &emptypb.Empty{})
+	flushResp, err := env.client.DeliverSyncFlush(ctx, &emptypb.Empty{})
 	if err != nil || !flushResp.GetSuccess() || flushResp.GetPath() != "/ws/proj/run-1" {
 		t.Fatalf("DeliverSyncFlush: resp=%v err=%v", flushResp, err)
 	}
 
-	statsResp, err := env.syncClient.GetOperationStats(ctx, &emptypb.Empty{})
+	statsResp, err := env.client.SyncGetOperationStats(ctx, &emptypb.Empty{})
 	if err != nil || !statsResp.GetSuccess() || statsResp.GetStats().GetTotalRecords() != 4 {
 		t.Fatalf("GetOperationStats: resp=%v err=%v", statsResp, err)
 	}
 
-	confirmResp, err := env.syncClient.ConfirmSyncFinish(ctx, &emptypb.Empty{})
+	confirmResp, err := env.client.ConfirmSyncFinish(ctx, &emptypb.Empty{})
 	if err != nil || !confirmResp.GetSuccess() {
 		t.Fatalf("ConfirmSyncFinish: resp=%v err=%v", confirmResp, err)
 	}
@@ -252,12 +238,12 @@ func TestSyncServiceFullLifecycleWithFake(t *testing.T) {
 	env.mgr.mu.Unlock()
 
 	// ConfirmSyncFinish 后会话已解绑，再次查询统计返回 Success=false，Flush 返回 FailedPrecondition。
-	postStats, err := env.syncClient.GetOperationStats(ctx, &emptypb.Empty{})
+	postStats, err := env.client.SyncGetOperationStats(ctx, &emptypb.Empty{})
 	if err != nil || postStats.GetSuccess() {
 		t.Fatalf("post-confirm GetOperationStats = (%v, %v), want Success=false", postStats, err)
 	}
-	if _, err := env.syncClient.DeliverSyncFlush(ctx, &emptypb.Empty{}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("post-confirm DeliverSyncFlush code = %v, want FailedPrecondition", status.Code(err))
+	if _, err := env.client.DeliverSyncFlush(ctx, &emptypb.Empty{}); rpcstatus.CodeOf(err) != rpcstatus.FailedPrecondition {
+		t.Fatalf("post-confirm DeliverSyncFlush code = %v, want FailedPrecondition", rpcstatus.CodeOf(err))
 	}
 }
 
@@ -265,34 +251,34 @@ func TestSyncServiceProtocolPreconditions(t *testing.T) {
 	env := newSyncTestEnv(t, false)
 	ctx := callCtx(t)
 
-	if _, err := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{}); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("nil CoreSettings code = %v, want InvalidArgument", status.Code(err))
+	if _, err := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{}); rpcstatus.CodeOf(err) != rpcstatus.InvalidArgument {
+		t.Fatalf("nil CoreSettings code = %v, want InvalidArgument", rpcstatus.CodeOf(err))
 	}
-	if _, err := env.syncClient.DeliverSyncFlush(ctx, &emptypb.Empty{}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("flush before start code = %v, want FailedPrecondition", status.Code(err))
+	if _, err := env.client.DeliverSyncFlush(ctx, &emptypb.Empty{}); rpcstatus.CodeOf(err) != rpcstatus.FailedPrecondition {
+		t.Fatalf("flush before start code = %v, want FailedPrecondition", rpcstatus.CodeOf(err))
 	}
-	if _, err := env.syncClient.ConfirmSyncFinish(ctx, &emptypb.Empty{}); status.Code(err) != codes.FailedPrecondition {
-		t.Fatalf("confirm before start code = %v, want FailedPrecondition", status.Code(err))
+	if _, err := env.client.ConfirmSyncFinish(ctx, &emptypb.Empty{}); rpcstatus.CodeOf(err) != rpcstatus.FailedPrecondition {
+		t.Fatalf("confirm before start code = %v, want FailedPrecondition", rpcstatus.CodeOf(err))
 	}
-	statsResp, err := env.syncClient.GetOperationStats(ctx, &emptypb.Empty{})
+	statsResp, err := env.client.SyncGetOperationStats(ctx, &emptypb.Empty{})
 	if err != nil || statsResp.GetSuccess() {
 		t.Fatalf("stats before start = (%v, %v), want Success=false", statsResp, err)
 	}
 
-	if resp, startErr := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+	if resp, startErr := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 		CoreSettings: validSettings(t),
 	}); startErr != nil || !resp.GetSuccess() {
 		t.Fatalf("DeliverSyncStart: resp=%v err=%v", resp, startErr)
 	}
-	if _, dupErr := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+	if _, dupErr := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 		CoreSettings: validSettings(t),
-	}); status.Code(dupErr) != codes.FailedPrecondition {
-		t.Fatalf("duplicate DeliverSyncStart code = %v, want FailedPrecondition", status.Code(dupErr))
+	}); rpcstatus.CodeOf(dupErr) != rpcstatus.FailedPrecondition {
+		t.Fatalf("duplicate DeliverSyncStart code = %v, want FailedPrecondition", rpcstatus.CodeOf(dupErr))
 	}
 
 	env.ctrl.Lifecycle().BeginStopping()
-	if _, stopErr := env.syncClient.DeliverSyncFlush(ctx, &emptypb.Empty{}); status.Code(stopErr) != codes.FailedPrecondition {
-		t.Fatalf("flush while stopping code = %v, want FailedPrecondition", status.Code(stopErr))
+	if _, stopErr := env.client.DeliverSyncFlush(ctx, &emptypb.Empty{}); rpcstatus.CodeOf(stopErr) != rpcstatus.FailedPrecondition {
+		t.Fatalf("flush while stopping code = %v, want FailedPrecondition", rpcstatus.CodeOf(stopErr))
 	}
 }
 
@@ -307,11 +293,11 @@ func TestSyncServiceErrorMappings(t *testing.T) {
 			fmt.Errorf("%w: reversed step", syncer.ErrInvalidSyncRange),
 		} {
 			env.mgr.startErr = domainErr
-			resp, err := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+			resp, err := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 				CoreSettings: validSettings(t),
 			})
 			if err != nil {
-				t.Fatalf("DeliverSyncStart unexpected gRPC error: %v", err)
+				t.Fatalf("DeliverSyncStart unexpected RPC error: %v", err)
 			}
 			if resp.GetSuccess() || !strings.Contains(resp.GetMessage(), domainErr.Error()) {
 				t.Fatalf("DeliverSyncStart = %+v, want Success=false containing %q", resp, domainErr.Error())
@@ -319,11 +305,11 @@ func TestSyncServiceErrorMappings(t *testing.T) {
 		}
 
 		env.mgr.startErr = syncer.ErrTooManySessions
-		_, err := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+		_, err := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 			CoreSettings: validSettings(t),
 		})
-		if status.Code(err) != codes.ResourceExhausted {
-			t.Fatalf("ErrTooManySessions code = %v, want ResourceExhausted", status.Code(err))
+		if rpcstatus.CodeOf(err) != rpcstatus.ResourceExhausted {
+			t.Fatalf("ErrTooManySessions code = %v, want ResourceExhausted", rpcstatus.CodeOf(err))
 		}
 	})
 
@@ -331,37 +317,37 @@ func TestSyncServiceErrorMappings(t *testing.T) {
 		env := newSyncTestEnv(t, false)
 		ctx := callCtx(t)
 
-		if _, err := env.syncClient.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+		if _, err := env.client.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 			CoreSettings: validSettings(t),
 		}); err != nil {
 			t.Fatalf("DeliverSyncStart: %v", err)
 		}
 
 		env.mgr.flushErr = errors.New("403 forbidden")
-		flushResp, err := env.syncClient.DeliverSyncFlush(ctx, &emptypb.Empty{})
+		flushResp, err := env.client.DeliverSyncFlush(ctx, &emptypb.Empty{})
 		if err != nil {
-			t.Fatalf("DeliverSyncFlush unexpected gRPC error: %v", err)
+			t.Fatalf("DeliverSyncFlush unexpected RPC error: %v", err)
 		}
 		if flushResp.GetSuccess() || !strings.Contains(flushResp.GetMessage(), "403 forbidden") {
 			t.Fatalf("DeliverSyncFlush = %+v, want Success=false", flushResp)
 		}
 
 		env.mgr.flushErr = syncer.ErrInvalidState
-		if _, stErr := env.syncClient.DeliverSyncFlush(ctx, &emptypb.Empty{}); status.Code(stErr) != codes.FailedPrecondition {
-			t.Fatalf("flush ErrInvalidState code = %v, want FailedPrecondition", status.Code(stErr))
+		if _, stErr := env.client.DeliverSyncFlush(ctx, &emptypb.Empty{}); rpcstatus.CodeOf(stErr) != rpcstatus.FailedPrecondition {
+			t.Fatalf("flush ErrInvalidState code = %v, want FailedPrecondition", rpcstatus.CodeOf(stErr))
 		}
 
 		env.mgr.flushErr = nil
 		env.mgr.confirmResult = syncer.ConfirmResult{Success: false, Message: "stop failed"}
-		confirmResp, err := env.syncClient.ConfirmSyncFinish(ctx, &emptypb.Empty{})
+		confirmResp, err := env.client.ConfirmSyncFinish(ctx, &emptypb.Empty{})
 		if err != nil {
-			t.Fatalf("ConfirmSyncFinish unexpected gRPC error: %v", err)
+			t.Fatalf("ConfirmSyncFinish unexpected RPC error: %v", err)
 		}
 		if confirmResp.GetSuccess() || confirmResp.GetMessage() != "stop failed" {
 			t.Fatalf("ConfirmSyncFinish = %+v, want Success=false stop failed", confirmResp)
 		}
-		if _, afterErr := env.syncClient.ConfirmSyncFinish(ctx, &emptypb.Empty{}); status.Code(afterErr) != codes.FailedPrecondition {
-			t.Fatalf("ConfirmSyncFinish after unbind code = %v, want FailedPrecondition", status.Code(afterErr))
+		if _, afterErr := env.client.ConfirmSyncFinish(ctx, &emptypb.Empty{}); rpcstatus.CodeOf(afterErr) != rpcstatus.FailedPrecondition {
+			t.Fatalf("ConfirmSyncFinish after unbind code = %v, want FailedPrecondition", rpcstatus.CodeOf(afterErr))
 		}
 	})
 }
@@ -376,22 +362,22 @@ func TestSyncServiceDisconnectIsolatesClientsAndCancelsPendingStart(t *testing.T
 		env.mgr.disconnectNotify = disconnectedCh
 		env.mgr.mu.Unlock()
 
-		connA, _, syncA := dialSyncBufconn(t, env.lis)
+		syncA := newHTTPTestClient(t, env.addr)
 		if _, err := syncA.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 			CoreSettings: validSettings(t),
 		}); err != nil {
 			t.Fatalf("A DeliverSyncStart: %v", err)
 		}
 
-		_, _, syncB := dialSyncBufconn(t, env.lis)
+		syncB := newHTTPTestClient(t, env.addr)
 		if _, err := syncB.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 			CoreSettings: validSettings(t),
 		}); err != nil {
 			t.Fatalf("B DeliverSyncStart: %v", err)
 		}
 
-		if err := connA.Close(); err != nil {
-			t.Fatalf("close connA: %v", err)
+		if err := syncA.Close(); err != nil {
+			t.Fatalf("close syncA: %v", err)
 		}
 		select {
 		case got := <-disconnectedCh:
@@ -399,7 +385,7 @@ func TestSyncServiceDisconnectIsolatesClientsAndCancelsPendingStart(t *testing.T
 				t.Fatalf("disconnected session = %q, want sync-1", got)
 			}
 		case <-time.After(callTimeout):
-			t.Fatal("timed out waiting for connA sync disconnect cleanup")
+			t.Fatal("timed out waiting for syncA disconnect cleanup")
 		}
 
 		if _, err := syncB.DeliverSyncFlush(ctx, &emptypb.Empty{}); err != nil {
@@ -412,7 +398,7 @@ func TestSyncServiceDisconnectIsolatesClientsAndCancelsPendingStart(t *testing.T
 
 	t.Run("disconnect during DeliverSyncStart cleans orphan session", func(t *testing.T) {
 		env := newSyncTestEnv(t, true)
-		conn, _, syncCli := dialSyncBufconn(t, env.lis)
+		syncCli := newHTTPTestClient(t, env.addr)
 
 		enteredStart := make(chan struct{})
 		releaseStart := make(chan struct{})
@@ -435,13 +421,13 @@ func TestSyncServiceDisconnectIsolatesClientsAndCancelsPendingStart(t *testing.T
 		}()
 
 		<-enteredStart
-		if err := conn.Close(); err != nil {
-			t.Fatalf("conn.Close: %v", err)
+		if err := syncCli.Close(); err != nil {
+			t.Fatalf("syncCli.Close: %v", err)
 		}
 		close(releaseStart)
 
-		if err := <-errCh; status.Code(err) != codes.Canceled {
-			t.Fatalf("DeliverSyncStart after disconnect code = %v, want Canceled (err=%v)", status.Code(err), err)
+		if err := <-errCh; rpcstatus.CodeOf(err) != rpcstatus.Canceled {
+			t.Fatalf("DeliverSyncStart after disconnect code = %v, want Canceled (err=%v)", rpcstatus.CodeOf(err), err)
 		}
 		select {
 		case sid := <-disconnectedCh:
@@ -467,13 +453,13 @@ func TestSyncServiceDisconnectIsolatesClientsAndCancelsPendingStart(t *testing.T
 		}
 		env.mgr.mu.Unlock()
 
-		conn, _, syncCli := dialSyncBufconn(t, env.lis)
+		syncCli := newHTTPTestClient(t, env.addr)
 		if _, err := syncCli.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 			CoreSettings: validSettings(t),
 		}); err != nil {
 			t.Fatalf("DeliverSyncStart: %v", err)
 		}
-		_ = conn.Close()
+		_ = syncCli.Close()
 		<-cleanupStarted
 
 		waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
@@ -559,8 +545,11 @@ func TestSyncServiceEndToEndWithRealSyncer(t *testing.T) {
 	}
 
 	tracker := server.NewConnTracker()
-	g := grpc.NewServer(grpc.StatsHandler(tracker))
-	ctrl := server.NewController(g, 2*time.Second)
+	srv := server.NewServer(server.Config{
+		ConnContext: tracker.ConnContext,
+		ConnState:   tracker.ConnState,
+	})
+	ctrl := server.NewController(srv, 2*time.Second)
 	coreMgr := newFakeManager()
 	coreSvc := NewCoreService(ctrl, coreMgr)
 	syncMgr := syncer.NewManager(syncer.Options{HTTP: client.Options{Version: "test"}})
@@ -569,21 +558,31 @@ func TestSyncServiceEndToEndWithRealSyncer(t *testing.T) {
 		coreSvc.HandleConnDisconnect(connID)
 		syncSvc.HandleConnDisconnect(connID)
 	})
-	coreSvc.Register(g)
-	syncSvc.Register(g)
+	server.RegisterCoreService(srv, coreSvc)
+	server.RegisterSyncService(srv, syncSvc)
 
-	lis := bufconn.Listen(bufconnSize)
-	go func() { _ = g.Serve(lis) }()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		_ = srv.Serve(lis)
+	}()
+	cli := newHTTPTestClient(t, lis.Addr().String())
 	t.Cleanup(func() {
+		_ = cli.Close()
 		_ = syncSvc.WaitDisconnectCleanups(context.Background())
 		_ = syncMgr.Shutdown(context.Background())
 		ctrl.Shutdown("e2e-cleanup")
 		<-ctrl.Done()
+		_ = lis.Close()
+		<-serveDone
 	})
 
-	_, coreCli, syncCli := dialSyncBufconn(t, lis)
 	ctx := callCtx(t)
-	if _, spErr := coreCli.SpinupService(ctx, &corev1.SpinupServiceRequest{}); spErr != nil {
+	if _, spErr := cli.SpinupService(ctx, &corev1.SpinupServiceRequest{}); spErr != nil {
 		t.Fatalf("SpinupService: %v", spErr)
 	}
 
@@ -592,7 +591,7 @@ func TestSyncServiceEndToEndWithRealSyncer(t *testing.T) {
 	settings.ApiHost = cloud.URL()
 	settings.ApiKey = "test-api-key"
 
-	startResp, err := syncCli.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
+	startResp, err := cli.DeliverSyncStart(ctx, &corev1.DeliverSyncStartRequest{
 		CoreSettings: settings,
 		Project:      "proj-sync",
 		Id:           "target-run",
@@ -601,17 +600,17 @@ func TestSyncServiceEndToEndWithRealSyncer(t *testing.T) {
 		t.Fatalf("DeliverSyncStart: resp=%v err=%v", startResp, err)
 	}
 
-	flushResp, err := syncCli.DeliverSyncFlush(ctx, &emptypb.Empty{})
+	flushResp, err := cli.DeliverSyncFlush(ctx, &emptypb.Empty{})
 	if err != nil || !flushResp.GetSuccess() || flushResp.GetPath() != "/@alice/proj-sync/exp-slug" {
 		t.Fatalf("DeliverSyncFlush: resp=%v err=%v", flushResp, err)
 	}
 
-	statsResp, err := syncCli.GetOperationStats(ctx, &emptypb.Empty{})
+	statsResp, err := cli.SyncGetOperationStats(ctx, &emptypb.Empty{})
 	if err != nil || !statsResp.GetSuccess() || statsResp.GetStats() == nil {
 		t.Fatalf("GetOperationStats: resp=%v err=%v", statsResp, err)
 	}
 
-	confirmResp, err := syncCli.ConfirmSyncFinish(ctx, &emptypb.Empty{})
+	confirmResp, err := cli.ConfirmSyncFinish(ctx, &emptypb.Empty{})
 	if err != nil || !confirmResp.GetSuccess() {
 		t.Fatalf("ConfirmSyncFinish: resp=%v err=%v", confirmResp, err)
 	}

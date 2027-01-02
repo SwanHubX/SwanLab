@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/swanhubx/swanlab/core/internal/pkg/builder"
@@ -38,6 +39,86 @@ type ResumeResult struct {
 	GlobalSystemStep int64
 }
 
+// ResumeWatermarks 保存恢复启动前各列已落盘的最高 step 和终端行号。
+// 断网期间新写的记录不能证明之前已追平云端。
+type ResumeWatermarks struct {
+	records int64
+	epoch   int64
+	columns map[string]columnWatermark
+}
+
+type columnWatermark struct {
+	kind Kind
+	step int64
+}
+
+// 摘要中的媒体列只有占位类型，比较指标类别即可。
+func checkResumeKind(key string, local, cloud Kind) error {
+	if local != cloud {
+		return fmt.Errorf("metric %q: %w between cloud and local history", key, ErrTypeMismatch)
+	}
+	return nil
+}
+
+// HasRecovery 表示本次重建需要恢复前一次未完成的云端核验。
+func (r *RebuildResult) HasRecovery() bool {
+	return r != nil && r.recovery != nil
+}
+
+// BeginResume 在接受新记录前保存各列最高 step，并开始跟踪新增记录的最低 step。
+// 重启时复用首次断网前的快照，保留重建过程中已发现的待核验记录。
+func (r *RebuildResult) BeginResume() ResumeWatermarks {
+	if r == nil || r.Metrics == nil {
+		return ResumeWatermarks{}
+	}
+	if r.recovery != nil {
+		return *r.recovery
+	}
+	return r.snapshot()
+}
+
+func (r *RebuildResult) snapshot() ResumeWatermarks {
+	w := ResumeWatermarks{records: r.Records, epoch: r.Epoch, columns: make(map[string]columnWatermark, r.Metrics.Len())}
+	for key, m := range r.Metrics.metrics {
+		step := m.minStep
+		if !m.steps.IsEmpty() {
+			step = max(step, int64(m.steps.Maximum()))
+		}
+		w.columns[key] = columnWatermark{kind: m.kind, step: step}
+		m.pendingMin = MaxStep + 1
+	}
+	return w
+}
+
+// ApplyResume 只在全部列校验通过后抬升云端水位。调用方须持有会话写锁，避免检查后又插入旧 step。
+func (w ResumeWatermarks) ApplyResume(current *RunMetrics, cloud *ResumeResult) error {
+	if cloud.ConsoleEpoch > w.epoch {
+		return fmt.Errorf("cloud console epoch %d exceeds local epoch %d", cloud.ConsoleEpoch, w.epoch)
+	}
+	for key, m := range cloud.Metrics.metrics {
+		local, ok := w.columns[key]
+		if !ok {
+			return fmt.Errorf("cloud metric %q has no local history", key)
+		}
+		if err := checkResumeKind(key, local.kind, m.kind); err != nil {
+			return err
+		}
+		if m.minStep > local.step {
+			return fmt.Errorf("metric %q: cloud step %d exceeds local step %d", key, m.minStep, local.step)
+		}
+		// 本地位图可能稀疏。断网期间显式补写的较小 step 也可能落在云端已有历史内。
+		if step := current.metrics[key].pendingMin; step <= m.minStep {
+			return fmt.Errorf("metric %q: pending step %d overlaps cloud history through step %d", key, step, m.minStep)
+		}
+	}
+	for key, m := range cloud.Metrics.metrics {
+		mt := current.metrics[key]
+		mt.minStep = max(mt.minStep, m.minStep)
+		mt.pendingMin = 0
+	}
+	return nil
+}
+
 // NewFromSummary 依据云端实验摘要恢复指标状态机：
 //
 //   - 媒体列构建 UNSPECIFIED 占位列，min_step 置为云端已到达的 step；
@@ -47,8 +128,12 @@ type ResumeResult struct {
 //
 // 摘要中出现重复 key 视为云端数据异常，返回错误。
 func NewFromSummary(s *Summary) (*ResumeResult, error) {
-	return MergeSummary(nil, s)
+	res := &ResumeResult{Metrics: New(), GlobalStep: -1, GlobalSystemStep: -1}
+	return mergeSummary(res, s)
 }
+
+// ErrReplayConflict 表示断网期间保存的记录无法安全补传到已有云端历史。
+var ErrReplayConflict = errors.New("cannot safely replay unverified local records")
 
 // MergeSummary 把本地 Rebuild 结果与可选云端摘要合并：
 //
@@ -65,6 +150,22 @@ func MergeSummary(local *RebuildResult, s *Summary) (*ResumeResult, error) {
 		res.GlobalStep = local.GlobalStep
 		res.GlobalSystemStep = local.GlobalSystemStep
 	}
+	if s != nil && local.HasRecovery() && local.recovery.records < local.Records {
+		// 正常联网重启也必须先核验上次断网写入的记录。云端不能领先或新增列，
+		// 因此检查通过后全局步数和日志行号沿用本地值即可。
+		cloud, err := NewFromSummary(s)
+		if err != nil {
+			return nil, err
+		}
+		if err := local.recovery.ApplyResume(res.Metrics, cloud); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrReplayConflict, err)
+		}
+		return res, nil
+	}
+	return mergeSummary(res, s)
+}
+
+func mergeSummary(res *ResumeResult, s *Summary) (*ResumeResult, error) {
 	if s == nil {
 		return res, nil
 	}
@@ -124,11 +225,17 @@ func mergeSummaryItem(
 	label string,
 	buildCol func() *columnv1.ColumnRecord,
 ) error {
+	if step > MaxStep {
+		return fmt.Errorf("restore %s metric %q at step %d: %w", label, key, step, ErrStepLimit)
+	}
 	if _, dup := seen[key]; dup {
 		return fmt.Errorf("restore %s metric %q: %w", label, key, ErrColumnExists)
 	}
 	seen[key] = struct{}{}
 	if mt, exists := m.metrics[key]; exists {
+		if err := checkResumeKind(key, mt.kind, kind); err != nil {
+			return err
+		}
 		if step > mt.minStep {
 			mt.minStep = step
 		}

@@ -47,6 +47,21 @@ def _init_patches(ctx: MagicMock, components: MagicMock, **overrides):
     return patcher
 
 
+def test_components_constructor_failure_aborts_core_once():
+    ctx = _make_ctx()
+    failure = OSError("component setup failed")
+    with (
+        patch("swanlab.sdk.internal.run.Components", side_effect=failure),
+        patch("swanlab.sdk.internal.run.deactivate_run_config", side_effect=RuntimeError("cleanup failed")) as unbind,
+        pytest.raises(OSError, match="component setup failed"),
+    ):
+        Run(ctx)
+
+    ctx.core.abort.assert_called_once_with(failure)
+    unbind.assert_called_once_with()
+    assert not has_run()
+
+
 def test_run_init_failure_aborts_core_and_cleans_hooks():
     ctx = _make_ctx()
     components = MagicMock()

@@ -143,10 +143,12 @@ func (t *Intake) Handover(
 	if !t.tryReserveUploadLocked(len(records)) {
 		return ErrBackfillBlocked
 	}
+	// 暂停期间这些记录没有占用预算，这里按整批补扣。
+	total := int64(0)
 	for _, rec := range records {
-		// 暂停期间这些记录没有占用预算；尾部长度由调用方限定，超额部分有界。
-		t.budget.Adjust(1, record.Size(rec))
+		total += record.Size(rec)
 	}
+	t.budget.Adjust(int64(len(records)), total)
 	// 槽位已在锁内预留，发送不会阻塞。
 	for _, rec := range records {
 		t.upload <- rec

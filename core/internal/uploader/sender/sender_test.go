@@ -22,9 +22,10 @@ import (
 )
 
 const (
-	verifyPath  = "/api/auth/verify"
-	seriesPath  = "/api/projects/alice/demo/series"
-	metricsPath = "/api/house/metrics"
+	verifyPath        = "/api/auth/verify"
+	seriesPath        = "/api/projects/alice/demo/series"
+	legacyColumnsPath = "/api/experiment/exp-1/columns"
+	metricsPath       = "/api/house/metrics"
 )
 
 // newTestAPI 启动假后端并构造带鉴权的 api 客户端。
@@ -44,11 +45,12 @@ func newTestAPI(t *testing.T, cloud *clienttest.Cloud) *api.Client {
 
 func newSenderOptions(t *testing.T, cloud *clienttest.Cloud) Options {
 	return Options{
-		API:          newTestAPI(t, cloud),
-		Username:     "alice",
-		Project:      "demo",
-		ProjectID:    "proj-1",
-		ExperimentID: "exp-1",
+		API:            newTestAPI(t, cloud),
+		Username:       "alice",
+		Project:        "demo",
+		ProjectID:      "proj-1",
+		ProjectVersion: api.ProjectVersionMultiView,
+		ExperimentID:   "exp-1",
 	}
 }
 
@@ -234,6 +236,105 @@ func TestColumnEncodesMetadata(t *testing.T) {
 	}
 	if second["type"] != "HTML" {
 		t.Fatalf("custom type = %v, want HTML", second["type"])
+	}
+}
+
+func TestColumnLegacyProjectUsesDeprecatedEndpoint(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeJSON(http.MethodPost, legacyColumnsPath, http.StatusCreated, nil)
+	opts := newSenderOptions(t, cloud)
+	// 版本 0 是历史项目：列定义只能上报到 /experiment/{id}/columns。
+	opts.ProjectVersion = 0
+	sender := NewColumn(opts)
+
+	minValue, maxValue := 0.5, 9.5
+	system := columnRecord(1, "sys")
+	system.GetColumn().ColumnClass = columnv1.ColumnClass_COLUMN_CLASS_SYSTEM
+	system.GetColumn().ColumnType = columnv1.ColumnType_COLUMN_TYPE_IMAGE
+	system.GetColumn().SectionName = "Train"
+	system.GetColumn().MetricColors = &columnv1.MetricColors{Light: "#111111", Dark: "#222222"}
+
+	scalar := columnRecord(2, "loss")
+	scalar.GetColumn().ColumnName = "Loss"
+	scalar.GetColumn().ChartName = "train"
+	scalar.GetColumn().ChartIndex = "abc12345"
+	scalar.GetColumn().MetricName = "loss"
+	scalar.GetColumn().YRange = &columnv1.YRange{Min: &minValue, Max: &maxValue}
+
+	result := sender.Upload(context.Background(), []*recordv1.Record{system, scalar})
+	if len(result.Confirmed) != 2 || len(result.Failures) != 0 {
+		t.Fatalf("result = confirmed %d failures %d", len(result.Confirmed), len(result.Failures))
+	}
+	if got := cloud.CountFor(http.MethodPost, seriesPath); got != 0 {
+		t.Fatalf("series requests = %d, want 0 for a legacy project", got)
+	}
+
+	requests := cloud.RequestsFor(http.MethodPost, legacyColumnsPath)
+	if len(requests) != 1 {
+		t.Fatalf("legacy column requests = %d, want 1", len(requests))
+	}
+	var columns []map[string]any
+	if err := json.Unmarshal(requests[0].Body, &columns); err != nil {
+		t.Fatalf("decode legacy body %s: %v", requests[0].Body, err)
+	}
+	if len(columns) != 2 {
+		t.Fatalf("columns = %d, want 2", len(columns))
+	}
+
+	sys := columns[0]
+	// 历史项目接口不把 type 写成 SYSTEM，而是用 class 和 sectionType 标记系统列。
+	if sys["type"] != "IMAGE" || sys["class"] != "SYSTEM" || sys["sectionType"] != "SYSTEM" {
+		t.Fatalf("system column = %+v", sys)
+	}
+	if sys["sectionName"] != "Train" {
+		t.Fatalf("system sectionName = %v, want Train", sys["sectionName"])
+	}
+	colors, isList := sys["metricColors"].([]any)
+	if !isList || len(colors) != 2 || colors[0] != "#111111" || colors[1] != "#222222" {
+		t.Fatalf("metricColors = %v", sys["metricColors"])
+	}
+	if _, hasRange := sys["yRange"]; hasRange {
+		t.Fatalf("non-scalar column must omit yRange: %+v", sys)
+	}
+
+	metric := columns[1]
+	if metric["name"] != "Loss" || metric["chartName"] != "train" || metric["chartIndex"] != "abc12345" || metric["metricName"] != "loss" {
+		t.Fatalf("scalar column = %+v", metric)
+	}
+	if _, hasClass := metric["class"]; hasClass {
+		t.Fatalf("custom column must omit class: %+v", metric)
+	}
+	yRange, ok := metric["yRange"].([]any)
+	if !ok || len(yRange) != 2 || yRange[0] != 0.5 || yRange[1] != 9.5 {
+		t.Fatalf("yRange = %v", metric["yRange"])
+	}
+}
+
+// TestColumnLegacyKeepsNullYRangeBounds 验证 yRange 未设边界时仍上报 [null, null]。
+func TestColumnLegacyKeepsNullYRangeBounds(t *testing.T) {
+	cloud := clienttest.NewCloud(t)
+	cloud.ServeJSON(http.MethodPost, legacyColumnsPath, http.StatusCreated, nil)
+	opts := newSenderOptions(t, cloud)
+	opts.ProjectVersion = 0
+	sender := NewColumn(opts)
+
+	record := columnRecord(1, "loss")
+	record.GetColumn().YRange = &columnv1.YRange{}
+
+	if result := sender.Upload(context.Background(), []*recordv1.Record{record}); len(result.Failures) != 0 {
+		t.Fatalf("failures = %+v", result.Failures)
+	}
+	requests := cloud.RequestsFor(http.MethodPost, legacyColumnsPath)
+	if len(requests) != 1 {
+		t.Fatalf("legacy column requests = %d, want 1", len(requests))
+	}
+	var columns []map[string]any
+	if err := json.Unmarshal(requests[0].Body, &columns); err != nil {
+		t.Fatalf("decode legacy body: %v", err)
+	}
+	yRange, ok := columns[0]["yRange"].([]any)
+	if !ok || len(yRange) != 2 || yRange[0] != nil || yRange[1] != nil {
+		t.Fatalf("yRange = %v, want [null null]", columns[0]["yRange"])
 	}
 }
 

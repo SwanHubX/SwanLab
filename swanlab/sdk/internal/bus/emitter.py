@@ -10,15 +10,20 @@ from typing import Callable, Optional, Protocol
 
 from swanlab.sdk.internal.pkg import console, throttle
 
+from . import worker
 from .events import EventPayload
 
-__all__ = ["RunEmitter", "RunQueue", "EmitterProtocol"]
+__all__ = ["RunEmitter", "RunQueue", "EmitterProtocol", "CallbackQueueFull"]
 
 _DROP_WARNING_INTERVAL: float = 10.0
 _QUEUE_PUT_POLL_INTERVAL: float = 0.5
 
 
 RunQueue = queue.Queue[EventPayload]
+
+
+class CallbackQueueFull(RuntimeError):
+    """消费者回调无法等待自己的队列腾出空间，本次事件未入队。"""
 
 
 class EmitterProtocol(Protocol):
@@ -53,6 +58,13 @@ class RunEmitter(EmitterProtocol):
 
     def emit(self, event: EventPayload) -> None:
         """消费者存活时阻塞等待队列空位；线程已退出时丢弃，避免卡死训练线程。"""
+        # 回调在唯一的消费者上执行。队列已满时阻塞写入会让消费者永远等自己腾出空位。
+        if worker.current() == worker.CONSUMER:
+            try:
+                self._queue.put_nowait(event)
+            except queue.Full as exc:
+                raise CallbackQueueFull("Cannot enqueue an event from a callback while the Run queue is full") from exc
+            return
         guard = self._consumer_guard
         if guard is None:
             self._queue.put(event, block=True)

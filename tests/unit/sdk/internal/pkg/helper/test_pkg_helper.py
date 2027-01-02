@@ -5,9 +5,29 @@
 @description: SwanLab SDK 辅助函数
 """
 
+import os
+import subprocess
+import sys
+
 import pytest
 
 from swanlab.sdk.internal.pkg.helper import fmt_run_path, strip_none
+
+
+@pytest.mark.parametrize(("flag", "enabled"), [("On", True), ("0", False)])
+def test_debug_flag_at_import(flag, enabled):
+    """调试开关在导入时读取，旧路径和控制台应看到同一个值。"""
+    script = """
+from swanlab.sdk.internal.pkg import console, env, helper
+assert helper.DEBUG is helper.env.DEBUG is env.DEBUG
+print(helper.DEBUG)
+console.debug("debug-marker")
+"""
+    output = subprocess.check_output(
+        [sys.executable, "-c", script], env={**os.environ, "SWANLAB_DEBUG": flag}, text=True
+    )
+    assert str(enabled) in output.splitlines()
+    assert ("debug-marker" in output) == enabled
 
 
 class TestStripNone:

@@ -85,7 +85,11 @@ type ProjectGroup struct {
 	Username string `json:"username"`
 }
 
-// Project 是项目信息。Version 为 1 表示旧版（无多视图）项目。
+// ProjectVersionMultiView 是多视图项目的最小版本号，对应后端 Project.version。
+// 版本 0 表示多视图上线前创建的历史项目，列定义只能上报到旧接口。
+const ProjectVersionMultiView = 1
+
+// Project 是项目信息。Version 为 0 表示多视图上线前创建的历史项目。
 type Project struct {
 	CUID       string       `json:"cuid"`
 	Name       string       `json:"name"`
@@ -188,6 +192,23 @@ type ColumnUpload struct {
 	SectionName string `json:"sectionName,omitempty"`
 	XAxis       string `json:"xAxis,omitempty"`
 	Hidden      bool   `json:"hidden,omitempty"`
+}
+
+// LegacyColumn 是历史项目使用的列定义，对应 POST /experiment/{experimentID}/columns。
+// 字段与 Python 端的 DeprecatedUploadColumn 一致；yRange 和 metricColors 必须是
+// 长度为 2 的数组（缺省的一侧上报 null），所以用数组而不是切片。
+type LegacyColumn struct {
+	Key          string       `json:"key"`
+	Type         string       `json:"type"`
+	Class        string       `json:"class,omitempty"`
+	Name         string       `json:"name,omitempty"`
+	SectionName  string       `json:"sectionName,omitempty"`
+	SectionType  string       `json:"sectionType,omitempty"`
+	YRange       *[2]*float64 `json:"yRange,omitempty"`
+	ChartIndex   string       `json:"chartIndex,omitempty"`
+	ChartName    string       `json:"chartName,omitempty"`
+	MetricName   string       `json:"metricName,omitempty"`
+	MetricColors *[2]string   `json:"metricColors,omitempty"`
 }
 
 // PrepareSaveFile 是单文件上传准备阶段（prepare）的单个文件描述。

@@ -64,6 +64,18 @@ jobs:
       - name: Install dependencies
         run: uv sync --all-extras
 
+      # 每个平台选一个 Python 版本使用配套二进制，避免 require_core_binary 跳过全部 Go core 集成测试。
+      - name: Set up Go for SDK integration tests
+        if: matrix.python-version == '3.11'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: core/.go-version
+          cache-dependency-path: core/go.sum
+
+      - name: Build swanlab-core
+        if: matrix.python-version == '3.11'
+        run: uv run python core/hatch.py
+
       - name: Run tests with pytest
         # uv run 会自动识别当前的虚拟环境并执行 pytest
         run: uv run pytest

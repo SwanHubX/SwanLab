@@ -5,8 +5,8 @@
 @description: 异步任务管理器组件，专为 swanlab.async_log 设计
 
 线程安全说明：
-  submit() 和 shutdown() 在 Run._api_lock 下调用，互斥。
-  唯一在 api-lock 外运行的是 Future 完成回调（_on_done），回调中会从 _handles 移除已完成的 handle，
+  submit() 与 finish() 的状态转换在 Run._api_lock 下互斥，进入 shutdown() 前已禁止新提交。
+  Future 完成回调（_on_done）在 api-lock 外运行，回调中会从 _handles 移除已完成的 handle，
   因此 _handles 的增删需要 _handles_lock 保护。
 
 回调时序说明：
@@ -27,6 +27,7 @@ import time
 from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
+from swanlab.sdk.internal.bus import worker
 from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.typings.run import AsyncLogType
 
@@ -34,9 +35,10 @@ from swanlab.sdk.typings.run import AsyncLogType
 class _TaskHandle:
     """每个 async_log 任务关联的句柄，用于追踪回调完成状态。"""
 
-    __slots__ = ("future", "callback_done")
+    __slots__ = ("future", "callback_done", "loop")
 
-    def __init__(self, future: Future):
+    def __init__(self, future: Future, loop: Optional[asyncio.AbstractEventLoop]):
+        self.loop = loop
         self.future = future
         # 回调完成后 set，shutdown 同时等待此事件
         self.callback_done = threading.Event()
@@ -66,7 +68,9 @@ class AsyncTaskManager:
 
     def _ensure_thread_pool(self) -> ThreadPoolExecutor:
         if self._thread_pool is None:
-            self._thread_pool = ThreadPoolExecutor(max_workers=self._max_thread_workers)
+            self._thread_pool = ThreadPoolExecutor(
+                max_workers=self._max_thread_workers, initializer=worker.mark_async_worker
+            )
         return self._thread_pool
 
     def _ensure_spawn_pool(self) -> ProcessPoolExecutor:
@@ -110,21 +114,45 @@ class AsyncTaskManager:
             kwargs = {}
 
         if mode == "asyncio":
-            future = self._submit_asyncio(func, args, kwargs)
+            future = Future()
         elif mode == "threading":
             future = self._ensure_thread_pool().submit(func, *args, **kwargs)
         elif mode == "spawn":
             future = self._ensure_spawn_pool().submit(func, *args, **kwargs)
+            # spawn 的完成回调在父进程的管理线程执行。已完成的 Future 会在注册者
+            # 线程同步调用回调，取消也可能由用户线程触发，不能将这两种线程标为工作线程。
+            submitter = threading.current_thread()
+
+            def mark_manager(f: Future) -> None:
+                if not f.cancelled() and threading.current_thread() is not submitter:
+                    worker.mark_async_worker()
+
+            future.add_done_callback(mark_manager)
         elif mode == "fork":
             future = self._ensure_fork_pool().submit(func, *args, **kwargs)
         else:
             raise ValueError(f"Invalid mode: {mode!r}, expected one of 'asyncio', 'threading', 'spawn', 'fork'")
 
-        handle = _TaskHandle(future)
+        handle = _TaskHandle(future, asyncio.get_running_loop() if mode == "asyncio" else None)
+        if mode == "asyncio":
+            self._submit_asyncio(func, args, kwargs, handle)
         with self._handles_lock:
             self._handles.append(handle)
         future.add_done_callback(lambda f: self._on_done(f, step, on_success, on_error, handle))
         return future
+
+    def check_can_wait(self) -> None:
+        """同步 finish 不能在有待完成协程的同一事件循环中等待自己。"""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        with self._handles_lock:
+            if any(handle.loop is loop for handle in self._handles):
+                raise RuntimeError(
+                    "Pending async_log tasks need this event loop. Await them first or use "
+                    "`await asyncio.to_thread(run.finish)`."
+                )
 
     def shutdown(self, timeout: Optional[float] = None) -> None:
         """等待所有已提交任务完成并关闭资源。finish 时调用。
@@ -171,21 +199,53 @@ class AsyncTaskManager:
     # asyncio 桥接
     # ----------------------------------
 
-    @staticmethod
-    def _submit_asyncio(func: Callable, args: tuple, kwargs: dict) -> Future:
-        """将协程函数提交到当前事件循环，桥接为 concurrent.futures.Future。"""
-        loop = asyncio.get_running_loop()
-        bridge = Future()
+    def _submit_asyncio(self, func: Callable, args: tuple, kwargs: dict, handle: _TaskHandle) -> None:
+        """桥接双方的取消。Future 取消只代表收到请求，Task 退出后才能让 finish 放行。"""
+        loop = handle.loop
+        assert loop is not None
+        bridge = handle.future
 
         async def _run():
-            try:
-                result = await func(*args, **kwargs)
-                bridge.set_result(result)
-            except Exception as e:
-                bridge.set_exception(e)
+            with worker.async_task():
+                if not bridge.cancelled():
+                    return await func(*args, **kwargs)
 
-        loop.create_task(_run())
-        return bridge
+        task = loop.create_task(_run())
+
+        def cancel_task(future: Future) -> None:
+            if not future.cancelled() or task.done():
+                return
+            try:
+                current_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                current_loop = None
+            if current_loop is loop:
+                # 同一循环中立即取消，避免已经排队的唤醒回调抢先恢复协程。
+                task.cancel()
+            else:
+                loop.call_soon_threadsafe(task.cancel)
+
+        @worker.async_task()
+        def complete(done: asyncio.Task) -> None:
+            try:
+                if done.cancelled():
+                    bridge.cancel()
+                    # Future.cancel() 不唤醒 concurrent.futures.wait / as_completed 的等待者。
+                    bridge.set_running_or_notify_cancel()
+                    return
+                # 即使调用者已取消，也要取走异常，避免事件循环报告未处理异常。
+                error = done.exception()
+                if bridge.set_running_or_notify_cancel():
+                    if error is None:
+                        bridge.set_result(done.result())
+                    else:
+                        bridge.set_exception(error)
+            finally:
+                if bridge.cancelled():
+                    self._release(handle)
+
+        bridge.add_done_callback(cancel_task)
+        task.add_done_callback(complete)
 
     # ----------------------------------
     # 回调（在 api-lock 之外运行）
@@ -199,6 +259,11 @@ class AsyncTaskManager:
         on_error: Optional[Callable[[], None]],
         handle: _TaskHandle,
     ) -> None:
+        if future.cancelled():
+            # 已取消的排队任务不触发业务回调。协程可能尚在执行 finally，由 complete 清理。
+            if handle.loop is None:
+                self._release(handle)
+            return
         # noinspection PyBroadException
         try:
             result = future.result()
@@ -208,7 +273,9 @@ class AsyncTaskManager:
             if on_error is not None:
                 on_error()
         finally:
-            # 从 _handles 中移除已完成的 handle，防止无限增长
-            with self._handles_lock:
-                self._handles.remove(handle)
-            handle.callback_done.set()
+            self._release(handle)
+
+    def _release(self, handle: _TaskHandle) -> None:
+        with self._handles_lock:
+            self._handles.remove(handle)
+        handle.callback_done.set()

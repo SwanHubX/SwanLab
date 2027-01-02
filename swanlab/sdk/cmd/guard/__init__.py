@@ -5,38 +5,12 @@
 @description: SwanLab SDK CMD 守卫函数，用于检查运行时状态和实现线程安全
 """
 
-import threading
 from functools import wraps
 from typing import Callable, TypeVar, cast
 
-from swanlab.sdk.internal.pkg import console, fork
+from swanlab.sdk.internal.pkg import console
 from swanlab.sdk.internal.run import has_run
-
-_CMD_LOCK = threading.Lock()
-
-
-def _reset_cmd_lock() -> None:
-    """fork 后子进程中重置锁，避免继承父进程已持有的锁导致死锁"""
-    global _CMD_LOCK
-    _CMD_LOCK = threading.Lock()
-
-
-fork.register(_reset_cmd_lock)
-
-
-def with_cmd_lock(func):
-    """
-    全局锁装饰器。
-    注意：此锁为不可重入锁 (Lock)，如果两个被此装饰器装饰的 API 相互调用，必定发生死锁
-    fork 后子进程的锁由 pkg.fork 模块自动重置
-    """
-
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        with _CMD_LOCK:
-            return func(*args, **kwargs)
-
-    return wrapper
+from swanlab.sdk.internal.run.lifecycle import with_cmd_lock as with_cmd_lock
 
 
 def with_run(cmd: str, allow_finished: bool = False):
