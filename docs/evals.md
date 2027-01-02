@@ -24,6 +24,8 @@ else:
     print(ev.status, ev.error, ev.last_warning)
 ```
 
+正常退出 `with swanlab.eval.init(...) as ev:` 时，SDK 自动调用 `ev.finish()` 提交汇总。不使用 `with` 时，请在记录完成后显式调用 `ev.finish()`。对于没有用 `ev.log()` 指定汇总值的指标，`finish()` 只对本次评估中通过 `ev.log_sample()` 记录的有效分数求平均，跳过缺失的分数。
+
 可在 `init` 中显式指定 `project` 和 `workspace`，或传入 `settings=swanlab.Settings(...)`。评估仅支持 `online`，使用独立会话，不启动或结束实验，也没有离线队列。私有服务的地址和密钥应配套提供。SDK 会校验所选服务与关联实验的地址，避免将训练凭据发送到其他服务。
 
 ## 用自定义 ID 续跑评估
@@ -49,7 +51,7 @@ if first.status == "FINISHED":
 - `ev.id` 是自定义 ID，未指定时等于内部 ID `ev.eval_id`。`ev.slug` 仅表示自定义 ID，未指定时为 `None`。不同项目可使用相同的自定义 ID。
 - 自定义 ID 区分大小写，保留原始空格，长度为 1 至 512 个 Unicode 字符。不能只含空白，不能为 `.` 或 `..`，不能包含 `<>:"/\|?*#%`、U+0000 至 U+001F 或 U+007F。
 - 续跑会恢复 `RUNNING`，保留历史明细和已登记的指标顺序。请沿用相同的名称、训练来源、数据集和评分规则。省略 `metrics` 可追加指标，显式声明时须保持主指标不变，其余指标须已登记。定义冲突时初始化失败。
-- 自动均值只统计本次调用 `init` 后上报的样本。`ev.summary` 只包含本次提交的汇总。上例中，第二次调用 `log` 显式覆盖自动均值，未上报的 `latency_ms` 保留原值。续跑时请给新样本分配新的 `sample_id`。
+- 续跑时，自动均值不计入历史样本，`ev.summary` 只包含本次提交的汇总。上例中，第二次调用 `log` 显式覆盖自动均值，未上报的 `latency_ms` 保留原值。续跑时请给新样本分配新的 `sample_id`。
 
 ## 按 ID 查询评估和汇总
 
@@ -72,7 +74,7 @@ with swanlab.eval.Client(
 
 查找时优先匹配内部 ID。`saved.id` 是血缘图中的节点键 `eval:<内部 ID>`，可用于 `api.lineage().neighbors(saved.id)`。详情链接、媒体和明细都使用内部 ID。
 
-退出 `with` 时 SDK 自动调用 `finish()`。服务端使用异步写入时，评估结束后汇总或明细可能稍有延迟，稍后再查询即可。
+退出 `with swanlab.eval.Client(...) as api:` 只会关闭查询连接，不会调用 `finish()`。`saved.summary()` 读取服务端已有的汇总，不会根据明细临时计算。尚未上报任何汇总时，查询返回空字典 `{}`。服务端使用异步写入时，评估结束后汇总或明细可能稍有延迟，稍后再查询即可。
 
 ## 一百万个结果，只上传五十条明细
 
